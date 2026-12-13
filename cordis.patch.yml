@@ -1,0 +1,10 @@
+# dsh-svs bundle patch: Host plugin (singing tools + /svs/api + /svs panel)
+# and client settings section.
+#
+# Install:  dsh plugin --profile web add dsh-svs
+# Activate: already active after install; hot-mounts without a restart.
+#
+# `name` must be the real package name — cordis imports the package by name.
+- insert:
+    - id: dsh-svs
+      name: dsh-svs

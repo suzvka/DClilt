@@ -1,0 +1,1906 @@
+/**
+ * Self-test for the core, the job contract and the dsh adapter.
+ *
+ * Builds a synthetic MIDI file, then exercises: the contracts and their
+ * validators, the `svs` service registries, the MIDI importer, score building
+ * and edits, the on-disk library, the render jobs (pending, reuse, announce,
+ * collect, failure, disposal), the model-facing tools, the `/svs/api` routes,
+ * the neutral-to-DSH schema translation, and — the point of the whole refactor —
+ * that a base can embed the core through `createSvs()` and `invoke()` without
+ * importing a single dsh package.
+ *
+ * Run: node tools/selftest.mjs
+ *
+ * The Host half imports `@deepseek-ai/dsh-tools`, which only resolves inside a
+ * dsh installation, so this script installs a throwaway shim for the run and
+ * removes it afterwards.
+ */
+
+import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { createDcsynthSynth, encodeWav } from '../core/synth/dcsynth.js'
+import { fileURLToPath } from 'node:url'
+
+const root = dirname(dirname(fileURLToPath(import.meta.url)))
+const shimDir = join(root, 'node_modules', '@deepseek-ai', 'dsh-tools')
+const realTools = join(shimDir, 'lib', 'index.js')
+
+/* ------------------------------------------------------------ MIDI builder */
+
+const u16 = (n) => [n >> 8 & 0xff, n & 0xff]
+const u32 = (n) => [n >>> 24 & 0xff, n >>> 16 & 0xff, n >>> 8 & 0xff, n & 0xff]
+const ascii = (text) => [...Buffer.from(text, 'utf8')]
+
+const vlq = (value) => {
+  const out = [value & 0x7f]
+  let rest = value >> 7
+  while (rest > 0) { out.unshift((rest & 0x7f) | 0x80); rest >>= 7 }
+  return out
+}
+const meta = (type, data) => [0xff, type, ...vlq(data.length), ...data]
+const chunk = (id, data) => [...ascii(id), ...u32(data.length), ...data]
+
+function track(events) {
+  const sorted = events.slice().sort((a, b) => a.tick - b.tick)
+  const body = []
+  let last = 0
+  for (const event of sorted) {
+    body.push(...vlq(event.tick - last), ...event.bytes)
+    last = event.tick
+  }
+  body.push(...vlq(0), ...meta(0x2f, []))
+  return chunk('MTrk', body)
+}
+
+function melodyTrack(name, channel, program, notes, ppq) {
+  const events = [
+    { tick: 0, bytes: meta(0x03, ascii(name)) },
+    { tick: 0, bytes: [0xc0 | channel, program] },
+  ]
+  for (const note of notes) {
+    const on = Math.round(note.beat * ppq)
+    const off = Math.round((note.beat + note.dur) * ppq)
+    if (note.lyric !== undefined) events.push({ tick: on, bytes: meta(0x05, ascii(note.lyric)) })
+    events.push({ tick: on, bytes: [0x90 | channel, note.pitch, 96] })
+    events.push({ tick: off, bytes: [0x80 | channel, note.pitch, 0] })
+  }
+  return track(events)
+}
+
+function chordTrack(name, channel, program, chords, ppq) {
+  const events = [
+    { tick: 0, bytes: meta(0x03, ascii(name)) },
+    { tick: 0, bytes: [0xc0 | channel, program] },
+  ]
+  for (const chord of chords) {
+    const on = Math.round(chord.beat * ppq)
+    const off = Math.round((chord.beat + chord.dur) * ppq)
+    for (const pitch of chord.pitches) {
+      events.push({ tick: on, bytes: [0x90 | channel, pitch, 80] })
+      events.push({ tick: off, bytes: [0x80 | channel, pitch, 0] })
+    }
+  }
+  return track(events)
+}
+
+const PPQ = 480
+const vocalNotes = [
+  { beat: 0, pitch: 60, dur: 1, lyric: '晚' },
+  { beat: 1, pitch: 62, dur: 1, lyric: '风' },
+  { beat: 2, pitch: 64, dur: 1, lyric: '穿' },
+  { beat: 3, pitch: 65, dur: 1, lyric: '过' },
+  { beat: 4, pitch: 67, dur: 1, lyric: '旧' },
+  { beat: 5, pitch: 65, dur: 1, lyric: '站' },
+  { beat: 6, pitch: 64, dur: 1, lyric: '台' },
+  { beat: 7, pitch: 62, dur: 1, lyric: '啊' },
+  { beat: 10, pitch: 60, dur: 1 },
+  { beat: 11, pitch: 64, dur: 1 },
+  { beat: 12, pitch: 67, dur: 1 },
+  { beat: 13, pitch: 64, dur: 1 },
+]
+const chords = Array.from({ length: 14 }, (_, index) => ({ beat: index, pitches: [48, 55, 64, 72], dur: 1 }))
+
+const midi = Uint8Array.from([
+  ...chunk('MThd', [...u16(1), ...u16(3), ...u16(PPQ)]),
+  ...track([
+    { tick: 0, bytes: meta(0x03, ascii('tempo')) },
+    { tick: 0, bytes: meta(0x51, [0x07, 0xa1, 0x20]) },
+    { tick: 0, bytes: meta(0x58, [4, 2, 24, 8]) },
+  ]),
+  ...melodyTrack('Vocal', 0, 53, vocalNotes, PPQ),
+  ...chordTrack('Piano', 1, 0, chords, PPQ),
+])
+
+// The same score at 54 BPM (1_111_111 µs per quarter): the tempo event sits on
+// tick 0, which is exactly where a seeded 120 BPM default used to shadow it.
+const SLOW_MIDI = Uint8Array.from([
+  ...chunk('MThd', [...u16(1), ...u16(3), ...u16(PPQ)]),
+  ...track([
+    { tick: 0, bytes: meta(0x03, ascii('tempo')) },
+    { tick: 0, bytes: meta(0x51, [0x10, 0xf4, 0x47]) },
+    { tick: 0, bytes: meta(0x58, [4, 2, 24, 8]) },
+  ]),
+  ...melodyTrack('Vocal', 0, 53, vocalNotes, PPQ),
+  ...chordTrack('Piano', 1, 0, chords, PPQ),
+])
+
+/* --------------------------------------------------------------- test setup */
+
+const tempHome = mkdtempSync(join(tmpdir(), 'dsh-svs-selftest-'))
+process.env.DSH_HOME = tempHome
+
+// A real `@deepseek-ai/dsh-tools` (a junction to a checkout, or the installed
+// package) is used as-is. Writing the stub over it would corrupt that package,
+// so the shim is only installed when the dependency is genuinely absent.
+const usingRealTools = existsSync(realTools)
+let installedShim = false
+
+const cleanup = () => {
+  if (installedShim) rmSync(shimDir, { recursive: true, force: true })
+  rmSync(tempHome, { recursive: true, force: true })
+}
+
+if (!usingRealTools) {
+  mkdirSync(shimDir, { recursive: true })
+  writeFileSync(join(shimDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-tools', type: 'module', main: 'index.js' }))
+  writeFileSync(join(shimDir, 'index.js'), 'export function defineTool(definition) { return definition }\n')
+  installedShim = true
+}
+
+let failures = 0
+async function check(label, body) {
+  try {
+    await body()
+    console.log(`  ok   ${label}`)
+  } catch (error) {
+    failures++
+    console.log(`  FAIL ${label}\n       ${error.message}`)
+  }
+}
+
+try {
+  const contracts = await import('../core/contracts.js')
+  const { SvsService } = await import('../core/service.js')
+  const { midiImporter } = await import('../core/import/midi-importer.js')
+  const score = await import('../core/score.js')
+  const library = await import('../core/library.js')
+  const annotations = await import('../core/annotations.js')
+  const { createMockSynth } = await import('../core/synth/mock.js')
+
+  console.log('\ncontracts')
+  await check('rejects an importer without a sniff', () => {
+    assert.throws(() => contracts.assertImporter({ id: 'x', label: 'x', extensions: ['.x'], import() {} }), /sniff must be a function/)
+  })
+  await check('rejects an operation with a bad kind', () => {
+    assert.throws(() => contracts.assertOperation({ kind: 'Not valid', summary: 's', fields: [], apply() {} }), /lowerCamelCase/)
+  })
+  await check('rejects a synth without synthesize', () => {
+    assert.throws(() => contracts.assertSynth({ id: 'x', label: 'x' }), /synthesize must be a function/)
+  })
+  await check('rejects an import with no candidates', () => {
+    assert.throws(() => contracts.assertImported({ format: 'x', meta: {}, candidates: [], materialize() {} }, 'x'), /at least one candidate/)
+  })
+  await check('rejects notes with a non-positive duration', () => {
+    assert.throws(() => contracts.assertNotes([{ midi: 60, pitch: 'C4', start: 0, dur: 0 }], 'x'), /positive beat count/)
+  })
+
+  console.log('\nservice registries')
+  const service = new SvsService()
+  service.registerImporter(midiImporter)
+  await check('registers an importer and detects it', () => {
+    assert.equal(service.importers.ids().join(), 'midi')
+    assert.equal(service.detectImporter(midi).id, 'midi')
+  })
+  await check('rejects a duplicate id', () => {
+    assert.throws(() => service.registerImporter(midiImporter), /already registered/)
+  })
+  await check('rejects bytes no importer claims', () => {
+    assert.throws(() => service.detectImporter(Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])), /no registered importer/)
+  })
+  await check('disposal removes only its own entry', () => {
+    const dispose = service.registerImporter({ ...midiImporter, id: 'alt' })
+    assert.equal(service.importers.size(), 2)
+    dispose()
+    assert.equal(service.importers.ids().join(), 'midi')
+  })
+
+  console.log('\nmidi importer')
+  const { importer, imported } = service.import(midi, { name: 'test.mid' })
+  await check('reports one candidate per non-empty line', () => {
+    assert.equal(importer.id, 'midi')
+    assert.equal(imported.candidates.length, 2)
+    assert.deepEqual(imported.candidates.map((candidate) => candidate.id), ['t1c0', 't2c1'])
+  })
+  await check('measures the vocal line as monophonic', () => {
+    const vocal = imported.candidates[0]
+    assert.equal(vocal.notes, 12)
+    assert.equal(vocal.lyrics, 8)
+    assert.ok(vocal.monophonicRatio > 0.99, `got ${vocal.monophonicRatio}`)
+    assert.equal(vocal.low, 'C4')
+  })
+  await check('measures the chordal line as polyphonic', () => {
+    const piano = imported.candidates[1]
+    assert.equal(piano.monophonicRatio, 0)
+    assert.equal(piano.notes, 56)
+  })
+  await check('materializes notes with syllables', () => {
+    const { notes } = imported.materialize('t1c0')
+    assert.equal(notes.length, 12)
+    assert.equal(notes[0].pitch, 'C4')
+    assert.equal(notes[0].syllable, '晚')
+    assert.equal(notes[8].syllable, undefined)
+  })
+  await check('materialize honors transposition', () => {
+    const { notes } = imported.materialize('t1c0', { transpose: -2 })
+    assert.equal(notes[0].pitch, 'A#3')
+  })
+  await check('materialize rejects an unknown line', () => {
+    assert.throws(() => imported.materialize('t9c9'), /candidate id|no line/)
+  })
+  await check('reads the tempo written at tick 0 instead of a 120 BPM default', () => {
+    const slow = service.import(SLOW_MIDI, { name: 'slow.mid' }).imported
+    assert.equal(slow.meta.bpm, 54)
+    const { notes } = slow.materialize('t1c0')
+    assert.equal(notes.length, 12)
+  })
+
+  console.log('\nsong building')
+  const built = score.buildSong({
+    id: 'sq_test',
+    title: 'Test Song',
+    source: { sha256: 'a'.repeat(64), name: 'test.mid', bytes: midi.byteLength, importer: 'midi' },
+    imported,
+    candidateId: 't1c0',
+    transpose: 0,
+    phraseGapBeats: 1.5,
+  })
+  const song = built.song
+  // One token per note: singing takes an explicit pinyin syllable sequence.
+  const syllablesOf = (count) => Array.from({ length: count }, () => 'la').join(' ')
+  // One entry per line, which is how svs_sing takes lyrics.
+  const lineEntries = (phrases = song.lines) => phrases.map((phrase, index) => ({ line: index + 1, syllables: syllablesOf(phrase.last - phrase.first + 1) }))
+  const entriesFor = (range, phrases = song.lines) => {
+    const resolved = score.resolveRange(range, phrases)
+    return lineEntries(phrases).filter((entry) => entry.line >= resolved.from && entry.line <= resolved.to)
+  }
+  await check('keeps the chosen line and format', () => {
+    assert.equal(song.candidate.id, 't1c0')
+    assert.equal(song.source.format, 'midi')
+    assert.equal(song.bpm, 120)
+  })
+  await check('segments lines at the 3-beat gap', () => {
+    assert.equal(song.lines.length, 2)
+    assert.equal(song.lines[0].lyric, '晚风穿过旧站台啊')
+    assert.equal(song.lines[1].notes, 4)
+    assert.equal(song.segmentation.mode, 'gap')
+  })
+
+  console.log('\nline model')
+  await check('buildLines splits at explicit breaks', () => {
+    const built = score.buildLines(song.notes, [4, 8])
+    assert.deepEqual(built.map((line) => [line.first, line.last]), [[0, 3], [4, 7], [8, 11]])
+    assert.equal(built[0].i, 1)
+  })
+  await check('buildLines rejects a break on the first note', () => {
+    assert.throws(() => score.buildLines(song.notes, [0]), /outside 1\.\.11/)
+  })
+  await check('buildLines keeps an explicit split the gaps would not make', () => {
+    const built = score.buildLines(song.notes, [3])
+    assert.deepEqual(built.map((line) => [line.first, line.last]), [[0, 2], [3, 11]])
+  })
+  await check('assertLines rejects a hole in the coverage', () => {
+    assert.throws(() => score.assertLines(12, [{ first: 0, last: 4 }, { first: 6, last: 11 }]), /must start at note 6/)
+  })
+  await check('assertLines rejects lines that stop short', () => {
+    assert.throws(() => score.assertLines(12, [{ first: 0, last: 4 }]), /cover 5 of 12/)
+  })
+  await check('buildSong honours explicit breaks and records why', () => {
+    const built = score.buildSong({
+      id: 'sq_manual',
+      title: 'Manual',
+      source: { sha256: 'b'.repeat(64), name: 'test.mid', bytes: midi.byteLength, importer: 'midi' },
+      imported,
+      candidateId: 't1c0',
+      breaks: [4, 8],
+    })
+    assert.deepEqual(built.song.lines.map((line) => line.notes), [4, 4, 4])
+    assert.equal(built.song.segmentation.mode, 'manual')
+  })
+
+  console.log('\noperations')
+  for (const operation of (await import('../core/ops.js')).builtinOperations) service.registerOperation(operation)
+  await check('every built-in operation is registered', () => {
+    assert.deepEqual(service.operations.ids(), ['transpose', 'shift', 'drop', 'setLyrics'])
+  })
+  await check('transposes only the selected line', () => {
+    const edited = score.applyOps(service, song, [{ kind: 'transpose', range: 'p2', semitones: -2 }])
+    assert.equal(edited.notes[0].pitch, 'C4')
+    assert.equal(edited.notes[8].pitch, 'A#3')
+  })
+  await check('drops a line and renumbers', () => {
+    const edited = score.applyOps(service, song, [{ kind: 'drop', range: 'p2' }])
+    assert.equal(edited.notes.length, 8)
+    assert.equal(edited.lines.length, 1)
+  })
+  await check('applies operations in order with renumbered lines', () => {
+    const edited = score.applyOps(service, song, [
+      { kind: 'drop', range: 'p2' },
+      { kind: 'transpose', range: 'p1', semitones: 1 },
+    ])
+    assert.equal(edited.notes[0].pitch, 'C#4')
+  })
+  await check('rejects a line outside the song', () => {
+    assert.throws(() => score.applyOps(service, song, [{ kind: 'transpose', range: 'p3', semitones: 1 }]), /outside this song \(1\.\.2\)/)
+  })
+  await check('rejects line 0 as below the first line', () => {
+    assert.throws(() => score.applyOps(service, song, [{ kind: 'transpose', range: 'p0', semitones: 1 }]), /below line 1/)
+  })
+  await check('rejects an unknown operation with the available kinds', () => {
+    assert.throws(() => score.applyOps(service, song, [{ kind: 'quantize', range: 'p1' }]), /unknown operation .*available: transpose, shift, drop, setLyrics/)
+  })
+  await check('rejects a syllable mismatch with both counts', () => {
+    assert.throws(() => score.applyOps(service, song, [{ kind: 'setLyrics', range: 'p2', text: '一二三' }]), /expected 4 syllable\(s\) for 4 note\(s\), got 3/)
+  })
+  await check('shifts a line later', () => {
+    const edited = score.applyOps(service, song, [{ kind: 'shift', range: 'p2', beats: 1 }])
+    assert.equal(edited.notes[8].start, 11)
+  })
+
+  console.log('\npayload')
+  await check('projects a synth request for one range', () => {
+    const request = score.singPayload(song, song.notes, song.lines, { range: 'p2', voice: 'v1', syllables: 'la la la la' })
+    assert.equal(request.notes.length, 4)
+    assert.equal(request.notes[0].start, 0)
+    assert.equal(request.notes[0].syllable, 'la')
+    assert.equal(request.lyrics, 'la la la la')
+    assert.equal(request.voice, 'v1')
+  })
+  await check('keeps tone marks as written', () => {
+    const request = score.singPayload(song, song.notes, song.lines, { range: 'p2', syllables: 'háng la la la' })
+    assert.equal(request.notes[0].syllable, 'háng')
+  })
+  await check('refuses a missing syllable sequence', () => {
+    assert.throws(() => score.singPayload(song, song.notes, song.lines, { range: 'p2' }), /needs "syllables"/)
+  })
+  await check('refuses a syllable count that does not fit the range', () => {
+    assert.throws(() => score.singPayload(song, song.notes, song.lines, { range: 'p2', syllables: 'la la' }), /range p2 has 4 note.*2 syllable/)
+  })
+  await check('refuses a hanzi in the syllable sequence', () => {
+    assert.throws(() => score.singPayload(song, song.notes, song.lines, { range: 'p2', syllables: 'la 行 la la' }), /syllable 2 is "行"/)
+  })
+  await check('keeps the silence before a later line as an explicit rest', () => {
+    const before = JSON.stringify(song.notes)
+    const request = score.singPayload(song, song.notes, song.lines, { syllables: syllablesOf(song.notes.length) })
+    // The 12 notes of the song plus one rest across the two-beat gap after note 8.
+    assert.equal(request.notes.length, 13)
+    assert.equal(request.notes[8].syllable, 'SP')
+    assert.equal(request.notes[8].dur, 2)
+    assert.equal(request.notes[9].start, 10)
+    assert.equal(request.lyrics, 'la la la la la la la la SP la la la la')
+    assert.deepEqual(request.timing, { rests: 1, breaths: 0, shortened: 0 })
+    assert.equal(request.warnings, undefined)
+    assert.equal(JSON.stringify(song.notes), before)
+  })
+  await check('leaves a line whose notes run on exactly as it was', () => {
+    const request = score.singPayload(song, song.notes, song.lines, { range: 'p2', syllables: 'la la la la' })
+    assert.deepEqual(request.notes.map((note) => [note.syllable, note.start, note.dur]), [['la', 0, 1], ['la', 1, 1], ['la', 2, 1], ['la', 3, 1]])
+    assert.deepEqual(request.timing, { rests: 0, breaths: 0, shortened: 0 })
+  })
+  await check('takes the lyrics one line at a time', () => {
+    const request = score.singPayload(song, song.notes, song.lines, {
+      lyrics: [{ line: 2, syllables: syllablesOf(4) }, { line: 1, syllables: syllablesOf(8) }],
+    })
+    assert.equal(request.lyrics, `${syllablesOf(8)} SP ${syllablesOf(4)}`)
+    assert.deepEqual(request.segments, [{ first: 0, last: 7 }, { first: 9, last: 12 }])
+  })
+  await check('refuses lines that leave one out', () => {
+    assert.throws(() => score.singPayload(song, song.notes, song.lines, { lyrics: [{ line: 1, syllables: syllablesOf(8) }] }), /no entry for line 2/)
+  })
+  await check('refuses a line with the wrong number of syllables', () => {
+    assert.throws(() => score.singPayload(song, song.notes, song.lines, {
+      lyrics: [{ line: 1, syllables: syllablesOf(8) }, { line: 2, syllables: 'la la la' }],
+    }), /line 2 has 4 note\(s\) but its "syllables" has 3 syllable/)
+  })
+  await check('refuses a line that is given twice', () => {
+    assert.throws(() => score.singPayload(song, song.notes, song.lines, {
+      lyrics: [{ line: 1, syllables: syllablesOf(8) }, { line: 1, syllables: syllablesOf(8) }],
+    }), /line 1 is given twice/)
+  })
+  await check('refuses a line outside the range', () => {
+    assert.throws(() => score.singPayload(song, song.notes, song.lines, {
+      range: 'p2',
+      lyrics: [{ line: 1, syllables: syllablesOf(8) }, { line: 2, syllables: syllablesOf(4) }],
+    }), /line 1 is outside range p2 \(lines 2-2\)/)
+  })
+  await check('names the line that holds a hanzi', () => {
+    assert.throws(() => score.singPayload(song, song.notes, song.lines, {
+      lyrics: [{ line: 1, syllables: syllablesOf(8) }, { line: 2, syllables: 'la 行 la la' }],
+    }), /line 2 syllable 2 is "行"/)
+  })
+  await check('puts a breath in the silence a line boundary leaves', () => {
+    const request = score.singPayload(song, song.notes, song.lines, { lyrics: lineEntries(), breatheAfter: [8] })
+    // The breath follows the phrase; the rest of the gap is written locally,
+    // and the next phrase keeps a lead of its own.
+    assert.deepEqual(request.notes.slice(8, 11).map((note) => [note.syllable, note.start, note.dur, note.role]), [['AP', 8, 1, 'breath'], ['SP', 9, 0.4, 'rest'], ['SP', 9.4, 0.6, 'rest']])
+    assert.deepEqual(request.segments, [{ first: 0, last: 8 }, { first: 10, last: 14 }])
+    assert.equal(request.timing.breaths, 1)
+    assert.equal(request.timing.rests, 2)
+    // Nothing moves: 14 beats of music either way.
+    assert.equal(request.notes.reduce((sum, note) => sum + note.dur, 0), 14)
+  })
+  await check('refuses a breath where the notes run on', () => {
+    assert.throws(() => score.singPayload(song, song.notes, song.lines, { range: 'p2', lyrics: [{ line: 2, syllables: syllablesOf(4) }], breatheAfter: [9] }), /only 0 s of silence follows note 9/)
+  })
+  await check('refuses a breath after the last note', () => {
+    assert.throws(() => score.singPayload(song, song.notes, song.lines, { range: 'p2', lyrics: [{ line: 2, syllables: syllablesOf(4) }], breatheAfter: [12] }), /note 12 is the last note/)
+  })
+  await check('refuses a breath outside the range', () => {
+    assert.throws(() => score.singPayload(song, song.notes, song.lines, { range: 'p2', lyrics: [{ line: 2, syllables: syllablesOf(4) }], breatheAfter: [1] }), /note 1 is outside range p2 \(notes 9-12\)/)
+  })
+
+  console.log('\ncompile')
+  const { compileScore, assertSequential } = await import('../core/compile.js')
+  const { pitchName } = await import('../core/midi.js')
+  const line = (positions) => positions.map(([start, dur, midi = 60]) => ({ midi, pitch: pitchName(midi), start, dur, syllable: 'la' }))
+  const shape = (notes) => notes.map((note) => `${note.syllable}:${note.dur}@${note.start}`)
+  await check('turns each silence into a rest of the same length', () => {
+    const { notes, timing, warnings } = compileScore(line([[0, 1], [1, 1], [6, 1, 62], [7.5, 1], [8.5, 2]]))
+    assert.deepEqual(shape(notes), ['la:1@0', 'la:1@1', 'SP:4@2', 'la:1@6', 'SP:0.5@7', 'la:1@7.5', 'la:2@8.5'])
+    assert.deepEqual(timing, { rests: 2, breaths: 0, shortened: 0 })
+    assert.deepEqual(warnings, [])
+    // A rest is unvoiced: it takes the pitch of the note before it.
+    assert.equal(notes[4].midi, 62)
+    assert.equal(notes[2].role, 'rest')
+    assert.equal(notes[3].role, 'sing')
+  })
+  await check('leaves notes that run on unchanged', () => {
+    const { notes, timing } = compileScore(line([[0, 1], [1, 0.5], [1.5, 3]]))
+    assert.deepEqual(shape(notes), ['la:1@0', 'la:0.5@1', 'la:3@1.5'])
+    assert.deepEqual(timing, { rests: 0, breaths: 0, shortened: 0 })
+  })
+  await check('joins a silence too short to be a rest to the note before it', () => {
+    const { notes, timing } = compileScore(line([[0, 1], [1, 0.96], [2, 1]]))
+    assert.deepEqual(shape(notes), ['la:1@0', 'la:1@1', 'la:1@2'])
+    assert.equal(timing.rests, 0)
+  })
+  await check('ends a note where the next one starts when they overlap', () => {
+    const { notes, timing, warnings } = compileScore(line([[0, 2], [1.5, 1]]))
+    assert.deepEqual(shape(notes), ['la:1.5@0', 'la:1@1.5'])
+    assert.deepEqual(timing, { rests: 0, breaths: 0, shortened: 1 })
+    assert.match(warnings.join(' '), /note 1 was shortened by 0\.5 beat\(s\) because note 2 starts before it ends/)
+  })
+  await check('does not report a tick of legato overlap', () => {
+    const { warnings } = compileScore(line([[0, 1.02], [1, 1]]))
+    assert.deepEqual(warnings, [])
+  })
+  await check('refuses two notes that start together', () => {
+    assert.throws(() => compileScore(line([[4, 1, 60], [4, 1, 64]])), /notes 1 and 2 both start at beat 4 \(C4 and E4\); a singing line takes one note at a time/)
+  })
+  await check('numbers its messages from the first note of the range', () => {
+    assert.throws(() => compileScore(line([[4, 1, 60], [4, 1, 64]]), { first: 9 }), /notes 9 and 10 both start at beat 4/)
+  })
+  await check('is idempotent', () => {
+    const once = compileScore(line([[0, 1], [3, 1], [4, 2]])).notes
+    assert.deepEqual(shape(compileScore(once).notes), shape(once))
+  })
+  await check('does not change the notes it is given', () => {
+    const notes = line([[0, 1], [3, 1]])
+    notes.forEach((note) => Object.freeze(note))
+    Object.freeze(notes)
+    assert.deepEqual(shape(compileScore(notes).notes), ['la:1@0', 'SP:2@1', 'la:1@3'])
+  })
+  await check('keeps an SP written for a note as that note', () => {
+    const notes = line([[0, 1], [1, 1]])
+    notes[1].syllable = 'SP'
+    const compiled = compileScore(notes).notes
+    assert.deepEqual(compiled.map((note) => [note.role, note.syllable, note.dur]), [['sing', 'la', 1], ['sing', 'SP', 1]])
+  })
+  await check('accepts a compiled sequence', () => {
+    assertSequential(compileScore(line([[0, 1], [3, 1]])).notes)
+  })
+  await check('reports silence that was never compiled', () => {
+    assert.throws(() => assertSequential(line([[0, 1], [3, 1]]), 'test request'), /note 2 of test request starts 2 beat\(s\) after the previous note ends; silence has to be compiled/)
+  })
+  await check('reports an overlap that was never compiled', () => {
+    assert.throws(() => assertSequential(line([[0, 2], [1, 1]])), /note 2 of the synth request overlaps the previous note by 1 beat\(s\)/)
+  })
+  await check('ignores notes it cannot read', () => {
+    assertSequential(undefined)
+    assertSequential([null, 3])
+  })
+  await check('puts a breath at the end of an inner silence', () => {
+    const { notes, timing, segments } = compileScore(line([[0, 1], [1, 1], [2.5, 1]]), { breatheAfter: [2], bpm: 120 })
+    // The 0.5 beats of silence (0.25 s) all go to the breath, so no rest is left.
+    assert.deepEqual(shape(notes), ['la:1@0', 'la:1@1', 'AP:0.5@2', 'la:1@2.5'])
+    assert.deepEqual(timing, { rests: 0, breaths: 1, shortened: 0 })
+    assert.deepEqual(segments, [{ first: 0, last: 3 }])
+  })
+  await check('refuses a breath with no silence to go in', () => {
+    assert.throws(() => compileScore(line([[0, 1], [1, 1]]), { breatheAfter: [1] }), /only 0 s of silence follows note 1, but a breath needs 0\.15 s/)
+  })
+  await check('refuses a breath after the last note of the music', () => {
+    assert.throws(() => compileScore(line([[0, 1], [1, 1]]), { breatheAfter: [2] }), /note 2 is the last note/)
+  })
+  await check('refuses a breath on a note that is not being sung', () => {
+    assert.throws(() => compileScore(line([[0, 1], [1, 1]]), { first: 9, breatheAfter: [1] }), /note 1 is not being sung \(the notes are 9-10\)/)
+  })
+  await check('cuts the request where a line begins after a rest', () => {
+    const { notes, segments } = compileScore(line([[0, 1], [1, 1], [4, 1], [5, 1]]), { splitAfter: [2] })
+    assert.deepEqual(shape(notes), ['la:1@0', 'la:1@1', 'SP:2@2', 'la:1@4', 'la:1@5'])
+    // The rest between the two phrases belongs to neither of them.
+    assert.deepEqual(segments, [{ first: 0, last: 1 }, { first: 3, last: 4 }])
+  })
+  await check('keeps lines whose notes run on in one phrase', () => {
+    const { segments } = compileScore(line([[0, 1], [1, 1], [2, 1]]), { splitAfter: [2] })
+    assert.deepEqual(segments, [{ first: 0, last: 2 }])
+  })
+  await check('cuts at a rest too long for the service wherever it falls', () => {
+    const { segments } = compileScore(line([[0, 1], [1, 1], [31, 1]]), { maxRestBeats: 10 })
+    assert.deepEqual(segments, [{ first: 0, last: 1 }, { first: 3, last: 3 }])
+  })
+  await check('sends each line of the range as a phrase of its own', () => {
+    const request = score.singPayload(song, song.notes, song.lines, { syllables: syllablesOf(song.notes.length) })
+    assert.deepEqual(request.segments, [{ first: 0, last: 7 }, { first: 9, last: 12 }])
+    const second = score.singPayload(song, song.notes, song.lines, { range: 'p2', syllables: 'la la la la' })
+    assert.deepEqual(second.segments, [{ first: 0, last: 3 }])
+  })
+
+  console.log('\nsynth seam')
+  const mock = createMockSynth()
+  await check('resolveSynth fails loud when nothing is registered', () => {
+    assert.throws(() => service.resolveSynth(''), /no synth provider is registered/)
+  })
+  service.registerSynth(mock)
+  await check('resolveSynth picks the only provider', () => {
+    assert.equal(service.resolveSynth('').id, 'mock')
+  })
+  await check('resolveSynth rejects an unknown selection', () => {
+    assert.throws(() => service.resolveSynth('elevenlabs'), /no synth provider "elevenlabs"/)
+  })
+  await check('mock provider renders a WAV', async () => {
+    const result = await mock.synthesize({ notes: song.notes, lyrics: '啊', bpm: 120, meter: [4, 4] })
+    assert.equal(result.format, 'wav')
+    assert.ok(result.bytes.byteLength > 44)
+    assert.equal(new TextDecoder().decode(result.bytes.subarray(0, 4)), 'RIFF')
+  })
+  await check('DCsynth marks a rate limit as worth another attempt', async () => {
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = async () => new Response('busy', { status: 429, headers: { 'retry-after': '2' } })
+    try {
+      const provider = createDcsynthSynth(() => ({ dcsynthBaseUrl: 'https://example.test', dcsynthSinger: 'bank', dcsynthToken: 'test' }))
+      const error = await provider.synthesize({ notes: [{ midi: 72, start: 0, dur: 1, syllable: 'wan' }], lyrics: 'wan', bpm: 120, meter: [4, 4] }, new AbortController().signal)
+        .then(() => undefined, (failure) => failure)
+      assert.equal(error.retryable, true)
+      assert.equal(error.retryAfterMs, 2000)
+      assert.match(error.message, /HTTP 429/)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+  await check('DCsynth does not mark a rejected request as worth another attempt', async () => {
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = async () => new Response('bad lyric', { status: 400 })
+    try {
+      const provider = createDcsynthSynth(() => ({ dcsynthBaseUrl: 'https://example.test', dcsynthSinger: 'bank', dcsynthToken: 'test' }))
+      const error = await provider.synthesize({ notes: [{ midi: 72, start: 0, dur: 1, syllable: 'wan' }], lyrics: 'wan', bpm: 120, meter: [4, 4] }, new AbortController().signal)
+        .then(() => undefined, (failure) => failure)
+      assert.equal(error.retryable, undefined)
+      assert.match(error.message, /HTTP 400/)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+  await check('DCsynth rejects missing syllables before network access', async () => {
+    const provider = createDcsynthSynth(() => ({ dcsynthSinger: 'bank', synthKeyEnv: 'TEST_DCSYNTH_TOKEN' }))
+    await assert.rejects(provider.synthesize({ notes: [{ midi: 72, start: 0, dur: 1, syllable: '' }], lyrics: '', bpm: 120, meter: [4, 4] }, new AbortController().signal), /没有音节/)
+  })
+  await check('DCsynth refuses a hanzi syllable before network access', async () => {
+    const provider = createDcsynthSynth(() => ({ dcsynthSinger: 'bank', synthKeyEnv: 'TEST_DCSYNTH_TOKEN' }))
+    await assert.rejects(provider.synthesize({ notes: [{ midi: 72, start: 0, dur: 1, syllable: '行' }], lyrics: '行', bpm: 120, meter: [4, 4] }, new AbortController().signal), /只接收拼音音节/)
+  })
+  await check('DCsynth offers mono PCM, so a score can be rendered phrase by phrase', () => {
+    assert.equal(createDcsynthSynth(() => ({})).capabilities().pcm, true)
+  })
+  await check('DCsynth refuses notes that still carry silence between them', async () => {
+    const provider = createDcsynthSynth(() => ({ dcsynthBaseUrl: 'https://example.test', dcsynthSinger: 'bank', dcsynthToken: 'test' }))
+    const originalFetch = globalThis.fetch
+    let calls = 0
+    globalThis.fetch = async () => { calls += 1; return new Response('{}') }
+    try {
+      const notes = line([[0, 1], [3, 1]])
+      await assert.rejects(provider.synthesize({ notes, lyrics: 'la la', bpm: 120, meter: [4, 4] }, new AbortController().signal), /note 2 of the DCsynth request starts 2 beat\(s\)/)
+      assert.equal(calls, 0)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+  await check('DCsynth maps score units and encodes NDJSON PCM as WAV', async () => {
+    const previous = process.env.TEST_DCSYNTH_TOKEN
+    process.env.TEST_DCSYNTH_TOKEN = 'test-token'
+    const originalFetch = globalThis.fetch
+    let sent
+    globalThis.fetch = async (url, options) => {
+      sent = { url: String(url), body: JSON.parse(options.body), authorization: options.headers.authorization }
+      return new Response(`${JSON.stringify({ type: 'progress', status: 'executing' })}\n${JSON.stringify({ type: 'result', audio: { sampleRate: 8000, channels: 1, samples: [0, 0.5, -0.5] } })}\n`, { headers: { 'content-type': 'application/x-ndjson' } })
+    }
+    try {
+      const provider = createDcsynthSynth(() => ({ dcsynthBaseUrl: 'https://example.test', dcsynthSinger: 'bank-id', dcsynthEngine: 'diffsinger', dcsynthSpeaker: 'voice-a', synthKeyEnv: 'TEST_DCSYNTH_TOKEN' }))
+      const result = await provider.synthesize({ notes: [{ midi: 72, start: 0, dur: 1, syllable: 'wan' }], lyrics: 'wan', bpm: 120, meter: [4, 4] }, new AbortController().signal)
+      assert.equal(sent.url, 'https://example.test/v1/diffsinger/synth')
+      assert.equal(sent.authorization, 'Bearer test-token')
+      assert.deepEqual(sent.body.notes, [{ lyric: 'wan', midi: 72, duration: 0.5 }])
+      assert.equal(sent.body.speaker, 'voice-a')
+      assert.equal(result.format, 'wav')
+      assert.equal(new TextDecoder().decode(result.bytes.subarray(0, 4)), 'RIFF')
+      assert.equal(result.bytes.byteLength, 50)
+    } finally {
+      globalThis.fetch = originalFetch
+      if (previous === undefined) delete process.env.TEST_DCSYNTH_TOKEN
+      else process.env.TEST_DCSYNTH_TOKEN = previous
+    }
+  })
+  await check('WAV PCM clamps to signed 16-bit range', () => {
+    const wav = encodeWav([-2, 2], 8000)
+    const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength)
+    assert.equal(view.getInt16(44, true), -32768)
+    assert.equal(view.getInt16(46, true), 32767)
+  })
+
+  console.log('\ntimeline')
+  const { renderTimeline, PHRASE_LEAD_SECONDS, PHRASE_TAIL_SECONDS } = await import('../core/timeline.js')
+  const wav = await import('../core/wav.js')
+  const { decodeWav, encodeWav: encodePcm } = wav
+  /**
+   * A provider that answers every request with a constant level, 1 kHz: one
+   * tenth per call, so each answer can be told apart in the joined audio. It
+   * also remembers how many answers were in flight at once.
+   */
+  const levels = (delayMs = 0) => ({
+    id: 'levels', label: 'Constant levels', calls: [], inFlight: 0, peak: 0,
+    capabilities: () => ({ pcm: true }),
+    async synthesize(request) {
+      this.calls.push(request)
+      this.inFlight += 1
+      this.peak = Math.max(this.peak, this.inFlight)
+      try {
+        if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs))
+        const seconds = request.notes.reduce((sum, note) => sum + note.dur, 0) * 60 / request.bpm
+        return { bytes: encodePcm(new Float32Array(Math.round(seconds * 1000)).fill(this.calls.length / 10), 1000), format: 'wav', seconds }
+      } finally {
+        this.inFlight -= 1
+      }
+    },
+  })
+  const whole = score.singPayload(song, song.notes, song.lines, { syllables: syllablesOf(song.notes.length) })
+  /** Levels pass through 16-bit samples, so they are compared with a tolerance. */
+  const levelsAt = (samples, sampleRate, seconds) => seconds.map((second) => Math.round(samples[Math.round(second * sampleRate)] * 1000) / 1000)
+  await check('sends one request per phrase and lays each answer on the timeline', async () => {
+    const provider = levels()
+    const result = await renderTimeline(provider, whole)
+    const { sampleRate, samples } = decodeWav(result.bytes)
+    assert.equal(result.format, 'wav')
+    // The file gains the first phrase's 0.3 s lead and the last phrase's 0.3 s
+    // tail; the score's beat 0 sits one lead into the audio.
+    assert.equal(result.seconds, 7.6)
+    assert.equal(samples.length, 7600)
+    assert.equal(result.scoreSeconds, 7)
+    assert.equal(provider.calls.length, 2)
+    assert.deepEqual(levelsAt(samples, sampleRate, [0.3, 4.2, 4.4, 4.9, 5.1, 7.2]), [0.1, 0.1, 0, 0, 0.2, 0.2])
+    assert.equal(provider.calls[0].notes.length, 9)
+    assert.equal(provider.calls[0].notes[0].syllable, 'SP')
+    assert.equal(provider.calls[0].notes[0].dur * 0.5, PHRASE_LEAD_SECONDS)
+    assert.equal(provider.calls[1].notes[0].syllable, 'SP')
+    assert.equal(provider.calls[1].notes[0].dur * 0.5, PHRASE_LEAD_SECONDS)
+    assert.equal(provider.calls[1].notes.at(-1).syllable, 'SP')
+    assert.equal(provider.calls[1].notes.at(-1).dur * 0.5, PHRASE_TAIL_SECONDS)
+    assert.equal(provider.calls[1].notes[1].note, 9)
+    for (const call of provider.calls) assertSequential(call.notes)
+  })
+  await check('asks for no lead longer than the rest before the phrase', async () => {
+    const provider = levels()
+    const request = { ...compileScore(line([[0, 1], [1, 1], [2.2, 1]]), { splitAfter: [2] }), bpm: 120, meter: [4, 4] }
+    const { sampleRate, samples } = decodeWav((await renderTimeline(provider, request)).bytes)
+    // The rest is 0.2 beats (0.1 s), so the second phrase keeps a 0.1 s lead,
+    // and the first phrase's 0.3 s lead moves everything 0.3 s later.
+    assert.equal(provider.calls[1].notes[0].dur, 0.2)
+    assert.deepEqual(levelsAt(samples, sampleRate, [1.25, 1.35]), [0.1, 0.2])
+  })
+  await check('gives a single-phrase request the same lead and tail', async () => {
+    const provider = levels()
+    const request = { ...compileScore(line([[0, 1], [1, 1]]), { bpm: 120 }), bpm: 120, meter: [4, 4] }
+    assert.equal(request.segments.length, 1)
+    const result = await renderTimeline(provider, request)
+    assert.equal(provider.calls.length, 1)
+    assert.deepEqual(
+      provider.calls[0].notes.map((note) => [note.syllable, note.start, note.dur]),
+      [['SP', 0, 0.6], ['la', 0.6, 1], ['la', 1.6, 1], ['SP', 2.6, 0.6]],
+    )
+    // The answer is used as the service returned it, tail included.
+    assert.equal(result.seconds, 1.6)
+    assert.equal(result.scoreSeconds, 1)
+  })
+  await check('leaves a phrase made of nothing but rests to the silence', async () => {
+    const provider = levels()
+    const notes = line([[0, 1], [1, 1], [4, 1], [5, 1]])
+    notes[2].syllable = 'SP'
+    notes[3].syllable = 'SP'
+    const request = { ...compileScore(notes, { splitAfter: [2] }), bpm: 120, meter: [4, 4] }
+    const { samples } = decodeWav((await renderTimeline(provider, request)).bytes)
+    assert.equal(provider.calls.length, 1)
+    assert.equal(samples.length, 3300)
+    assert.deepEqual(levelsAt(samples, 1000, [0.5]), [0.1])
+    assert.deepEqual(levelsAt(samples, 1000, [2.3, 2.5]), [0, 0])
+  })
+  await check('sends the whole request as one when the provider returns no PCM', async () => {
+    const provider = { ...levels(), capabilities: () => ({}) }
+    await renderTimeline(provider, whole)
+    assert.equal(provider.calls.length, 1)
+    assert.equal(provider.calls[0], whole)
+  })
+  await check('names the phrase that could not be rendered', async () => {
+    const provider = levels()
+    const synthesize = provider.synthesize
+    provider.synthesize = async (request, signal) => {
+      if (provider.calls.length === 1) throw new Error('upstream said no')
+      return synthesize.call(provider, request, signal)
+    }
+    await assert.rejects(renderTimeline(provider, whole), /phrase 2 of 2 \(notes 9-12\) could not be rendered: upstream said no/)
+  })
+  await check('stops without asking for the next phrase once aborted', async () => {
+    const provider = levels()
+    const controller = new AbortController()
+    controller.abort(new Error('the caller left'))
+    await assert.rejects(renderTimeline(provider, whole, controller.signal), /the caller left/)
+    assert.equal(provider.calls.length, 0)
+  })
+  await check('sings a breath right after the phrase it follows', async () => {
+    const provider = levels()
+    const request = score.singPayload(song, song.notes, song.lines, { lyrics: lineEntries(), breatheAfter: [8] })
+    const { sampleRate, samples } = decodeWav((await renderTimeline(provider, request)).bytes)
+    assert.equal(samples.length, 7600)
+    // The breath closes phrase 1; phrase 2 opens with the lead the compiler gave it.
+    assert.equal(provider.calls[0].notes.at(-1).syllable, 'AP')
+    assert.deepEqual(provider.calls[1].notes.slice(0, 2).map((note) => [note.syllable, note.start, note.dur]), [['SP', 0, 0.6], ['la', 0.6, 1]])
+    assert.deepEqual(levelsAt(samples, sampleRate, [4.2, 4.7, 4.9, 7.2]), [0.1, 0.1, 0, 0.2])
+  })
+  await check('sends at most the configured number of phrases at once', async () => {
+    const request = { ...compileScore(line([[0, 1], [2, 1], [4, 1], [6, 1]]), { splitAfter: [1, 2, 3], bpm: 120 }), bpm: 120, meter: [4, 4] }
+    assert.equal(request.segments.length, 4)
+    const together = levels(15)
+    await renderTimeline(together, request, undefined, { concurrency: 2 })
+    assert.equal(together.calls.length, 4)
+    assert.equal(together.peak, 2)
+    const one = levels(15)
+    await renderTimeline(one, request, undefined, { concurrency: 1 })
+    assert.equal(one.peak, 1)
+  })
+  await check('keeps the score order when answers arrive out of order', async () => {
+    const request = { ...compileScore(line([[0, 1], [2, 1], [4, 1]]), { splitAfter: [1, 2], bpm: 120 }), bpm: 120, meter: [4, 4] }
+    /** @type {((level: number) => void)[]} */
+    const held = []
+    const provider = {
+      id: 'held', label: 'Held answers', calls: [], peak: 0,
+      capabilities: () => ({ pcm: true }),
+      synthesize(phrase) {
+        this.calls.push(phrase)
+        this.peak = Math.max(this.peak, this.calls.length)
+        return new Promise((resolve) => {
+          held.push((level) => {
+            const seconds = phrase.notes.reduce((sum, note) => sum + note.dur, 0) * 60 / phrase.bpm
+            resolve({ bytes: encodePcm(new Float32Array(Math.round(seconds * 1000)).fill(level), 1000), format: 'wav', seconds })
+          })
+        })
+      },
+    }
+    const rendered = renderTimeline(provider, request, undefined, { concurrency: 3 })
+    while (held.length < 3) await new Promise((resolve) => setTimeout(resolve, 1))
+    // Answer last phrase first: the join must still follow the score.
+    held[2](0.3)
+    held[1](0.2)
+    held[0](0.1)
+    const { sampleRate, samples } = decodeWav((await rendered).bytes)
+    assert.deepEqual(levelsAt(samples, sampleRate, [0.4, 0.9, 1.4, 1.9, 2.4]), [0.1, 0, 0.2, 0, 0.3])
+  })
+  await check('tries a phrase again when the failure says it is transient', async () => {
+    const provider = levels()
+    let attempts = 0
+    const flaky = {
+      ...provider,
+      async synthesize(request, signal) {
+        attempts += 1
+        if (attempts === 2) throw Object.assign(new Error('busy'), { retryable: true, retryAfterMs: 0 })
+        return provider.synthesize(request, signal)
+      },
+    }
+    const result = await renderTimeline(flaky, whole, undefined, { concurrency: 1, retries: 2 })
+    assert.equal(result.seconds, 7.6)
+    // Phrase 1, then phrase 2 twice: only the failed phrase was sent again.
+    assert.equal(attempts, 3)
+    assert.deepEqual(provider.calls.map((call) => call.notes.filter((note) => note.note !== undefined).at(-1).note), [8, 12])
+  })
+  await check('does not send a phrase again when the failure is final', async () => {
+    const provider = { id: 'final', label: 'Final', calls: 0, capabilities: () => ({ pcm: true }),
+      async synthesize() { this.calls += 1; throw new Error('bad lyric') } }
+    await assert.rejects(
+      () => renderTimeline(provider, whole, undefined, { concurrency: 1, retries: 2 }),
+      /phrase 1 of 2 \(notes 1-8\) could not be rendered: bad lyric/,
+    )
+    assert.equal(provider.calls, 1)
+  })
+  await check('says how many attempts a phrase took', async () => {
+    const provider = { id: 'busy', label: 'Busy', calls: 0, capabilities: () => ({ pcm: true }),
+      async synthesize() { this.calls += 1; throw Object.assign(new Error('busy'), { retryable: true, retryAfterMs: 0 }) } }
+    await assert.rejects(
+      () => renderTimeline(provider, whole, undefined, { concurrency: 1, retries: 2 }),
+      /phrase 1 of 2 \(notes 1-8\) could not be rendered, after 3 attempts: busy/,
+    )
+    assert.equal(provider.calls, 3)
+  })
+  await check('stops the phrases still in flight when one can never succeed', async () => {
+    const request = { ...compileScore(line([[0, 1], [2, 1], [4, 1], [6, 1]]), { splitAfter: [1, 2, 3], bpm: 120 }), bpm: 120, meter: [4, 4] }
+    const provider = levels(10)
+    const dying = {
+      ...provider,
+      async synthesize(request, signal) {
+        if (request.notes.at(-1).note === 2) throw new Error('nope')
+        return provider.synthesize(request, signal)
+      },
+    }
+    await assert.rejects(
+      () => renderTimeline(dying, request, undefined, { concurrency: 2, retries: 2 }),
+      /phrase 2 of 4 \(notes 2-2\) could not be rendered: nope/,
+    )
+    // Phrase 1 was already in flight; phrase 4 is never sent.
+    assert.deepEqual(provider.calls.map((call) => call.notes.at(-1).note), [1])
+  })
+  await check('reuses the phrases that came back when a render is tried again', async () => {
+    const { createPhraseCache } = await import('../core/phrase-cache.js')
+    const cache = createPhraseCache()
+    const provider = levels()
+    let failOnce = true
+    const flaky = {
+      ...provider,
+      async synthesize(request, signal) {
+        if (failOnce && request.notes.some((note) => note.note === 12)) {
+          failOnce = false
+          throw new Error('nope')
+        }
+        return provider.synthesize(request, signal)
+      },
+    }
+    await assert.rejects(
+      () => renderTimeline(flaky, whole, undefined, { concurrency: 1, retries: 0, cache }),
+      /phrase 2 of 2 \(notes 9-12\) could not be rendered: nope/,
+    )
+    assert.equal(cache.size(), 1)
+    const result = await renderTimeline(flaky, whole, undefined, { concurrency: 1, retries: 0, cache })
+    const { sampleRate, samples } = decodeWav(result.bytes)
+    assert.equal(result.seconds, 7.6)
+    // Only the phrase that failed was sent again; the first one came from the cache.
+    assert.deepEqual(provider.calls.map((call) => call.notes.filter((note) => note.note !== undefined).at(-1).note), [8, 12])
+    assert.deepEqual(levelsAt(samples, sampleRate, [0.4, 5.1]), [0.1, 0.2])
+  })
+  await check('a phrase signature follows the words and the notes', async () => {
+    const { phraseSignature } = await import('../core/phrase-cache.js')
+    const phrase = { notes: [{ midi: 60, start: 0, dur: 1, syllable: 'la', role: 'sing' }], lyrics: 'la', bpm: 120, meter: [4, 4], voice: 'v1' }
+    const base = phraseSignature('mock', phrase)
+    assert.equal(base, phraseSignature('mock', { ...phrase }))
+    assert.notEqual(base, phraseSignature('dcsynth', phrase))
+    assert.notEqual(base, phraseSignature('mock', { ...phrase, lyrics: 'lu', notes: [{ ...phrase.notes[0], syllable: 'lu' }] }))
+    assert.notEqual(base, phraseSignature('mock', { ...phrase, voice: 'v2' }))
+    assert.notEqual(base, phraseSignature('mock', { ...phrase, bpm: 100 }))
+  })
+  await check('WAV round-trips through 16-bit mono', () => {
+    const { sampleRate, samples } = decodeWav(encodeWav([-1, -0.5, 0, 0.5, 1], 8000))
+    assert.equal(sampleRate, 8000)
+    assert.deepEqual([...samples].map((value) => Math.round(value * 100) / 100), [-1, -0.5, 0, 0.5, 1])
+    assert.throws(() => decodeWav(new Uint8Array(44)), /not a RIFF\/WAVE file/)
+  })
+
+  console.log('\nlibrary')
+  const sha = library.putSource(midi)
+  library.putSong(song)
+  await check('stores sources by content hash', () => {
+    assert.match(sha, /^[0-9a-f]{64}$/)
+    assert.equal(library.readSource(sha).byteLength, midi.byteLength)
+  })
+  await check('round-trips a song', () => {
+    assert.equal(library.getSong(song.id).title, 'Test Song')
+    assert.equal(library.listSongs().length, 1)
+  })
+  await check('appends and finds a variant', () => {
+    library.addVariant(song.id, { id: 'v1', name: 'low', ops: [{ kind: 'transpose', range: 'p1', semitones: -2 }] })
+    const stored = library.getSong(song.id)
+    assert.equal(stored.variants.length, 1)
+    assert.equal(library.findVariant(stored, 'v1').name, 'low')
+  })
+  await check('migrates a version-1 library to 1-based lines', () => {
+    const path = join(tempHome, 'svs', 'library.json')
+    const original = readFileSync(path, 'utf8')
+    const current = library.getSong(song.id)
+    const legacy = {
+      version: 1,
+      songs: [{
+        ...current,
+        phrases: current.lines.map((line, index) => ({ ...line, i: index })),
+        variants: [{ id: 'v9', name: 'legacy', ops: [{ kind: 'transpose', range: 'p0..p1', semitones: 1 }] }],
+      }],
+    }
+    delete legacy.songs[0].lines
+    delete legacy.songs[0].segmentation
+    delete legacy.songs[0].intro
+    delete legacy.songs[0].createdAt
+    delete legacy.songs[0].updatedAt
+    delete legacy.songs[0].manual
+    delete legacy.songs[0].annotations
+    try {
+      writeFileSync(path, JSON.stringify(legacy), 'utf8')
+      const migrated = library.getSong(song.id)
+      assert.equal(migrated.lines[0].i, 1)
+      assert.equal(migrated.lines[1].i, 2)
+      assert.equal(migrated.variants[0].ops[0].range, 'p1..p2')
+      assert.equal(migrated.intro, '')
+      assert.deepEqual(migrated.annotations, [])
+      assert.equal(typeof migrated.createdAt, 'string')
+      assert.equal(migrated.segmentation.mode, 'gap')
+      assert.equal(migrated.phrases, undefined)
+    } finally {
+      writeFileSync(path, original, 'utf8')
+    }
+  })
+  await check('migrates a version-2 library from phrases to lines', () => {
+    const path = join(tempHome, 'svs', 'library.json')
+    const original = readFileSync(path, 'utf8')
+    const current = library.getSong(song.id)
+    const legacy = {
+      version: 2,
+      songs: [{
+        ...current,
+        phrases: current.lines,
+      }],
+    }
+    delete legacy.songs[0].lines
+    delete legacy.songs[0].segmentation
+    try {
+      writeFileSync(path, JSON.stringify(legacy), 'utf8')
+      const migrated = library.getSong(song.id)
+      assert.equal(migrated.lines.length, 2)
+      assert.equal(migrated.lines[0].i, 1)
+      assert.equal(migrated.phrases, undefined)
+      assert.equal(migrated.segmentation.mode, 'gap')
+      assert.equal(migrated.segmentation.gapBeats, 1.5)
+    } finally {
+      writeFileSync(path, original, 'utf8')
+    }
+  })
+
+  console.log('\ncommand parsing')
+  console.log('\nannotations')
+  await check('normalizeAnnotations validates line, kind, text and ids', () => {
+    const list = annotations.normalizeAnnotations([
+      { line: 1, kind: 'sing', text: ' 轻声 ' },
+      { id: 'an_abcd1234', line: 2, kind: 'section', text: '副歌' },
+    ], 2)
+    assert.match(list[0].id, /^an_[0-9a-z]{4,32}$/)
+    assert.deepEqual(list[0], { id: list[0].id, line: 1, kind: 'sing', text: '轻声' })
+    assert.equal(list[1].id, 'an_abcd1234')
+    assert.throws(() => annotations.normalizeAnnotations([{ line: 3, text: 'x' }], 2), /choose 1\.\.2/)
+    assert.throws(() => annotations.normalizeAnnotations([{ line: 1, text: 'x', kind: 'loud' }], 2), /kind/)
+    assert.throws(() => annotations.normalizeAnnotations([{ line: 1, text: ' ' }], 2), /non-empty/)
+    assert.throws(() => annotations.normalizeAnnotations([{ line: 1, text: 'a\nb' }], 2), /one line/)
+    assert.throws(() => annotations.normalizeAnnotations([{ line: 1, text: 'x', id: 'bad' }], 2), /ids are generated/)
+    assert.throws(
+      () => annotations.normalizeAnnotations([{ line: 1, text: 'x', id: 'an_abcd1234' }, { line: 2, text: 'y', id: 'an_abcd1234' }], 2),
+      /repeats id/,
+    )
+    assert.throws(() => annotations.normalizeAnnotations('x', 2), /array/)
+  })
+  await check('remapAnnotations follows the first note of its old line', () => {
+    const oldLines = score.buildLines(song.notes, [8])
+    const newLines = score.buildLines(song.notes, [2, 4, 8])
+    const input = [{ id: 'an_abcd1234', line: 2, kind: 'section', text: '副歌' }]
+    // Old line 2 starts at note 8, which is line 4 of the new split.
+    assert.equal(annotations.remapAnnotations(input, oldLines, newLines)[0].line, 4)
+    const first = annotations.remapAnnotations(input.map((entry) => ({ ...entry, line: 1 })), oldLines, newLines)
+    assert.equal(first[0].line, 1)
+  })
+
+  const { tokenize, parseTokens, parseLyricBlocks } = await import('../core/cli.js')
+  await check('tokenize keeps quoted arguments together', () => {
+    assert.deepEqual(tokenize('song rename sq_1 "晚风 轻"'), ['song', 'rename', 'sq_1', '晚风 轻'])
+  })
+  await check('tokenize reports an unterminated quote', () => {
+    assert.throws(() => tokenize('song show "abc'), /not closed/)
+  })
+  await check('parseTokens splits flags from positionals', () => {
+    const { positional, flags } = parseTokens(tokenize('lyrics show sq_1 --lines 1,3 --json'))
+    assert.deepEqual(positional, ['lyrics', 'show', 'sq_1'])
+    assert.equal(flags.get('lines'), '1,3')
+    assert.equal(flags.get('json'), true)
+  })
+  await check('parseLyricBlocks reads several blocks and ignores outside text', () => {
+    const blocks = parseLyricBlocks('junk\n# START_UPDATE 1\n啊啊\n# END_UPDATE\n# START_UPDATE 3\n哦\n# END_UPDATE\ntail')
+    assert.deepEqual(blocks, [{ line: 1, text: '啊啊' }, { line: 3, text: '哦' }])
+  })
+  await check('parseLyricBlocks accepts the number on the first content line', () => {
+    assert.deepEqual(parseLyricBlocks('# START_UPDATE\n2:\n啊啊\n# END_UPDATE'), [{ line: 2, text: '啊啊' }])
+  })
+  await check('parseLyricBlocks rejects an unclosed block', () => {
+    assert.throws(() => parseLyricBlocks('# START_UPDATE 1\n啊啊'), /never closed/)
+  })
+  await check('parseLines expands ranges and rejects out-of-range lines', () => {
+    assert.deepEqual(score.parseLines('1,3-5', 5), [1, 3, 4, 5])
+    assert.throws(() => score.parseLines('6', 5), /outside this song \(1\.\.5\)/)
+  })
+
+  console.log('\nhost wiring')
+  const { apply } = await import('../index.js')
+  /** @type {any[]} */ const tools = []
+  /** @type {any[]} */ const routes = []
+  /** @type {Map<string, any>} */ const provided = new Map()
+  const ctx = {
+    tools: { register: (tool) => { tools.push(tool); return () => {} } },
+    provide: (key, value) => { provided.set(key, value) },
+    get: (key) => (key === 'webServer' ? ctx.webServer : provided.get(key)),
+    inject: (_names, callback) => callback(ctx),
+    effect: (fn) => fn(),
+    webServer: { host: '127.0.0.1', port: 3080, register: (route) => { routes.push(route); return () => {} } },
+  }
+  apply(ctx)
+  const published = provided.get('svs')
+  const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]))
+  await check('provides ctx.svs and registers three tools', () => {
+    assert.ok(published instanceof SvsService)
+    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['svs', 'svs_edit', 'svs_sing'])
+  })
+  await check('registers the /svs route', () => {
+    assert.equal(routes.length, 1)
+    assert.equal(routes[0].path, '/svs')
+  })
+
+  const run = async (command, input) => {
+    const args = input === undefined ? { command } : { command, input }
+    return (await byName.svs.execute(args, {})).output
+  }
+  let copyId = ''
+
+  await check('svs help prints the grammar', async () => {
+    const output = await run('help')
+    assert.match(output, /svs song list/)
+    assert.match(output, /song breaks/)
+    assert.match(output, /annotations add/)
+    assert.match(output, /START_UPDATE/)
+    assert.match(output, /1-based/)
+  })
+  await check('svs caps lists the registered surfaces', async () => {
+    const output = await run('caps')
+    assert.match(output, /importers: midi/)
+    assert.match(output, /operations: transpose/)
+  })
+  await check('svs song list shows title and intro', async () => {
+    await run(`song intro ${song.id} 一首测试曲`)
+    const output = await run('song list')
+    assert.match(output, /Test Song/)
+    assert.match(output, /一首测试曲/)
+  })
+  await check('svs song list --json is machine readable', async () => {
+    const parsed = JSON.parse(await run('song list --json'))
+    assert.equal(parsed.songs[0].id, song.id)
+    assert.equal(parsed.songs[0].intro, '一首测试曲')
+  })
+  await check('svs song rename changes the title', async () => {
+    const output = await run(`song rename ${song.id} 新标题`)
+    assert.match(output, /Renamed/)
+    assert.equal(library.getSong(song.id).title, '新标题')
+  })
+  await check('svs song intro sets and clears the intro', async () => {
+    await run(`song intro ${song.id} 普通简介`)
+    assert.equal(library.getSong(song.id).intro, '普通简介')
+    await run(`song intro ${song.id}`)
+    assert.equal(library.getSong(song.id).intro, '')
+  })
+  await check('svs song copy makes an independent song', async () => {
+    const output = await run(`song copy ${song.id} --title 副本`)
+    copyId = /to (sq_[0-9a-f]+)/.exec(output)[1]
+    const copy = library.getSong(copyId)
+    assert.equal(copy.title, '副本')
+    assert.equal(copy.copiedFrom.songId, song.id)
+    assert.equal(copy.notes.length, song.notes.length)
+    await run(`song rename ${copyId} 副本二`)
+    assert.equal(library.getSong(song.id).title, '新标题')
+    assert.equal(library.getSong(copyId).title, '副本二')
+  })
+  await check('svs lyrics show numbers lines from 1 and marks the silence', async () => {
+    const output = await run(`lyrics show ${song.id}`)
+    assert.match(output, /1│ 晚风穿过旧站台啊 {2}\(8 notes · 1–8\) · rest after 8: 1 s/)
+    assert.match(output, /2│ .*\(4 notes · 9–12\)/)
+  })
+  await check('svs lyrics show --lines selects a subset', async () => {
+    const parsed = JSON.parse(await run(`lyrics show ${song.id} --lines 2 --json`))
+    assert.deepEqual(parsed.lines.map((entry) => entry.line), [2])
+  })
+  await check('svs notes show returns midi rows for a line', async () => {
+    const parsed = JSON.parse(await run(`notes show ${song.id} --lines 2 --json`))
+    assert.equal(parsed.lines[0].line, 2)
+    assert.equal(parsed.lines[0].notes.length, 4)
+    assert.equal(parsed.lines[0].notes[0].midi, 60)
+  })
+  await check('svs lyrics show reports the silence in JSON too', async () => {
+    const parsed = JSON.parse(await run(`lyrics show ${song.id} --json`))
+    assert.deepEqual(parsed.lines[0].rests, [{ after: 8, beats: 2, seconds: 1 }])
+    assert.equal(parsed.lines[0].first, 1)
+    assert.equal(parsed.lines[0].last, 8)
+    assert.equal(parsed.lines[1].rests.length, 0)
+  })
+  await check('svs annotations add, show, update and remove round-trip', async () => {
+    const copy = library.copySong(song.id, { title: 'Annotated' })
+    try {
+      const added = await run(`annotations add ${copy.id} --line 1 --kind sing "轻声，句尾渐弱"`)
+      assert.match(added, /Added an_[0-9a-z]{4,32} to line 1 \[演唱\] 轻声，句尾渐弱/)
+      const shown = JSON.parse(await run(`annotations show ${copy.id} --json`))
+      assert.equal(shown.total, 1)
+      assert.equal(shown.lines[0].line, 1)
+      assert.equal(shown.lines[0].annotations[0].kind, 'sing')
+      assert.equal(shown.lines[0].annotations[0].text, '轻声，句尾渐弱')
+      const annotationId = shown.lines[0].annotations[0].id
+      assert.match(await run(`annotations show ${copy.id}`), new RegExp(annotationId))
+      const listed = await run('song list')
+      assert.match(listed, /ANN/)
+      assert.match(listed, new RegExp(`${copy.id}.*\\b1\\b`))
+
+      const lyrics = await run(`lyrics show ${copy.id}`)
+      assert.match(lyrics, /↳ \[演唱\] 轻声，句尾渐弱/)
+      const lyricsJson = JSON.parse(await run(`lyrics show ${copy.id} --json`))
+      assert.equal(lyricsJson.lines[0].annotations[0].id, annotationId)
+      const songShow = await run(`song show ${copy.id}`)
+      assert.match(songShow, /annotations: 1/)
+      assert.match(songShow, /line 1 \[演唱\] 轻声，句尾渐弱/)
+      assert.equal(JSON.parse(await run(`song show ${copy.id} --json`)).annotations[0].id, annotationId)
+
+      const updated = await run(`annotations update ${copy.id} ${annotationId} --line 2 --kind section "副歌从这里开始"`)
+      assert.match(updated, /Updated/)
+      const after = JSON.parse(await run(`annotations show ${copy.id} --json`))
+      assert.equal(after.lines[0].line, 2)
+      assert.equal(after.lines[0].annotations[0].kind, 'section')
+      assert.equal(after.lines[0].annotations[0].text, '副歌从这里开始')
+
+      await run(`annotations remove ${copy.id} ${annotationId}`)
+      assert.equal(JSON.parse(await run(`annotations show ${copy.id} --json`)).total, 0)
+    } finally {
+      library.removeSong(copy.id)
+    }
+  })
+  await check('svs annotations clear needs --yes and can target one line', async () => {
+    const copy = library.copySong(song.id, { title: 'Clear Annotations' })
+    try {
+      await run(`annotations add ${copy.id} --line 1 第一行提示`)
+      await run(`annotations add ${copy.id} --line 2 第二行提示`)
+      await assert.rejects(() => run(`annotations clear ${copy.id}`), /without --yes/)
+      const one = JSON.parse(await run(`annotations clear ${copy.id} --line 1 --yes --json`))
+      assert.equal(one.removed, 1)
+      assert.equal(JSON.parse(await run(`annotations show ${copy.id} --json`)).total, 1)
+      const all = JSON.parse(await run(`annotations clear ${copy.id} --yes --json`))
+      assert.equal(all.removed, 1)
+    } finally {
+      library.removeSong(copy.id)
+    }
+  })
+  await check('svs annotations reject unknown lines, kinds, text and ids', async () => {
+    await assert.rejects(() => run(`annotations add ${song.id} --line 99 x`), /outside this song/)
+    await assert.rejects(() => run(`annotations add ${song.id} --line 1 --kind loud x`), /not one of/)
+    await assert.rejects(() => run(`annotations add ${song.id} --line 1`), /needs text/)
+    await assert.rejects(() => run(`annotations update ${song.id} an_abcd1234 x`), /no annotation/)
+  })
+  await check('svs notes show numbers the notes and marks the silence', async () => {
+    const output = await run(`notes show ${song.id} --lines 1`)
+    assert.match(output, /^line 1 \(8 note\(s\) · 1–8\)$/m)
+    assert.match(output, /^\s+1\s+C4\s+start\s+0\s+dur\s+1/m)
+    assert.match(output, /rest 1 s/)
+    const parsed = JSON.parse(await run(`notes show ${song.id} --lines 1 --json`))
+    assert.equal(parsed.lines[0].notes[0].number, 1)
+    assert.equal(parsed.lines[0].notes[7].rest, 1)
+    assert.equal(parsed.lines[0].notes[0].rest, undefined)
+  })
+  await check('svs lyrics show and notes show can read a variant', async () => {
+    const lyrics = JSON.parse(await run(`lyrics show ${song.id} --variant v1 --json`))
+    assert.equal(lyrics.variant, 'v1')
+    assert.equal(lyrics.lines.length, 2)
+    const notes = JSON.parse(await run(`notes show ${song.id} --variant v1 --lines 1 --json`))
+    assert.equal(notes.lines[0].notes[0].number, 1)
+    assert.equal(notes.lines[0].notes[0].midi, 58)
+    await assert.rejects(() => run(`lyrics show ${song.id} --variant v99 --json`), /has no variant "v99"/)
+  })
+  await check('svs lyrics update rewrites one line from a block', async () => {
+    await run(`lyrics update ${song.id}`, '# START_UPDATE 1\n新词八个字啊啊啊\n# END_UPDATE')
+    assert.equal(library.getSong(song.id).lines[0].lyric, '新词八个字啊啊啊')
+  })
+  await check('svs lyrics update ignores text outside the markers', async () => {
+    await run(`lyrics update ${song.id}`, `随便什么旧内容\n# START_UPDATE 2\n新二行啊\n# END_UPDATE\n尾巴`)
+    assert.equal(library.getSong(song.id).lines[1].lyric, '新二行啊')
+  })
+  await check('svs lyrics update refuses a syllable mismatch', async () => {
+    await assert.rejects(() => run(`lyrics update ${song.id}`, '# START_UPDATE 1\n太短\n# END_UPDATE'), /line 1 has 8 note\(s\).*2 syllable/)
+  })
+  await check('svs lyrics update is atomic across blocks', async () => {
+    const before = library.getSong(song.id).lines.map((phrase) => phrase.lyric)
+    await assert.rejects(
+      () => run(`lyrics update ${song.id}`, '# START_UPDATE 1\n八个音节的新词啊\n# END_UPDATE\n# START_UPDATE 2\n短\n# END_UPDATE'),
+      /line 2 has 4 note\(s\)/,
+    )
+    assert.deepEqual(library.getSong(song.id).lines.map((phrase) => phrase.lyric), before)
+  })
+  await check('svs_edit stores a variant', async () => {
+    const value = await byName.svs_edit.execute({ songId: song.id, ops: [{ kind: 'transpose', range: 'p2', semitones: 2 }], name: 'high' }, {})
+    assert.equal(value.variantId, 'v2')
+    assert.equal(library.getSong(song.id).variants.length, 2)
+  })
+  await check('svs_sing renders through the selected provider', async () => {
+    library.writeConfig({ synthProvider: 'mock' })
+    published.registerSynth(createMockSynth())
+    const value = await byName.svs_sing.execute({ songId: song.id, range: 'p1', syllables: syllablesOf(song.lines[0].notes) }, { signal: new AbortController().signal })
+    assert.equal(value.status, 'ready')
+    assert.equal(value.provider, 'mock')
+    assert.match(value.url, /^http:\/\/127\.0\.0\.1:3080\/svs\/media\//)
+    assert.equal(value.notes, 8)
+    assert.equal(value.rests, undefined)
+  })
+  await check('svs_sing keeps the silence of the whole song and reports the rests', async () => {
+    const value = await byName.svs_sing.execute({ songId: song.id, syllables: syllablesOf(song.notes.length) }, { signal: new AbortController().signal })
+    assert.equal(value.status, 'ready')
+    assert.equal(value.notes, 12)
+    assert.equal(value.rests, 1)
+    // 14 beats at 120 BPM, plus the 0.3 s lead and 0.3 s tail of the timeline.
+    assert.equal(value.seconds, 7.6)
+    assert.equal(value.warning, undefined)
+  })
+  await check('svs_sing takes the lyrics line by line and a breath', async () => {
+    const value = await byName.svs_sing.execute({ songId: song.id, lines: lineEntries(), breatheAfter: [8] }, { signal: new AbortController().signal })
+    assert.equal(value.status, 'ready')
+    assert.equal(value.notes, 12)
+    assert.equal(value.rests, 2)
+    assert.equal(value.breaths, 1)
+    assert.equal(value.seconds, 7.6)
+  })
+  await check('svs_sing passes on a note the compiler had to shorten', async () => {
+    const variantId = `v${library.getSong(song.id).variants.length + 1}`
+    const variant = await byName.svs_edit.execute({ songId: song.id, ops: [{ kind: 'shift', range: 'p2', beats: -2.5 }], name: 'early' }, {})
+    assert.equal(variant.variantId, variantId)
+    const value = await byName.svs_sing.execute({ songId: song.id, variantId, syllables: syllablesOf(song.notes.length) }, { signal: new AbortController().signal })
+    assert.match(value.warning, /note 8 was shortened by 0\.5 beat\(s\) because note 9 starts before it ends/)
+  })
+  await check('svs_sing warns when the audio is shorter than the score', async () => {
+    const { silenceWav } = await import('../core/synth/mock.js')
+    const short = { id: 'short', label: 'Short render', async synthesize() { return { bytes: silenceWav(1), format: 'wav', seconds: 1 } } }
+    const nearly = { id: 'nearly', label: 'Nearly long enough', async synthesize() { return { bytes: silenceWav(6.6), format: 'wav', seconds: 6.6 } } }
+    published.registerSynth(short)
+    published.registerSynth(nearly)
+    try {
+      library.writeConfig({ synthProvider: 'short' })
+      const lost = await byName.svs_sing.execute({ songId: song.id, syllables: syllablesOf(song.notes.length) }, { signal: new AbortController().signal })
+      assert.match(lost.warning, /the audio covers 1\.0s of the 7\.0s score, so the service may have dropped rests/)
+      // A little under the score is an ordinary release, not a lost rest.
+      library.writeConfig({ synthProvider: 'nearly' })
+      const kept = await byName.svs_sing.execute({ songId: song.id, syllables: syllablesOf(song.notes.length) }, { signal: new AbortController().signal })
+      assert.equal(kept.warning, undefined)
+    } finally {
+      library.writeConfig({ synthProvider: 'mock' })
+    }
+  })
+  await check('svs song delete requires --yes', async () => {
+    await assert.rejects(() => run(`song delete ${copyId}`), /without --yes/)
+    assert.ok(library.getSong(copyId) !== undefined)
+  })
+  await check('svs song delete removes the song', async () => {
+    const output = await run(`song delete ${copyId} --yes`)
+    assert.match(output, /Deleted/)
+    assert.equal(library.getSong(copyId), undefined)
+  })
+  await check('svs song retime re-derives a wrong stored bpm from the source', async () => {
+    const sha = library.putSource(SLOW_MIDI)
+    const slow = service.import(SLOW_MIDI, { name: 'slow.mid' }).imported
+    const wrong = score.buildSong({
+      id: 'sq_retime', title: 'Slow', source: { sha256: sha, name: 'slow.mid', bytes: SLOW_MIDI.byteLength, importer: 'midi' },
+      imported: slow, candidateId: 't1c0', phraseGapBeats: 1.5,
+    }).song
+    wrong.bpm = 120
+    wrong.durationSec = 12
+    library.putSong(wrong)
+    const output = await run('song retime sq_retime')
+    assert.match(output, /120 → 54 BPM/)
+    const fixed = library.getSong('sq_retime')
+    assert.equal(fixed.bpm, 54)
+    // 14 beats at 54 BPM; the wrong 120 would have said 7s.
+    assert.equal(fixed.durationSec, 15.6)
+    assert.equal(fixed.tempo.toBpm, 54)
+    assert.match(await run('song retime sq_retime'), /already uses 54 BPM/)
+    library.removeSong('sq_retime')
+  })
+
+  console.log('\nthird-party extension')
+  published.registerOperation({
+    kind: 'harmonize',
+    summary: 'Duplicate the range a third above.',
+    fields: ['range'],
+    apply({ notes, range }) {
+      const next = notes.map((note) => ({ ...note }))
+      const extra = next.slice(range.first, range.last + 1).map((note) => {
+        const midi = note.midi + 4
+        return { ...note, midi, pitch: midiName(midi) }
+      })
+      return [...next, ...extra].sort((a, b) => a.start - b.start || a.midi - b.midi)
+    },
+  })
+  published.registerSynth({
+    id: 'thirdparty',
+    label: 'Third party service',
+    synthesize: async () => ({ url: 'https://example.test/rendered.mp3', seconds: 1 }),
+  })
+  await check('a new operation becomes usable and advertised', async () => {
+    const capabilities = await run('caps')
+    assert.match(capabilities, /harmonize/)
+    const value = await byName.svs_edit.execute({ songId: song.id, ops: [{ kind: 'harmonize', range: 'p1' }], name: 'harmony' }, {})
+    assert.ok(value.notes > 12)
+  })
+  await check('selecting a new provider routes singing through it', async () => {
+    library.writeConfig({ synthProvider: 'thirdparty' })
+    const value = await byName.svs_sing.execute({ songId: song.id, syllables: syllablesOf(song.notes.length) }, { signal: new AbortController().signal })
+    assert.equal(value.status, 'ready')
+    assert.equal(value.provider, 'thirdparty')
+    assert.equal(value.url, 'https://example.test/rendered.mp3')
+  })
+  await check('ambiguous selection is rejected', async () => {
+    library.writeConfig({ synthProvider: '' })
+    assert.throws(() => published.resolveSynth(''), /several synth providers/)
+  })
+
+  console.log('\nrender jobs')
+  // A provider that only finishes when the gate opens, plus an abortable wait.
+  /** @type {() => void} */
+  let openGate = () => {}
+  let gate = new Promise((resolve) => { openGate = resolve })
+  const resetGate = () => { gate = new Promise((resolve) => { openGate = resolve }) }
+  const abortRejection = (signal) => new Promise((_resolve, reject) => {
+    if (signal.aborted) { reject(new Error('aborted')); return }
+    signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+  })
+  const makeGatedSynth = () => ({
+    id: 'gated',
+    label: 'Gated test provider',
+    async synthesize(_request, signal) {
+      await Promise.race([gate, abortRejection(signal)])
+      return { url: 'https://example.test/gated.mp3', seconds: 3 }
+    },
+  })
+  published.registerSynth(makeGatedSynth())
+  published.registerSynth({
+    id: 'broken',
+    label: 'Failing test provider',
+    async synthesize() { throw new Error('synth exploded') },
+  })
+  const openSignal = () => new AbortController().signal
+  const settleWithin = async (predicate, label) => {
+    for (let i = 0; i < 100; i++) {
+      if (predicate()) return
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    throw new Error(`${label} did not happen in time`)
+  }
+
+  library.writeConfig({ synthProvider: 'gated', singWaitMs: 30 })
+  await check('svs_sing refuses a render without a syllable sequence', async () => {
+    await assert.rejects(() => byName.svs_sing.execute({ songId: song.id }, { signal: openSignal() }), /needs "lines"/)
+  })
+  let pendingJobId = ''
+  await check('a slow render answers pending with a jobId', async () => {
+    const value = await byName.svs_sing.execute({ songId: song.id, syllables: syllablesOf(song.notes.length) }, { signal: openSignal() })
+    assert.equal(value.status, 'pending', JSON.stringify(value))
+    assert.match(value.jobId, /^j\d+$/)
+    pendingJobId = value.jobId
+  })
+  await check('the same request reuses the running job', async () => {
+    const value = await byName.svs_sing.execute({ songId: song.id, syllables: syllablesOf(song.notes.length) }, { signal: openSignal() })
+    assert.equal(value.jobId, pendingJobId)
+  })
+  await check('a finished job is announced through the dsh agent', async () => {
+    /** @type {any[]} */ const steers = []
+    const value = await byName.svs_sing.execute({ songId: song.id, syllables: syllablesOf(song.notes.length) }, {
+      signal: openSignal(),
+      agent: { steer: (message) => { steers.push(message) } },
+    })
+    assert.equal(value.jobId, pendingJobId)
+    assert.equal(steers.length, 0)
+    openGate()
+    await settleWithin(() => steers.length > 0, 'the steer')
+    assert.match(JSON.stringify(steers[0]), /gated\.mp3/)
+  })
+  await check('collecting by jobId returns the audio', async () => {
+    const value = await byName.svs_sing.execute({ jobId: pendingJobId }, {})
+    assert.equal(value.status, 'ready')
+    assert.equal(value.url, 'https://example.test/gated.mp3')
+  })
+  await check('a settled render is reused instead of rendered again', async () => {
+    const value = await byName.svs_sing.execute({ songId: song.id, syllables: syllablesOf(song.notes.length) }, { signal: openSignal() })
+    assert.equal(value.status, 'ready')
+    assert.equal(value.url, 'https://example.test/gated.mp3')
+  })
+  await check('a different request starts a different job', async () => {
+    resetGate()
+    const value = await byName.svs_sing.execute({ songId: song.id, range: 'p1', syllables: syllablesOf(song.lines[0].notes) }, { signal: openSignal() })
+    assert.equal(value.status, 'pending')
+    assert.notEqual(value.jobId, pendingJobId)
+    openGate()
+  })
+  await check('a different syllable sequence starts a different job', async () => {
+    resetGate()
+    const value = await byName.svs_sing.execute({ songId: song.id, syllables: syllablesOf(song.notes.length - 1) + ' ha' }, { signal: openSignal() })
+    assert.equal(value.status, 'pending')
+    assert.notEqual(value.jobId, pendingJobId)
+    openGate()
+  })
+  await check('an unknown job id is rejected with a hint', async () => {
+    await assert.rejects(() => byName.svs_sing.execute({ jobId: 'j999' }, {}), /No render job/)
+  })
+  await check('a provider failure surfaces as failed', async () => {
+    library.writeConfig({ synthProvider: 'broken', singWaitMs: 500 })
+    const value = await byName.svs_sing.execute({ songId: song.id, syllables: syllablesOf(song.notes.length) }, { signal: openSignal() })
+    assert.equal(value.status, 'failed')
+    assert.match(value.error, /synth exploded/)
+  })
+
+  console.log('\njob registry')
+  const { createJobs } = await import('../core/jobs.js')
+  await check('wait resolves true when the job settles', async () => {
+    const jobs = createJobs()
+    const job = jobs.start({ run: async () => 'done' })
+    assert.equal(await job.wait({ timeoutMs: 500 }), true)
+    assert.equal(job.status, 'ready')
+    assert.equal(job.value, 'done')
+  })
+  await check('a timeout ends the wait, never the job', async () => {
+    const jobs = createJobs()
+    const job = jobs.start({ run: () => new Promise((resolve) => { setTimeout(() => resolve('late'), 80) }) })
+    assert.equal(await job.wait({ timeoutMs: 10 }), false)
+    assert.equal(job.status, 'running')
+    assert.equal(await job.wait({ timeoutMs: 1000 }), true)
+    assert.equal(job.value, 'late')
+  })
+  await check('an aborted wait leaves the job running', async () => {
+    const jobs = createJobs()
+    const controller = new AbortController()
+    const job = jobs.start({ run: () => new Promise((resolve) => { setTimeout(() => resolve('late'), 80) }) })
+    controller.abort()
+    assert.equal(await job.wait({ signal: controller.signal }), false)
+    assert.equal(job.status, 'running')
+    await job.wait({ timeoutMs: 1000 })
+    assert.equal(job.value, 'late')
+  })
+  await check('one key maps to one job', async () => {
+    const jobs = createJobs()
+    const first = jobs.start({ key: 'same', run: () => new Promise(() => {}) })
+    const second = jobs.start({ key: 'same', run: () => new Promise(() => {}) })
+    assert.equal(first.id, second.id)
+    assert.equal(jobs.size(), 1)
+    first.cancel()
+  })
+  await check('cancel aborts the job signal and settles it as failed', async () => {
+    const jobs = createJobs()
+    const job = jobs.start({ run: (signal) => abortRejection(signal) })
+    job.cancel('test cancel')
+    await job.wait({ timeoutMs: 1000 })
+    assert.equal(job.status, 'failed')
+  })
+  await check('dispose aborts every running job', async () => {
+    const jobs = createJobs()
+    const job = jobs.start({ run: (signal) => abortRejection(signal) })
+    jobs.dispose()
+    await job.wait({ timeoutMs: 1000 })
+    assert.equal(job.status, 'failed')
+    assert.equal(jobs.size(), 0)
+  })
+
+  console.log('\nschema dialect')
+  const { toDshParameters, toDshSchema } = await import('../dsh-schema.js')
+  await check('required arrays become per-property flags', () => {
+    const converted = toDshSchema({
+      type: 'object', additionalProperties: false, required: ['a'],
+      properties: { a: { type: 'string' }, b: { type: 'object', required: ['c'], properties: { c: { type: 'integer' } } } },
+    })
+    assert.equal(converted.required, undefined)
+    assert.equal(converted.properties.a.required, true)
+    assert.equal(converted.properties.b.required, undefined)
+    assert.equal(converted.properties.b.properties.c.required, true)
+    assert.equal(converted.additionalProperties, false)
+  })
+  await check('oneOf branches and array items convert too', () => {
+    const converted = toDshSchema({
+      oneOf: [
+        { type: 'object', required: ['x'], properties: { x: { type: 'string' } } },
+        { type: 'array', items: { type: 'object', required: ['y'], properties: { y: { type: 'integer' } } } },
+      ],
+    })
+    assert.equal(converted.oneOf[0].properties.x.required, true)
+    assert.equal(converted.oneOf[1].items.properties.y.required, true)
+  })
+  await check('parameters become a bare property map', () => {
+    const parameters = toDshParameters({ type: 'object', required: ['action'], properties: { action: { type: 'string' }, other: { type: 'integer' } } })
+    assert.deepEqual(Object.keys(parameters), ['action', 'other'])
+    assert.equal(parameters.action.required, true)
+    assert.equal(parameters.other.required, undefined)
+  })
+
+  console.log('\ncore entry point')
+  const { createSvs } = await import('../core/index.js')
+  const embedded = createSvs({ dataDir: join(tempHome, 'svs') })
+  embedded.service.registerSynth(makeGatedSynth())
+  await check('invoke dispatches a catalog tool by name', async () => {
+    const value = await embedded.invoke('svs', { command: 'caps' })
+    assert.match(value.output, /importers: midi/)
+  })
+  await check('invoke rejects an unknown tool with the available names', async () => {
+    await assert.rejects(() => embedded.invoke('svs_nope', {}), /unknown svs tool .*svs, svs_edit, svs_sing/)
+  })
+  await check('invoke reports a finished render through the settle hook', async () => {
+    library.writeConfig({ synthProvider: 'gated', singWaitMs: 20 })
+    resetGate()
+    /** @type {any[]} */ const announced = []
+    const value = await embedded.invoke('svs_sing', { songId: song.id, syllables: syllablesOf(song.notes.length) }, { onSettled: (ready) => { announced.push(ready) } })
+    assert.equal(value.status, 'pending')
+    openGate()
+    await settleWithin(() => announced.length > 0, 'the core settle hook')
+    assert.equal(announced[0].status, 'ready')
+    assert.equal(announced[0].url, 'https://example.test/gated.mp3')
+  })
+  await check('dispose aborts jobs started through the core', async () => {
+    library.writeConfig({ synthProvider: 'gated', singWaitMs: 20 })
+    resetGate()
+    const value = await embedded.invoke('svs_sing', { songId: song.id, range: 'p1', syllables: syllablesOf(song.lines[0].notes) })
+    assert.equal(value.status, 'pending')
+    const handle = embedded.jobs.get(value.jobId)
+    embedded.dispose()
+    await settleWithin(() => handle.status !== 'running', 'the abort')
+    assert.equal(handle.status, 'failed')
+    assert.equal(embedded.jobs.size(), 0)
+    openGate()
+  })
+
+  console.log('\nroutes')
+  function fakeRequest(body, url, method) {
+    return {
+      method, url, headers: { host: '127.0.0.1:3080' },
+      async *[Symbol.asyncIterator]() { if (body !== undefined) yield Buffer.from(body) },
+    }
+  }
+  function fakeResponse() {
+    return {
+      statusCode: 0, headers: {}, body: '',
+      writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers ?? {}) },
+      end(payload) { this.body = payload === undefined ? '' : String(payload) },
+    }
+  }
+  const call = async (body, url, method = 'POST') => {
+    const res = fakeResponse()
+    await routes[0].handler(fakeRequest(body, url, method), res)
+    return { status: res.statusCode, json: res.body === '' ? null : JSON.parse(res.body) }
+  }
+
+  await check('POST /svs/api/analyze reports candidates', async () => {
+    const { status, json } = await call(midi, '/svs/api/analyze?name=test.mid')
+    assert.equal(status, 200)
+    assert.equal(json.importer, 'midi')
+    assert.equal(json.candidates.length, 2)
+    assert.match(json.sha256, /^[0-9a-f]{64}$/)
+  })
+  await check('POST /svs/api/songs learns a chosen line', async () => {
+    const analyzed = await call(midi, '/svs/api/analyze?name=test.mid')
+    const { status, json } = await call(JSON.stringify({
+      sha256: analyzed.json.sha256, importer: 'midi', candidateId: 't1c0', name: 'test.mid', title: 'Route Song', transpose: 0,
+    }), '/svs/api/songs')
+    assert.equal(status, 200, JSON.stringify(json))
+    assert.equal(json.song.notes, 12)
+    assert.match(json.song.line, /Vocal/)
+  })
+  await check('a second import of the same line is refused', async () => {
+    const analyzed = await call(midi, '/svs/api/analyze?name=test.mid')
+    const before = (await call(undefined, '/svs/api/songs', 'GET')).json.songs.length
+    const again = await call(JSON.stringify({ sha256: analyzed.json.sha256, importer: 'midi', candidateId: 't1c0', title: 'Route Song' }), '/svs/api/songs')
+    assert.equal(again.status, 409)
+    assert.match(again.json.error, /already learned; edit the existing song/)
+    assert.equal((await call(undefined, '/svs/api/songs', 'GET')).json.songs.length, before)
+  })
+  await check('POST /svs/api/preview reports notes and proposed breaks', async () => {
+    const analyzed = await call(midi, '/svs/api/analyze?name=test.mid')
+    const { status, json } = await call(JSON.stringify({ sha256: analyzed.json.sha256, candidateId: 't1c0', gapBeats: 1.5 }), '/svs/api/preview')
+    assert.equal(status, 200, JSON.stringify(json))
+    assert.equal(json.notes.length, 12)
+    assert.equal(json.lines.length, 2)
+    assert.equal(json.lines[0].i, 1)
+    assert.equal(json.lines[1].first, 8)
+  })
+  await check('POST /svs/api/songs honours explicit breaks', async () => {
+    const analyzed = await call(midi, '/svs/api/analyze?name=test.mid')
+    const { status, json } = await call(JSON.stringify({
+      sha256: analyzed.json.sha256, importer: 'midi', candidateId: 't2c1', name: 'test.mid', title: 'Chords', breaks: [3, 6],
+    }), '/svs/api/songs')
+    assert.equal(status, 200, JSON.stringify(json))
+    const stored = library.getSong(json.song.id)
+    assert.deepEqual(stored.lines.map((line) => line.first), [0, 3, 6])
+    assert.equal(stored.segmentation.mode, 'manual')
+  })
+  await check('PATCH /svs/api/songs rewrites the lines', async () => {
+    const list = (await call(undefined, '/svs/api/songs', 'GET')).json.songs
+    const target = list.find((song) => song.title === 'Chords')
+    const patched = await call(JSON.stringify({ breaks: [2, 4, 6] }), `/svs/api/songs?id=${encodeURIComponent(target.id)}`, 'PATCH')
+    assert.equal(patched.status, 200, JSON.stringify(patched.json))
+    const stored = library.getSong(target.id)
+    assert.deepEqual(stored.lines.map((line) => line.first), [0, 2, 4, 6])
+    assert.equal(stored.lines[0].lyric, '')
+  })
+  await check('POST saves lyric edits alongside manual breaks while preserving imported notes', async () => {
+    const analyzed = await call(midi, '/svs/api/analyze?name=test.mid')
+    const { status, json } = await call(JSON.stringify({
+      sha256: analyzed.json.sha256, importer: 'midi', candidateId: 't1c0', transpose: 2, breaks: [2],
+      syllableEdits: [{ index: 1, syllable: ' 夜 ' }, { index: 3, syllable: '' }],
+      annotations: [{ line: 1, kind: 'sing', text: '轻声' }],
+    }), '/svs/api/songs')
+    assert.equal(status, 200, JSON.stringify(json))
+    const stored = library.getSong(json.song.id)
+    assert.equal(stored.notes[0].syllable, '晚')
+    assert.equal(stored.notes[0].pitch, 'D4')
+    assert.equal(stored.notes[1].syllable, '夜')
+    assert.equal(stored.notes[3].syllable, undefined)
+    assert.deepEqual(stored.lines.map((line) => line.first), [0, 2])
+    assert.equal(stored.lines[0].lyric, '晚夜')
+    assert.equal(stored.manual.lyrics, true)
+    assert.equal(stored.manual.annotations, true)
+    assert.deepEqual(stored.annotations.map((entry) => [entry.line, entry.kind, entry.text]), [[1, 'sing', '轻声']])
+  })
+  await check('PATCH moves breaks without moving lyrics and rejects invalid or stale edits atomically', async () => {
+    const target = library.listSongs().find((song) => song.title === 'Route Song')
+    const url = `/svs/api/songs?id=${encodeURIComponent(target.id)}`
+    const valid = await call(JSON.stringify({
+      expectedUpdatedAt: target.updatedAt, breaks: [2, 4], syllableEdits: [{ index: 2, syllable: '啦' }],
+    }), url, 'PATCH')
+    assert.equal(valid.status, 200, JSON.stringify(valid.json))
+    const saved = library.getSong(target.id)
+    assert.deepEqual(saved.lines.map((line) => line.first), [0, 2, 4])
+    assert.deepEqual(saved.lines.map((line) => line.lyric), ['晚风', '啦过', '旧站台啊'])
+    const invalid = await call(JSON.stringify({
+      title: 'not saved', breaks: [5], syllableEdits: [{ index: 2, syllable: '啦' }, { index: 2, syllable: '' }],
+    }), url, 'PATCH')
+    assert.equal(invalid.status, 400)
+    const stale = await call(JSON.stringify({ expectedUpdatedAt: 'stale', breaks: [5] }), url, 'PATCH')
+    assert.equal(stale.status, 409)
+    assert.equal(stale.json.currentUpdatedAt, saved.updatedAt)
+    assert.deepEqual(library.getSong(target.id), saved)
+    const lyricsOnly = await call(JSON.stringify({ syllableEdits: [{ index: 0, syllable: '' }] }), url, 'PATCH')
+    assert.equal(lyricsOnly.status, 200)
+    const cleared = library.getSong(target.id)
+    assert.deepEqual(cleared.segmentation, saved.segmentation)
+    assert.equal(cleared.lines[0].lyric, '风')
+  })
+  await check('PATCH stores and lists line annotations', async () => {
+    const target = library.listSongs().find((song) => song.title === 'Route Song')
+    const url = `/svs/api/songs?id=${encodeURIComponent(target.id)}`
+    const patched = await call(JSON.stringify({
+      annotations: [
+        { line: 1, kind: 'sing', text: '轻声' },
+        { line: 2, kind: 'section', text: '副歌' },
+      ],
+    }), url, 'PATCH')
+    assert.equal(patched.status, 200, JSON.stringify(patched.json))
+    assert.equal(patched.json.song.annotations, 2)
+    const stored = (await call(undefined, url, 'GET')).json.song
+    assert.equal(stored.annotations.length, 2)
+    assert.match(stored.annotations[0].id, /^an_[0-9a-z]{4,32}$/)
+    assert.deepEqual(stored.annotations.map((entry) => [entry.line, entry.kind, entry.text]), [
+      [1, 'sing', '轻声'], [2, 'section', '副歌'],
+    ])
+  })
+  await check('PATCH rejects breaks that would drop notes', async () => {
+    const list = (await call(undefined, '/svs/api/songs', 'GET')).json.songs
+    const target = list.find((song) => song.title === 'Chords')
+    const patched = await call(JSON.stringify({ lines: [{ first: 0, last: 5 }] }), `/svs/api/songs?id=${encodeURIComponent(target.id)}`, 'PATCH')
+    assert.equal(patched.status, 400)
+    assert.match(patched.json.error, /lines cover 6 of \d+ notes/)
+  })
+  await check('rejects a request from a foreign host', async () => {
+    const res = fakeResponse()
+    await routes[0].handler({ method: 'GET', url: '/svs/api/songs', headers: { host: 'evil.example' } }, res)
+    assert.equal(res.statusCode, 403)
+  })
+  await check('config round-trips through the route', async () => {
+    await call(JSON.stringify({ synthProvider: 'thirdparty', defaultVoice: 'v1', dcsynthToken: 'secret-test-token' }), '/svs/api/config')
+    const read = await call(undefined, '/svs/api/config', 'GET')
+    assert.equal(read.json.synthProvider, 'thirdparty')
+    assert.equal(read.json.defaultVoice, 'v1')
+    assert.equal(read.json.dcsynthTokenConfigured, true)
+    assert.equal(Object.hasOwn(read.json, 'dcsynthToken'), false)
+    const updated = await call(JSON.stringify({ dcsynthBaseUrl: 'https://dcsynth.coze.site' }), '/svs/api/config')
+    assert.equal(updated.json.dcsynthTokenConfigured, true)
+    const cleared = await call(JSON.stringify({ clearDcsynthToken: true }), '/svs/api/config')
+    assert.equal(cleared.json.dcsynthTokenConfigured, false)
+  })
+  await check('capabilities route mirrors the service', async () => {
+    const { json } = await call(undefined, '/svs/api/capabilities', 'GET')
+    assert.equal(json.importers[0].id, 'midi')
+    assert.ok(json.synths.some((synth) => synth.id === 'thirdparty'))
+    assert.equal(json.songEditor.syllableEdits, true)
+    assert.equal(json.songEditor.annotations, true)
+  })
+  await check('media route serves rendered bytes', async () => {
+    library.writeConfig({ synthProvider: 'mock' })
+    const sung = await byName.svs_sing.execute({ songId: song.id, syllables: syllablesOf(song.notes.length) }, { signal: new AbortController().signal })
+    const name = sung.url.split('/svs/media/')[1]
+    const res = fakeResponse()
+    await routes[0].handler({ method: 'GET', url: `/svs/media/${name}`, headers: { host: '127.0.0.1:3080' } }, res)
+    assert.equal(res.statusCode, 200)
+    assert.equal(res.headers['content-type'], 'audio/wav')
+  })
+  await check('serves the framework-free panel as a static asset', async () => {
+    const res = fakeResponse()
+    await routes[0].handler({ method: 'GET', url: '/svs/web/svs-panel.js', headers: { host: '127.0.0.1:3080' } }, res)
+    assert.equal(res.statusCode, 200)
+    assert.match(res.headers['content-type'], /javascript/)
+    assert.match(res.body, /customElements\.define\('svs-panel'/)
+    assert.equal((await call(undefined, '/svs/web/nope.js', 'GET')).status, 404)
+  })
+
+  console.log('\ncore editing and settings')
+  const { editSong, applyEdit } = await import('../core/editing.js')
+  const { saveSettings } = await import('../core/settings.js')
+  await check('editSong applies one atomic, coded document edit', () => {
+    const original = library.copySong(song.id, { title: 'Atomic Edit' })
+    try {
+      const summary = editSong(original.id, {
+        expectedUpdatedAt: original.updatedAt,
+        breaks: [4, 8],
+        syllableEdits: [{ index: 4, syllable: '啦' }],
+        title: '已编辑',
+        intro: '简介',
+      })
+      assert.equal(summary.title, '已编辑')
+      const stored = library.getSong(original.id)
+      assert.deepEqual(stored.lines.map((line) => line.first), [0, 4, 8])
+      assert.equal(stored.notes[4].syllable, '啦')
+      assert.equal(stored.segmentation.mode, 'manual')
+      assert.equal(stored.manual.lines, true)
+      assert.equal(stored.manual.title, true)
+      assert.equal(stored.manual.intro, true)
+
+      const before = library.getSong(original.id)
+      assert.throws(
+        () => editSong(original.id, {
+          title: '不应保存',
+          breaks: [3],
+          syllableEdits: [{ index: 2, syllable: '啦' }, { index: 2, syllable: '' }],
+        }),
+        (error) => error.code === 'invalid',
+      )
+      assert.deepEqual(library.getSong(original.id), before)
+      assert.throws(
+        () => editSong(original.id, { expectedUpdatedAt: 'stale', title: 'x' }),
+        (error) => error.code === 'conflict',
+      )
+      assert.throws(
+        () => editSong(original.id, { lines: [{ first: 0, last: 5 }] }),
+        /lines cover/,
+      )
+      assert.throws(
+        () => editSong('sq_missing', { title: 'x' }),
+        (error) => error.code === 'not-found',
+      )
+      assert.deepEqual(library.getSong(original.id), before)
+    } finally {
+      library.removeSong(original.id)
+    }
+  })
+  await check('applyEdit shares the exact rules with the panel route', () => {
+    const record = library.getSong(song.id)
+    const edited = applyEdit({ ...record }, {
+      lines: [{ first: 0, last: 3 }, { first: 4, last: record.notes.length - 1 }],
+    })
+    assert.deepEqual(edited.lines.map((line) => line.first), [0, 4])
+  })
+  await check('editSong stores annotations and remaps them when breaks move', () => {
+    const copy = library.copySong(song.id, { title: 'Annotated Edit' })
+    try {
+      const first = editSong(copy.id, {
+        annotations: [
+          { id: 'an_abcd1234', line: 1, kind: 'sing', text: '轻声' },
+          { line: 2, kind: 'section', text: '副歌' },
+        ],
+      })
+      assert.equal(first.annotations, 2)
+      const stored = library.getSong(copy.id)
+      assert.equal(stored.manual.annotations, true)
+      assert.match(stored.annotations[1].id, /^an_[0-9a-z]{4,32}$/)
+
+      // The base song has two lines, line 2 starting at note 8. Split it into
+      // four lines; the hint follows note 8 to the new line 4.
+      editSong(copy.id, { breaks: [2, 4, 8] })
+      const moved = library.getSong(copy.id)
+      assert.equal(moved.annotations[0].line, 1)
+      assert.equal(moved.annotations[1].line, 4)
+
+      const before = JSON.stringify(moved)
+      assert.throws(
+        () => editSong(copy.id, { annotations: [{ line: 9, text: 'x' }] }),
+        (error) => error.code === 'invalid',
+      )
+      assert.equal(JSON.stringify(library.getSong(copy.id)), before)
+    } finally {
+      library.removeSong(copy.id)
+    }
+  })
+  await check('saveSettings reports invalid values as codes, not responses', () => {
+    const before = library.readConfig()
+    for (const bad of [
+      { synthUrl: 'ftp://example.test' },
+      { synthUrl: 'http://example.test/a' },
+      { dcsynthBaseUrl: 'http://example.test' },
+      { phraseGapBeats: 0 },
+    ]) {
+      assert.throws(() => saveSettings(bad), (error) => error.code === 'invalid')
+    }
+    assert.deepEqual(library.readConfig(), before)
+    const saved = saveSettings({ synthUrl: 'http://127.0.0.1:9999/synthesize' })
+    assert.equal(saved.synthUrl, 'http://127.0.0.1:9999/synthesize')
+    assert.equal(Object.hasOwn(saved, 'dcsynthToken'), false)
+    saveSettings({ synthUrl: '' })
+    assert.equal(library.readConfig().synthUrl, '')
+  })
+  await check('saveSettings stores the synth concurrency and retry count', () => {
+    const saved = saveSettings({ synthConcurrency: 4, synthRetries: 0 })
+    assert.equal(saved.synthConcurrency, 4)
+    assert.equal(saved.synthRetries, 0)
+    for (const bad of [
+      { synthConcurrency: 0 },
+      { synthConcurrency: 17 },
+      { synthConcurrency: 2.5 },
+      { synthRetries: -1 },
+      { synthRetries: 6 },
+      { synthRetries: 1.5 },
+    ]) {
+      assert.throws(() => saveSettings(bad), (error) => error.code === 'invalid')
+    }
+    saveSettings({ synthConcurrency: 3, synthRetries: 2 })
+    assert.equal(library.readConfig().synthConcurrency, 3)
+  })
+  await check('config route maps a coded error onto HTTP 400', async () => {
+    const bad = await call(JSON.stringify({ synthUrl: 'ftp://example.test' }), '/svs/api/config')
+    assert.equal(bad.status, 400)
+    assert.match(bad.json.error, /synthUrl must/)
+    assert.equal(library.readConfig().synthUrl, '')
+  })
+  await check('song breaks edits, previews and clears breaks without a panel', async () => {
+    const copy = library.copySong(song.id, { title: 'Breaks' })
+    try {
+      const preview = await run(`song breaks ${copy.id} 5,9 --dry-run`)
+      assert.match(preview, /3 line\(s\), breaks before note 5, 9/)
+      assert.equal(library.getSong(copy.id).lines.length, 2)
+      assert.match(await run(`song breaks ${copy.id} 5,9`), /breaks before note 5, 9/)
+      assert.deepEqual(library.getSong(copy.id).lines.map((line) => line.first), [0, 4, 8])
+      assert.equal(library.getSong(copy.id).segmentation.mode, 'manual')
+      assert.match(await run(`song breaks ${copy.id} --none`), /one line/)
+      assert.deepEqual(library.getSong(copy.id).lines.map((line) => line.first), [0])
+      await assert.rejects(() => run(`song breaks ${copy.id} 1`), /cannot start at note 1/)
+      assert.deepEqual(JSON.parse(await run(`song breaks ${copy.id} --json`)).breaks, [])
+      assert.match(await run(`song breaks ${copy.id} --gap 1.5`), /line\(s\)/)
+    } finally {
+      library.removeSong(copy.id)
+    }
+  })
+
+  console.log(failures === 0 ? '\nall checks passed\n' : `\n${failures} check(s) failed\n`)
+} finally {
+  cleanup()
+}
+process.exitCode = failures === 0 ? 0 : 1
+
+/** @param {number} midi */
+function midiName(midi) {
+  const names = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
+  return `${names[((midi % 12) + 12) % 12]}${Math.floor(midi / 12) - 1}`
+}

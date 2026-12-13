@@ -1,0 +1,143 @@
+/**
+ * Contract check: run every tool through the real `defineTool` schemas shipped
+ * by a dsh installation and validate each returned value against its declared
+ * output schema.
+ *
+ * Requires `@deepseek-ai/dsh-tools` to be resolvable next to this package, which
+ * is true inside a dsh installation and can be arranged locally with a junction:
+ *
+ *   New-Item -ItemType Junction -Path node_modules\@deepseek-ai\dsh-tools `
+ *     -Target <dsh-checkout>\packages\core\tools
+ *
+ * Run: node tools/contract-check.mjs
+ */
+
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
+
+const root = dirname(dirname(fileURLToPath(import.meta.url)))
+const home = mkdtempSync(join(tmpdir(), 'dsh-svs-contract-'))
+process.env.DSH_HOME = home
+
+/* ------------------------------------------------------------ tiny MIDI file */
+
+const u16 = (n) => [n >> 8 & 0xff, n & 0xff]
+const u32 = (n) => [n >>> 24 & 0xff, n >>> 16 & 0xff, n >>> 8 & 0xff, n & 0xff]
+const bytes = (text) => [...Buffer.from(text, 'utf8')]
+const vlq = (value) => {
+  const out = [value & 0x7f]
+  let rest = value >> 7
+  while (rest > 0) { out.unshift((rest & 0x7f) | 0x80); rest >>= 7 }
+  return out
+}
+const meta = (type, data) => [0xff, type, ...vlq(data.length), ...data]
+const chunk = (id, data) => [...bytes(id), ...u32(data.length), ...data]
+const PPQ = 480
+const events = [
+  { tick: 0, data: meta(0x03, bytes('Vocal')) },
+  { tick: 0, data: meta(0x51, [0x07, 0xa1, 0x20]) },
+]
+for (const [index, pitch] of [60, 62, 64, 65].entries()) {
+  events.push({ tick: index * PPQ, data: meta(0x05, bytes('啦')) })
+  events.push({ tick: index * PPQ, data: [0x90, pitch, 96] })
+  events.push({ tick: (index + 1) * PPQ, data: [0x80, pitch, 0] })
+}
+events.sort((a, b) => a.tick - b.tick)
+const body = []
+let last = 0
+for (const event of events) { body.push(...vlq(event.tick - last), ...event.data); last = event.tick }
+body.push(...vlq(0), ...meta(0x2f, []))
+const midi = Uint8Array.from([...chunk('MThd', [...u16(0), ...u16(1), ...u16(PPQ)]), ...chunk('MTrk', body)])
+
+/* -------------------------------------------------------------------- setup */
+
+const { buildSong } = await import('../core/score.js')
+const library = await import('../core/library.js')
+const { apply } = await import('../index.js')
+
+const sha = library.putSource(midi)
+const tools = []
+const routes = []
+const provided = new Map()
+const ctx = {
+  tools: { register: (tool) => { tools.push(tool); return () => {} } },
+  provide: (key, value) => { provided.set(key, value) },
+  get: (key) => (key === 'webServer' ? ctx.webServer : provided.get(key)),
+  inject: (_names, callback) => callback(ctx),
+  effect: (fn) => fn(),
+  webServer: { host: '127.0.0.1', port: 3080, register: (route) => { routes.push(route); return () => {} } },
+}
+apply(ctx)
+const service = provided.get('svs')
+
+library.writeConfig({ synthProvider: 'mock', enableMockSynth: true })
+service.registerSynth((await import('../core/synth/mock.js')).createMockSynth())
+
+const { imported } = service.import(midi, { name: 'contract.mid' })
+const song = buildSong({
+  id: 'sq_contract',
+  title: 'Contract Song',
+  source: { sha256: sha, name: 'contract.mid', bytes: midi.byteLength, importer: 'midi' },
+  imported,
+  candidateId: imported.candidates[0].id,
+  transpose: 0,
+  phraseGapBeats: 1.5,
+}).song
+library.putSong(song)
+
+/* ------------------------------------------------------------------- checks */
+
+const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]))
+
+/** @param {any} tool @param {unknown} value */
+function contract(tool, value) {
+  const violations = validateJsonSchemaValue(tool.output.schema, value, '')
+  assert.deepEqual(violations, [], `${tool.name} output violates its schema: ${violations.join('; ')}`)
+  assert.ok(Array.isArray(tool.output.render({}, value)), `${tool.name} render must return content blocks`)
+}
+
+const signal = new AbortController().signal
+const run = (command, input) => byName.svs.execute(input === undefined ? { command } : { command, input }, {})
+contract(byName.svs, await run('help'))
+contract(byName.svs, await run('caps'))
+contract(byName.svs, await run('song list'))
+contract(byName.svs, await run('song list --json'))
+contract(byName.svs, await run(`song show ${song.id}`))
+contract(byName.svs, await run(`lyrics show ${song.id} --lines 1 --json`))
+contract(byName.svs, await run(`notes show ${song.id} --lines 1`))
+contract(byName.svs, await run(`lyrics update ${song.id}`, '# START_UPDATE 1\n啦啦啦啦\n# END_UPDATE'))
+contract(byName.svs_edit, await byName.svs_edit.execute({ songId: song.id, ops: [{ kind: 'transpose', range: 'all', semitones: 2 }], name: 'high' }, {}))
+contract(byName.svs_sing, await byName.svs_sing.execute({ songId: song.id, syllables: song.notes.map(() => 'la').join(' ') }, { signal }))
+
+// The other two branches of the svs_sing union, which the happy path cannot reach.
+for (const shape of [
+  { status: 'pending', jobId: 'j1', etaSeconds: 12, hint: 'still rendering' },
+  { status: 'pending', jobId: 'j2' },
+  { status: 'failed', error: 'the synth service answered 500' },
+]) {
+  const violations = validateJsonSchemaValue(byName.svs_sing.output.schema, shape, '')
+  assert.deepEqual(violations, [], `svs_sing ${shape.status} shape violates its schema: ${violations.join('; ')}`)
+}
+
+// A route round trip, so the panel path is covered too.
+const request = {
+  method: 'POST', url: '/svs/api/analyze?name=contract.mid', headers: { host: '127.0.0.1:3080' },
+  async *[Symbol.asyncIterator]() { yield Buffer.from(midi) },
+}
+const response = {
+  statusCode: 0, headers: {}, body: '',
+  writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers ?? {}) },
+  end(payload) { this.body = payload === undefined ? '' : String(payload) },
+}
+await routes[0].handler(request, response)
+assert.equal(response.statusCode, 200)
+const analyzed = JSON.parse(response.body)
+assert.equal(analyzed.importer, 'midi')
+assert.equal(analyzed.candidates.length, 1)
+
+console.log(`contract ok: ${tools.length} tools, ${analyzed.candidates.length} candidate row(s)`)
+rmSync(home, { recursive: true, force: true })
