@@ -171,7 +171,7 @@ export function compileScore(notes, {
     out.push({ ...note, dur: toRest ? note.dur : round(onset - note.start), role: 'sing', note: number })
     if (!toRest) continue
 
-    const breathBeats = breaths.has(number) ? round(Math.min(breathBeatsOf, gap)) : 0
+    let breathBeats = breaths.has(number) ? round(Math.min(breathBeatsOf, gap)) : 0
     const cut = cuts.has(number) || gap >= maxRestBeats
 
     if (cut && breathBeats > 0) {

@@ -520,6 +520,14 @@ try {
   await check('refuses a breath with no silence to go in', () => {
     assert.throws(() => compileScore(line([[0, 1], [1, 1]]), { breatheAfter: [1] }), /only 0 s of silence follows note 1, but a breath needs 0\.15 s/)
   })
+  await check('folds a leftover sliver of rest into a breath at a cut', () => {
+    // 1.62 beats: the 1-beat breath and the 0.6-beat lead leave 0.02 beats,
+    // which is too short to stand as a rest, so the breath keeps it.
+    const { notes, segments, timing } = compileScore(line([[0, 1], [2.62, 1]]), { splitAfter: [1], breatheAfter: [1], bpm: 120 })
+    assert.deepEqual(shape(notes), ['la:1@0', 'AP:1.02@1', 'SP:0.6@2.02', 'la:1@2.62'])
+    assert.deepEqual(segments, [{ first: 0, last: 1 }, { first: 2, last: 3 }])
+    assert.deepEqual(timing, { rests: 1, breaths: 1, shortened: 0 })
+  })
   await check('refuses a breath after the last note of the music', () => {
     assert.throws(() => compileScore(line([[0, 1], [1, 1]]), { breatheAfter: [2] }), /note 2 is the last note/)
   })
