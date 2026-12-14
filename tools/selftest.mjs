@@ -471,6 +471,27 @@ try {
     assert.deepEqual(timing, { rests: 0, breaths: 0, shortened: 1 })
     assert.match(warnings.join(' '), /note 1 was shortened by 0\.5 beat\(s\) because note 2 starts before it ends/)
   })
+  await check('gives the lead the next phrase needs before a breath at a cut', () => {
+    // 1 beat of silence at 120 BPM is 0.5 s: the lead (0.3 s) comes out of it
+    // first, the breath takes the rest. Giving the breath first would leave the
+    // next phrase without a lead and its first note gets squeezed.
+    const { notes, timing, warnings } = compileScore(line([[0, 1], [1, 1], [2, 1], [4, 1]]), {
+      first: 1, splitAfter: [3], breatheAfter: [3], bpm: 120,
+    })
+    assert.deepEqual(shape(notes), ['la:1@0', 'la:1@1', 'la:1@2', 'AP:0.4@3', 'SP:0.6@3.4', 'la:1@4'])
+    assert.deepEqual(timing, { rests: 1, breaths: 1, shortened: 0 })
+    assert.deepEqual(warnings, [])
+  })
+  await check('drops a breath when the gap holds only the lead, and says so', () => {
+    // 0.5 beat at 120 BPM is 0.25 s: enough for the lead, too short for a
+    // breath to be heard over the voicebank's noise floor.
+    const { notes, timing, warnings } = compileScore(line([[0, 1], [1, 1], [2, 1], [3.5, 1]]), {
+      first: 1, splitAfter: [3], breatheAfter: [3], bpm: 120,
+    })
+    assert.deepEqual(shape(notes), ['la:1@0', 'la:1@1', 'la:1@2', 'SP:0.5@3', 'la:1@3.5'])
+    assert.deepEqual(timing, { rests: 1, breaths: 0, shortened: 0 })
+    assert.match(warnings.join(' '), /note 3: the 0\.25 s of silence after it fits neither a breath nor the lead the next phrase needs/)
+  })
   await check('does not report a tick of legato overlap', () => {
     const { warnings } = compileScore(line([[0, 1.02], [1, 1]]))
     assert.deepEqual(warnings, [])

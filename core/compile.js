@@ -174,18 +174,33 @@ export function compileScore(notes, {
     let breathBeats = breaths.has(number) ? round(Math.min(breathBeatsOf, gap)) : 0
     const cut = cuts.has(number) || gap >= maxRestBeats
 
-    if (cut && breathBeats > 0) {
+    if (cut && breaths.has(number)) {
       // A breath at a cut goes right after the phrase it follows: a service
       // renders a breath that comes after singing, but a breath that opens a
-      // request is silent. The next phrase keeps a lead of its own, so its
-      // onset still sounds sung, and the rest in between is written locally.
-      const remainder = round(gap - breathBeats)
-      let leadBeats = round(Math.min(leadBeatsOf, remainder))
-      let middleBeats = round(remainder - leadBeats)
-      if (leadBeats < MIN_REST_BEATS) { middleBeats = round(middleBeats + leadBeats); leadBeats = 0 }
-      if (middleBeats > 0 && middleBeats < MIN_REST_BEATS) { breathBeats = round(breathBeats + middleBeats); middleBeats = 0 }
-      out.push({ midi: note.midi, pitch: note.pitch, dur: breathBeats, syllable: BREATH, role: 'breath' })
-      timing.breaths += 1
+      // request is silent. The next phrase must still get a lead of its own:
+      // asked without one, the service starts its first note at the request's
+      // very first sample and squeezes the onset into the note (see timeline.js
+      // and the V10 measurement). So the lead comes out of the gap first and
+      // the breath takes what is left — the lead is what keeps the singing
+      // right, the breath is what can be given up. A breath shorter than
+      // MIN_BREATH_SECONDS would sit in the voicebank's noise floor anyway, so
+      // it is dropped and the caller is told.
+      let leadBeats = round(Math.min(leadBeatsOf, gap))
+      let left = round(gap - leadBeats)
+      breathBeats = left >= minBreathBeats ? round(Math.min(breathBeatsOf, left)) : 0
+      let middleBeats = round(left - breathBeats)
+      if (middleBeats > 0 && middleBeats < MIN_REST_BEATS) {
+        // A sliver below one rest is not silence a singer articulates.
+        if (breathBeats > 0) breathBeats = round(breathBeats + middleBeats)
+        else leadBeats = round(leadBeats + middleBeats)
+        middleBeats = 0
+      }
+      if (breathBeats === 0) {
+        warnings.push(`note ${number}: the ${round(gap * secondsPerBeat)} s of silence after it fits neither a breath nor the lead the next phrase needs, so no breath was placed there`)
+      } else {
+        out.push({ midi: note.midi, pitch: note.pitch, dur: breathBeats, syllable: BREATH, role: 'breath' })
+        timing.breaths += 1
+      }
       segments.push({ first: segmentFirst, last: out.length - 1 })
       segmentFirst = out.length
       if (middleBeats >= MIN_REST_BEATS) {
