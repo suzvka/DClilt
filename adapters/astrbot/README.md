@@ -14,16 +14,19 @@
 
 ```sh
 git clone --depth 1 https://github.com/suzvka/DClilt.git
-python DClilt/tools/install-astrbot.py --astrbot-root <AstrBot 根目录>
+python DClilt/tools/install-astrbot.py
 ```
 
-脚本会检查 Node 版本、打包插件、备份旧版并写入 `<root>/data/plugins/astrbot_plugin_svs`，最后用临时曲库
-自检；`--json` 输出机器可读结果，`--dry-run` 只打包自检不写入。成功输出 `[dclilt] OK`。
+脚本会先自动寻找 AstrBot 根目录（`$ASTRBOT_ROOT`、当前目录及上级、常见安装位置），找不到或有多个候选时
+再加 `--astrbot-root <AstrBot 根目录>` 指定。脚本检查 Node 版本、打包插件、备份旧版并写入
+`<root>/data/plugins/astrbot_plugin_svs`，最后用临时曲库自检；`--json` 输出机器可读结果，
+`--dry-run` 只打包自检不写入。成功输出 `[dclilt] OK`（只代表已写入且自检通过，不代表 AstrBot 已加载）。
 
 **链接直装**：AstrBot WebUI → 插件 → 从链接安装，填
-`https://github.com/suzvka/DClilt/tree/astrbot-plugin`（CI 从 main 自动发布的插件分支，目录根即插件根）。
+`https://github.com/suzvka/DClilt/tree/astrbot-plugin`（CI 从 main 自动发布的插件分支，目录根即插件根，
+含 `INSTALL.md` 与 `README.md`）。
 
-完整的前置条件、验证与失败对照见仓库根目录的 [INSTALL.md](../../INSTALL.md)。
+完整的前置条件、验证与失败对照见 [INSTALL.md](https://github.com/suzvka/DClilt/blob/main/INSTALL.md)。
 
 **手动安装**：
 
@@ -87,7 +90,8 @@ node vendor/bin/svs.mjs config set dcsynthSinger YOUR_VOICE
 也可以把 token 写进曲库配置（本地明文，注意文件权限）：
 
 ```sh
-node vendor/bin/svs.mjs config set dcsynthToken --stdin < token.txt
+node vendor/bin/svs.mjs config set dcsynthToken --stdin < token.txt      # bash / sh
+Get-Content token.txt | node vendor/bin/svs.mjs config set dcsynthToken --stdin   # PowerShell
 ```
 
 每个音符都必须有歌词；休止和呼吸显式写 `SP` / `AP`。用 `lyrics update` 从标准输入填词：

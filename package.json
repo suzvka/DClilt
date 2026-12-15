@@ -33,7 +33,9 @@
     "web/",
     "adapters/",
     "tools/",
-    "README.md"
+    "README.md",
+    "INSTALL.md",
+    "AGENTS.md"
   ],
   "scripts": {
     "test": "node tools/selftest.mjs",

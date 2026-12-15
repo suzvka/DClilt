@@ -26,9 +26,9 @@ def entry(name, data):
     return info, data
 
 
-def catalog():
+def catalog(node='node'):
     with tempfile.TemporaryDirectory() as tmp:
-        raw = subprocess.check_output(['node', str(ROOT / 'bin/svs.mjs'), '--data-dir', tmp, 'catalog'])
+        raw = subprocess.check_output([node, str(ROOT / 'bin/svs.mjs'), '--data-dir', tmp, 'catalog'])
     tools = json.loads(raw)
     names = {tool['name'] for tool in tools}
     if names != TOOL_NAMES:
@@ -41,10 +41,12 @@ def catalog():
     return json.dumps(tools, ensure_ascii=False)
 
 
-def entries():
+def entries(node='node'):
     """Every package member, in the order the zip stores them."""
     built = [entry(name, (PLUGIN / name).read_bytes()) for name in PLUGIN_FILES]
-    built.append(entry('catalog.json', catalog().encode('utf-8')))
+    # The plugin branch is built from this zip and its README links to the install doc.
+    built.append(entry('INSTALL.md', (ROOT / 'INSTALL.md').read_bytes()))
+    built.append(entry('catalog.json', catalog(node).encode('utf-8')))
     for path in [*sorted((ROOT / 'bin').glob('*.mjs')), *sorted((ROOT / 'core').rglob('*.js'))]:
         built.append(entry('vendor/' + path.relative_to(ROOT).as_posix(), path.read_bytes()))
     built.append(entry('vendor/package.json', b'{"type":"module","license":"MIT"}'))
@@ -58,11 +60,11 @@ def entries():
     return built
 
 
-def build_zip(out=OUT):
+def build_zip(out=OUT, node='node'):
     """Write the plugin zip to `out` and return `(path, file count)`."""
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    built = entries()
+    built = entries(node)
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as package:
         for info, data in built:
             package.writestr(info, data)

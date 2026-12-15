@@ -30,7 +30,8 @@ from astrbot_plugin import PLUGIN, build_zip  # noqa: E402  (tools/ is on sys.pa
 PLUGIN_NAME = 'astrbot_plugin_svs'
 MIN_NODE = (22, 19)
 REQUIRED = [
-    'main.py', 'metadata.yaml', 'catalog.json',
+    'main.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'INSTALL.md',
+    'catalog.json',
     'vendor/bin/svs.mjs', 'vendor/bin/svs-api.mjs', 'vendor/core/index.js',
     'views/library/index.html', 'views/library/app.js', 'views/library/svs-panel.js',
     '.astrbot-plugin/i18n/zh-CN.json',
@@ -195,17 +196,24 @@ def song_data_dir(root, cfg):
     return root / 'data' / 'plugin_data' / PLUGIN_NAME / 'svs'
 
 
-def next_steps(plugin_dir, data_dir):
+def next_steps(plugin_dir, data_dir, node='node'):
     """The copyable commands and checks that follow a successful install."""
     cli = f'"{plugin_dir / "vendor" / "bin" / "svs.mjs"}"'
     data = f'"{data_dir}"'
+    exe = f'"{node}"' if ' ' in str(node) else str(node)
+    if os.name == 'nt':
+        token = f'Get-Content token.txt | {exe} {cli} --data-dir {data} config set dcsynthToken --stdin'
+    else:
+        token = f'{exe} {cli} --data-dir {data} config set dcsynthToken --stdin < token.txt'
     return [
-        '在 AstrBot WebUI → 插件 页重载 astrbot_plugin_svs；文件监听通常会自动加载，未加载时重启 AstrBot。',
+        '在 AstrBot WebUI → 插件 页重载 astrbot_plugin_svs（或重启 AstrBot）；日志出现 `SVS ready:` 表示已加载。',
+        '确认 AstrBot 运行环境有 Node.js >= 22.19（Docker 容器内执行 docker exec <容器> node --version）；'
+        '没有就先安装并在插件配置里设置 node_path。',
         '打开 WebUI → SVS 曲库 → 合成服务设置，填写声库与 Token；或执行：',
-        f'node {cli} --data-dir {data} config set dcsynthSinger <声库>',
-        f'node {cli} --data-dir {data} config set dcsynthToken --stdin < token.txt',
+        f'{exe} {cli} --data-dir {data} config set dcsynthSinger <声库>',
+        token,
         '默认只读；需要在聊天里学歌或改曲库时，在 AstrBot 插件配置里打开 allow_writes 并重载。',
-        f'验证曲库可读: node {cli} --data-dir {data} song list --json  ->  {{"songs":[],"total":0}}',
+        f'验证曲库可读: {exe} {cli} --data-dir {data} song list --json  ->  {{"songs":[],"total":0}}',
     ]
 
 
@@ -251,7 +259,7 @@ def main():
     node, node_version = find_node(args.node, cfg)
 
     with tempfile.TemporaryDirectory(prefix='dclilt-install-') as tmp:
-        plugin_zip, count = build_zip(Path(tmp) / f'{PLUGIN_NAME}.zip')
+        plugin_zip, count = build_zip(Path(tmp) / f'{PLUGIN_NAME}.zip', node=node)
         if args.dry_run:
             check_dir = Path(tmp) / 'check'
             with zipfile.ZipFile(plugin_zip) as archive:
@@ -278,7 +286,7 @@ def main():
             'ok': True, 'dryRun': False, 'astrbotRoot': str(root),
             'pluginDir': str(target), 'backup': str(backup) if backup else None,
             'dataDir': str(data_dir), 'node': node, 'nodeVersion': node_version,
-            'files': count, 'tools': tools, 'next': next_steps(target, data_dir),
+            'files': count, 'tools': tools, 'next': next_steps(target, data_dir, node),
         }
         emit(result, args.json)
 

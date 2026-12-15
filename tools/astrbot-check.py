@@ -399,7 +399,7 @@ async def main():
     root = Path(__file__).resolve().parents[1]
     with zipfile.ZipFile(root / 'astrbot_plugin_svs.zip') as archive:
         names = set(archive.namelist())
-        required = {'main.py', 'metadata.yaml', '_conf_schema.json', 'README.md',
+        required = {'main.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'INSTALL.md',
                     'catalog.json', 'vendor/bin/svs.mjs', 'vendor/bin/svs-api.mjs',
                     'vendor/core/index.js', 'views/library/index.html',
                     'views/library/app.js', 'views/library/svs-panel.js',
