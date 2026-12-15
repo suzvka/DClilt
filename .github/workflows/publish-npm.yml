@@ -1,0 +1,39 @@
+# Publish dclilt to npm when a v* tag is pushed (or from the Actions tab).
+#
+# Auth: repository secret NPM_TOKEN (npm token with publish permission for
+# `dclilt`). Provenance is requested through GitHub OIDC, so the repository
+# must stay public.
+name: Publish npm package
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.19
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Check tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          node -e "const v = require('./package.json').version; const want = 'v' + v; if (process.env.GITHUB_REF_NAME !== want) { console.error('tag ' + process.env.GITHUB_REF_NAME + ' does not match package.json version ' + v); process.exit(1) }"
+
+      - name: Test
+        run: node tools/selftest.mjs
+
+      - name: Publish
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
