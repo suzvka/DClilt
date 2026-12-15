@@ -41,11 +41,23 @@
  * @property {number} notes Number of notes on this line.
  * @property {string} low Lowest pitch name.
  * @property {string} high Highest pitch name.
+ * @property {string} [medianPitch] Median pitch name.
  * @property {number} monophonicRatio 0-1 share of sounding time with one note.
+ * @property {number} [chordShare] 0-1 share of note onsets that start a chord.
+ * @property {number} [maxPolyphony] Largest number of notes sounding at once.
  * @property {number} density Notes per second.
+ * @property {number} [meanBeats] Average note duration in beats.
+ * @property {number} [longestGapBeats] Longest silence between notes, in beats.
  * @property {number} startBeat First sounded beat.
+ * @property {number} [endBeat] Last sounded beat (note end).
+ * @property {string} [preview] Opening pitch names, space-separated.
+ * @property {boolean} [melodicName] Track name looks like a melody/lead/vocal name.
+ * @property {boolean} [percussion] Channel 10 percussion line.
  * @property {number} lyrics Lyric events available in the source, 0 when none.
+ * @property {string} [lyricSample] Opening lyric text, when the source carries lyrics.
+ * @property {string} [rangeWarning] Set when the range is outside a typical singing voice.
  * @property {number} [program] GM program number, when the format has one.
+ * @property {string} [programName] General MIDI instrument name for `program`.
  * @property {string} [name] Source track name, when the format has one.
  */
 

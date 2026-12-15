@@ -43,7 +43,7 @@ export class MidiParseError extends Error {
  * @property {number} index Track index in file order.
  * @property {string} name Track name meta text, if any.
  * @property {MidiChannel[]} channels One entry per channel that carries notes.
- * @property {{ tick: number, text: string }[]} lyrics Lyric meta events.
+ * @property {{ tick: number, text: string, kind: 'lyric' | 'text' }[]} lyrics Lyric and text meta events.
  */
 
 /**
@@ -301,7 +301,7 @@ function readTrack({ bytes, view, offset, end, index }) {
       index,
       name,
       channels,
-      lyrics: lyrics.map(({ tick: at, text }) => ({ tick: at, text })),
+      lyrics: lyrics.map(({ tick: at, text: value, kind }) => ({ tick: at, text: value, kind })),
       durationTicks: lastTick,
     },
     tempo,

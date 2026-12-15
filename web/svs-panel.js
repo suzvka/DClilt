@@ -151,6 +151,19 @@ function fmt(value, digits) {
   return typeof value === 'number' ? value.toFixed(digits) : '-'
 }
 
+/** Hover details for one candidate row: the facts that do not fit in a column. */
+function candidateTitle(row) {
+  const parts = [
+    typeof row.preview === 'string' && row.preview !== '' ? `开头：${row.preview}` : '',
+    typeof row.programName === 'string' ? `乐器：${row.programName}` : '',
+    row.melodicName === true ? '轨名像主旋律' : '',
+    row.percussion === true ? '打击乐（第 10 通道）' : '',
+    typeof row.lyricSample === 'string' && row.lyricSample !== '' ? `歌词：${row.lyricSample}` : '',
+    row.rangeWarning ?? '',
+  ].filter(Boolean)
+  return parts.length === 0 ? undefined : parts.join('\n')
+}
+
 /** Note indices that begin a new line at this silence threshold. */
 function breaksAtGaps(notes, gapBeats) {
   const breaks = []
@@ -557,19 +570,25 @@ export class SvsPanel extends HTMLElement {
       `${analysis.candidates.length} 条候选`))
     out.push(h('div', { class: 'candidate-table' }, h('table', null,
       h('thead', null, h('tr', null,
-        ['候选', '音符', '单声部', '音域', '音/秒', '歌词'].map((label) => h('th', null, label)),
+        ['候选', '音符', '单声部', '和弦', '音域', '中位', '音/秒', '均长', '时段', '停顿', '歌词'].map((label) => h('th', null, label)),
       )),
       h('tbody', null, analysis.candidates.map((row) => h('tr', {
         key: row.id, class: state.candidateId === row.id ? 'on' : undefined,
       },
         h('td', null, h('button', {
           type: 'button', disabled: locked, 'aria-pressed': state.candidateId === row.id ? 'true' : 'false',
+          title: candidateTitle(row),
           onclick: () => this._pickCandidate(row.id),
         }, row.label)),
         h('td', null, String(row.notes)),
         h('td', null, `${Math.round(row.monophonicRatio * 100)}%`),
+        h('td', null, typeof row.chordShare === 'number' ? `${Math.round(row.chordShare * 100)}%` : '—'),
         h('td', null, `${row.low}–${row.high}`),
+        h('td', null, typeof row.medianPitch === 'string' ? row.medianPitch : '—'),
         h('td', null, fmt(row.density, 1)),
+        h('td', null, typeof row.meanBeats === 'number' ? `${fmt(row.meanBeats, 1)}拍` : '—'),
+        h('td', null, typeof row.startBeat === 'number' && typeof row.endBeat === 'number' ? `${row.startBeat}–${row.endBeat}` : '—'),
+        h('td', null, typeof row.longestGapBeats === 'number' ? `${fmt(row.longestGapBeats, 1)}拍` : '—'),
         h('td', null, row.lyrics > 0 ? String(row.lyrics) : '—'),
       ))),
     )))
