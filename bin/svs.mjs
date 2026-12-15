@@ -47,7 +47,9 @@ async function execute(svs, [verb, ...args]) {
     const [group, action] = parseTokens(tokenize(String(input.command ?? ''))).positional
     const readable = group === 'help' || group === 'caps' ||
       (group === 'song' && (action === 'list' || action === 'brief')) ||
-      (['song', 'lyrics', 'notes'].includes(group) && action === 'show')
+      (group === 'lyrics' && action === 'show') ||
+      (group === 'notes' && action === 'show') ||
+      (group === 'annotations' && action === 'show')
     if (tool !== 'svs' || !readable) throw Error('Read-only library; enable allow_writes to edit')
   }
   if (input?.jobId !== undefined) throw Error('Blocking mode has no jobId')
