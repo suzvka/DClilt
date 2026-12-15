@@ -22,10 +22,13 @@
  * @module svs/core/cli
  */
 
+import { readFileSync, statSync } from 'node:fs'
+import { basename } from 'node:path'
 import { readConfig, readSource } from './library.js'
 import {
   copySong, findVariant, listSongs, removeSong, requireSong, updateSong, MAX_INTRO, MAX_TITLE,
 } from './library.js'
+import { analyze, learn } from './ingest.js'
 import { applyOps, durationSeconds, notesOfLine, parseLines, setLineLyrics, splitSyllables, breakPositionsAtGaps, buildLines } from './score.js'
 import { MIN_REST_BEATS } from './compile.js'
 import { editSong } from './editing.js'
@@ -155,6 +158,14 @@ export function runArgv(tokens, input, { service }) {
   if (group === 'caps') {
     if (service === undefined) throw new Error('caps needs the service')
     return { output: renderCaps(service) }
+  }
+
+  if (group === 'import') {
+    switch (verb) {
+      case 'analyze': return { output: importAnalyze(rest[0], flags, service) }
+      case 'learn': return { output: importLearn(rest, flags, service) }
+      default: throw new Error(`unknown "import" command${verb === undefined ? '' : ` ${JSON.stringify(verb)}`}; try "svs help"`)
+    }
   }
 
   if (group === 'song') {
@@ -616,6 +627,120 @@ function restsAfter(notes, phrase, bpm) {
   return out
 }
 
+/* ------------------------------------------------------------------ import */
+
+/**
+ * List the singable lines of an upload, with the facts measured for each.
+ *
+ * The bytes come from the source cache (the sha256 of an upload that was
+ * analyzed before) or from a file path for a real shell. Which line is the
+ * melody stays a human judgement: this only reports measurements, so a model
+ * presents the list and asks before learning anything.
+ *
+ * @param {string | undefined} spec File path, or the sha256 of a cached upload.
+ * @param {Map<string, any>} flags
+ * @param {import('./service.js').SvsService | undefined} service
+ * @returns {string}
+ */
+function importAnalyze(spec, flags, service) {
+  if (service === undefined) throw new Error('import analyze needs the service')
+  if (typeof spec !== 'string' || spec === '') throw new Error('usage: import analyze <file|sha256>')
+  const { bytes, name } = readScoreBytes(spec)
+  const info = analyze(service, bytes, name)
+  if (jsonWanted(flags)) return json(info)
+  const rows = info.candidates.map((candidate) => ({
+    id: candidate.id,
+    line: truncate(candidate.label, 40),
+    notes: String(candidate.notes),
+    range: `${candidate.low}–${candidate.high}`,
+    mono: `${Math.round(candidate.monophonicRatio * 100)}%`,
+    density: String(candidate.density),
+    start: String(candidate.startBeat),
+    lyrics: String(candidate.lyrics),
+    prog: candidate.program === undefined ? '' : String(candidate.program),
+  }))
+  const meta = [
+    `${info.meta.bpm} BPM`,
+    `${info.meta.meter.join('/')}`,
+    `${info.meta.durationSec}s`,
+  ].join(' · ')
+  return [
+    `${info.name} (${info.importerLabel}) — ${meta}`,
+    `sha256: ${info.sha256}`,
+    table(['ID', 'LINE', 'NOTES', 'RANGE', 'MONO', 'DENSITY', 'START', 'LYRICS', 'PROG'], rows),
+    `Learn one with: import learn ${info.sha256} <ID> [--title <title>] [--transpose N]`,
+    'Which line is the melody is the human\'s call, so ask before learning.',
+  ].join('\n')
+}
+
+/**
+ * Store one chosen line of an upload as a song.
+ *
+ * @param {string[]} args [sha256, candidateId]
+ * @param {Map<string, any>} flags
+ * @param {import('./service.js').SvsService | undefined} service
+ * @returns {string}
+ */
+function importLearn(args, flags, service) {
+  if (service === undefined) throw new Error('import learn needs the service')
+  const [sha256, candidateId] = args
+  if (typeof sha256 !== 'string' || sha256 === '') {
+    throw new Error('usage: import learn <sha256> <candidateId> [--title <title>] [--name <file>] [--transpose N]')
+  }
+  if (typeof candidateId !== 'string' || candidateId === '') {
+    throw new Error(`missing candidate id: "import analyze" prints the line ids, e.g. import learn ${sha256} t1c0`)
+  }
+  const transpose = flags.has('transpose') ? Number(flags.get('transpose')) : 0
+  if (!Number.isInteger(transpose) || Math.abs(transpose) > 24) {
+    throw new Error('--transpose must be a whole number of semitones within ±24')
+  }
+  const title = textFlag(flags, 'title')
+  const name = textFlag(flags, 'name')
+  const result = learn(service, {
+    sha256,
+    candidateId,
+    transpose,
+    ...(title === undefined ? {} : { title }),
+    ...(name === undefined ? {} : { name }),
+  })
+  if (jsonWanted(flags)) return json(result)
+  const song = result.song
+  return [
+    `Learned ${song.id} "${song.title}" — ${song.notes} notes, ${song.lines} lines, ${song.durationSec.toFixed(1)}s`,
+    `  line: ${song.line}`,
+    ...result.diagnostics.map((entry) => `  ! ${entry}`),
+    `Next: "lyrics show ${song.id}" for the note counts, "lyrics update ${song.id}" to write lyrics.`,
+  ].join('\n')
+}
+
+/**
+ * Read score bytes for the import verbs: a cached upload by sha256, else a file.
+ *
+ * @param {string} spec
+ * @returns {{ bytes: Uint8Array, name: string }}
+ */
+function readScoreBytes(spec) {
+  if (/^[0-9a-f]{64}$/.test(spec)) {
+    try {
+      return { bytes: readSource(spec), name: 'upload' }
+    } catch {
+      throw new Error(`no upload ${spec} is in the source cache; analyze the file path first`)
+    }
+  }
+  let stat
+  try {
+    stat = statSync(spec)
+  } catch {
+    throw new Error(`cannot read ${JSON.stringify(spec)}; give a score file path or the sha256 of a cached upload`)
+  }
+  if (!stat.isFile() || stat.size === 0) throw new Error(`${JSON.stringify(spec)} is not a score file`)
+  // Refuse before reading, so an oversized file never lands in memory; analyze
+  // holds the same limit over the bytes themselves.
+  const limit = readConfig().maxMidiBytes
+  if (stat.size > limit) throw new Error(`a score file is at most ${limit} bytes, but this one is ${stat.size}`)
+  return { bytes: readFileSync(spec), name: basename(spec) }
+}
+
 /* --------------------------------------------------------------- annotations */
 
 /**
@@ -960,68 +1085,46 @@ function widthOf(value) {
   return width
 }
 
-/** @returns {string} The grammar, short enough to be read at once. */
+/** @returns {string} 语法提示词，单屏可读。 */
 export function helpText() {
   return [
-    'svs — the song library.',
+    'svs 歌曲库 CLI：svs <组> <动词> …（命令串不含 "svs" 前缀）',
     '',
-    'USAGE',
-    '  svs help',
-    '  svs caps',
-    '  svs song list [--limit N] [--json]',
-    '  svs song show <id> [--json]',
-    '  svs song rename <id> <new title>',
-    '  svs song intro <id> [<intro>]        omit the text to clear it',
-    '  svs song copy <id> [--title <title>]',
-    '  svs song breaks <id> [<note>,...] [--gap <beats> | --none] [--dry-run] [--json]',
-    '  svs song retime <id>                 re-derives bpm from the stored score',
-    '  svs song delete <id> --yes',
-    '  svs lyrics show <id> [--lines 1,3-5] [--variant v2] [--json]',
-    '  svs lyrics update <id>               reads stdin blocks',
-    '  svs notes show <id> [--lines 1,3-5] [--variant v2] [--json]',
-    '  svs annotations show <id> [--lines 1,3-5] [--json]',
-    '  svs annotations add <id> --line <n> [--kind sing|section|general] <text>',
-    '  svs annotations update <id> <annotationId> [--line <n>] [--kind ...] [<text>]',
-    '  svs annotations remove <id> <annotationId>',
-    '  svs annotations clear <id> [--line <n>] --yes',
+    '## 命令（输出类命令支持 --json：JSON 替代表格）',
+    'caps | help',
+    'svs import analyze <file|sha256> | learn <sha256> <candId> [--title T] [--name F] [--transpose N]',
+    'svs song list [--limit N] | show <id> | rename <id> <title> | intro <id> [<txt>（省略=清空）] | copy <id> [--title T]',
+    '         breaks <id> [<note>,...] [--gap B | --none] [--dry-run] | retime <id>（从源谱重算 bpm） | delete <id> --yes',
+    'svs lyrics show <id> [--lines 1,3-5] [--variant v2] | update <id>（读 stdin 块）',
+    'svs notes show <id> [--lines 1,3-5] [--variant v2]',
+    'svs annotations show <id> [--lines 1,3-5] | add <id> --line <n> [--kind sing|section|general] <text>',
+    '                update <id> <aid> [--line <n>] [--kind ...] [<text>] | remove <id> <aid> | clear <id> [--line <n>] --yes',
     '',
-    'RULES',
-    '  Lines are 1-based; "--lines 1,3-5" selects lines 1, 3, 4 and 5.',
-    '  A break is a 1-based note number: "song breaks sq_1 5,9" starts line 2',
-    '  at note 5 and line 3 at note 9; note 1 always starts line 1.',
-    '  Notes are numbered from 1 over the whole song; "lyrics show" prints each',
-    '  line span, and "notes show" prints the numbers themselves.',
-    '  "--variant v2" reads the score as that variant sings it: edits can move',
-    '  notes, so its lines and note numbers can differ from the base song.',
-    '  Quoted arguments keep spaces: song rename sq_1 "晚风 轻"',
-    '  --json prints machine-readable JSON instead of a table.',
+    '## 规则',
+    '- 行号 1-based；--lines 1,3-5 = 行 1/3/4/5',
+    '- break = 1-based 音符号：song breaks sq_1 5,9 → 行2起于音符5，行3起于音符9；音符1恒为行1起点',
+    '- 音符全曲从 1 编号：lyrics show 给每行区间，notes show 给音符号',
+    '- --variant v2 按变体读谱；编辑可移动音符，其行/音符号可能异于原曲',
+    '- 引号保留空格：song rename sq_1 "晚风 轻"',
     '',
-    'RESTS AND BREATHS',
-    '  "lyrics show" also marks the silence after a note ("rest after 8: 1 s").',
-    '  A breath goes in such a silence and needs at least 0.15 s of it.',
+    '## 加歌',
+    '1. import analyze：读上传（文件路径或已缓存 sha256），按轨/声道列出可唱候选及测量事实',
+    '2. 旋律取舍归人：列候选并询问，绝不擅自 learn',
+    '3. import learn：存一条成歌；sha256=上传，candId=候选；分行跟随静音，之后可用 song breaks 调整；--transpose 单位半音；--name 记录原文件名',
     '',
-    'LYRICS UPDATE',
-    '  One block per line; text outside the markers is ignored:',
+    '## 静音与换气',
+    'lyrics show 标注音符后的静音（"rest after 8: 1 s"）；换气须落在静音内且 ≥0.15 s。',
     '',
-    '    # START_UPDATE 2',
-    '    晚风轻轻吹过旧站台',
-    '    # END_UPDATE',
+    '## lyrics update',
+    '每行一块，标记外文本忽略：',
+    '  # START_UPDATE 2',
+    '  晚风轻轻吹过旧站台',
+    '  # END_UPDATE',
+    '一音符一音节：CJK 每字一音节，其他文字按空格分；音节数须等于 lyrics show 的音符数。',
     '',
-    '  A line takes exactly one syllable per note: CJK is one character per',
-    '  syllable, other scripts split on spaces. "lyrics show" prints each line\'s',
-    '  note count, so write that many syllables.',
-    '',
-    'ANNOTATIONS',
-    '  A line may carry hints for the model: singing direction or a section',
-    '  note. "lyrics show" prints them under their line and "song show" lists',
-    '  them, but they never reach the singing service, so they cannot change',
-    '  the audio by themselves. --kind is "sing" (default; performance),',
-    '  "section" (form) or "general" (anything else). Text is one line.',
-    '',
-    '    svs annotations add sq_1 --line 2 --kind sing "副歌加强气息，句尾渐弱"',
-    '    svs annotations show sq_1 --json',
-    '',
-    '  When line breaks move, an annotation follows the first note of its old',
-    '  line into the new line that contains that note.',
+    '## annotations',
+    '行级提示：sing(默认，演唱) | section(结构) | general(其他)；text 单行；仅供模型参考，不进合成、不改变音频。',
+    '  svs annotations add sq_1 --line 2 --kind sing "副歌加强气息，句尾渐弱"',
+    '  分行变动时，标注随其旧行首音符迁入新行。',
   ].join('\n')
 }

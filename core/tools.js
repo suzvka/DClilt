@@ -58,17 +58,18 @@ export function dispatch(tools, name, args, context = {}) {
 function cliTool(service) {
   return {
     name: 'svs',
-    description: 'The song library, as a command line. Start with "svs help" — it prints the grammar. '
-      + 'Typical commands: "song list", "song show <id>", "song rename <id> <title>", "song intro <id> <text>", '
-      + '"song copy <id>", "song breaks <id> 5,9", "song delete <id> --yes", "lyrics show <id> [--lines 1,3-5]", '
-      + '"lyrics update <id>" (blocks on stdin), "notes show <id> [--lines 1,3-5]", '
-      + '"annotations show/add/update/remove/clear". '
-      + 'Lines are 1-based; "--json" gives machine-readable output.',
+    description: `歌曲库命令行。command = 单行命令（无 "svs" 前缀）；完整语法：svs help。
+song: list|show <id>|rename <id> <t>|intro <id> <txt>|copy <id>|breaks <id> <lines>|delete <id> --yes
+lyrics: show <id> [--lines]|update <id> · notes: show <id> [--lines]
+annotations: show|add|update|remove|clear · import: analyze <file|sha256>|learn <sha256> <cand> --title <t>
+行号 1-based "1,3-5"；--json = 可解析输出。
+加歌：analyze 出候选，learn 只存一个；旋律取舍由用户定——列候选、询问，绝不擅自 learn。
+delete 非用户要求不传 --yes。`,
     parameters: {
       type: 'object', additionalProperties: false, required: ['command'],
       properties: {
-        command: { type: 'string', description: 'One command line, e.g. "song list" or "lyrics show sq_1a2b3c --lines 2".' },
-        input: { type: 'string', description: 'stdin for "lyrics update": one "# START_UPDATE <line>" … "# END_UPDATE" block per line.' },
+        command: { type: 'string', description: '如 "song list"、"lyrics show sq_1a2b3c --lines 2"。' },
+        input: { type: 'string', description: '"lyrics update" 的 stdin：每行一个 "# START_UPDATE <line>" … "# END_UPDATE" 块。' },
       },
     },
     output: {
@@ -87,19 +88,17 @@ function cliTool(service) {
 function editTool(service) {
   return {
     name: 'svs_edit',
-    description: 'Create a non-destructive variant of a learned song. Operations apply in order and each range refers to '
-      + 'the score as the previous operation left it; the original song is never modified. Lines are 1-based. '
-      + 'Call "svs caps" for the operations this installation supports.',
+    description: '为已学歌曲创建非破坏变体。ops 顺序执行，每个 range 相对上一步结果；原曲不变。行号 1-based。支持的 op 见 "svs caps"。',
     parameters: {
       type: 'object', additionalProperties: false, required: ['songId', 'ops'],
       properties: {
-        songId: { type: 'string', description: 'Song id from "svs song list".' },
+        songId: { type: 'string', description: '来自 "svs song list"。' },
         ops: {
           type: 'array',
-          description: 'Ordered operations. Example: [{"kind":"transpose","range":"p4..p7","semitones":-2}].',
+          description: '有序操作。例：[{"kind":"transpose","range":"p4..p7","semitones":-2}]',
           items: { type: 'object', additionalProperties: true },
         },
-        name: { type: 'string', description: 'Short label for the variant, shown when listing variants.' },
+        name: { type: 'string', description: '变体短标签，列变体时显示。' },
       },
     },
     output: {
@@ -129,43 +128,34 @@ function editTool(service) {
 function singTool({ service, jobs, mediaUrl, phrases }) {
   return {
     name: 'svs_sing',
-    description: 'Sing a learned song or one of its variants, one line at a time. Requires "lines": one entry per '
-      + 'line of the sung range, {"line": 3, "syllables": "wan feng chuan guo"}, with exactly one toneless pinyin '
-      + 'syllable per note of that line (a hanzi is refused). "svs lyrics show" prints the line numbers and each '
-      + 'line\'s note count, so transliterate the text yourself: the synth API receives the tokens verbatim and '
-      + 'never converts characters. A variant is segmented by its own edits, so read its lines with "svs lyrics show '
-      + '<songId> --variant <variantId>" before singing it. The silence between notes is kept for you, so never add '
-      + 'a token for it: write SP to silence one note and AP to make one note a breath. Optional "breatheAfter" '
-      + 'lists note numbers to breathe after, in the silence that follows them. Returns playable audio when the '
-      + 'render finishes inside the wait budget; a slow render answers "pending" with a jobId and finishes in the '
-      + 'background, so call again with that jobId to collect it. Do not poll in a loop: the installation may '
-      + 'notify you instead. Line annotations printed by "svs lyrics show" are hints for your own pinyin, breath '
-      + 'and range choices; they are never sent to the singing service. A variant has no annotations of its own, '
-      + 'so read the base song without --variant before singing one.',
+    description: `逐行演唱歌曲或变体。行号与每行音符数见 "svs lyrics show <songId>"（变体须 --variant <variantId>）；
+音节自行转写，合成 API 原样接收、不转汉字。
+标注仅供参考（拼音/气口/音域），不发给合成服务；变体无自有标注，演唱前不带 --variant 读原曲标注。
+渲染超时返回 pending+jobId：稍后以同一 jobId 收取，勿循环轮询，宿主可能主动通知。`,
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
-        songId: { type: 'string', description: 'Song id from "svs song list". Required unless jobId is given.' },
-        variantId: { type: 'string', description: 'Variant id from svs_edit; omit to sing the base song.' },
-        range: { type: 'string', description: 'Line range "all" (default), "p4" or "p4..p7" (1-based).' },
+        songId: { type: 'string', description: '歌曲 id；与 jobId 二选一。' },
+        variantId: { type: 'string', description: 'svs_edit 的变体 id；省略=唱原曲。' },
+        range: { type: 'string', description: '"all"（默认）|"p4"|"p4..p7"，1-based。' },
         lines: {
           type: 'array',
-          description: 'One entry per line of "range", each holding one syllable per note of that line.',
+          description: 'range 内每行一项，音节数须等于该行音符数。',
           items: {
             type: 'object', additionalProperties: false, required: ['line', 'syllables'],
             properties: {
-              line: { type: 'integer', description: '1-based line number, as "svs lyrics show" prints it.' },
-              syllables: { type: 'string', description: 'Space-separated pinyin syllables, one per note of that line; SP silences a note, AP makes it a breath.' },
+              line: { type: 'integer', description: '1-based 行号，同 "svs lyrics show" 编号。' },
+              syllables: { type: 'string', description: '空格分隔，每音符一个无声调拼音（汉字被拒）；SP=休止一音符，AP=一音符作气口；音符间静默已含，勿加 token。' },
             },
           },
         },
         breatheAfter: {
           type: 'array',
-          description: 'Note numbers (as "svs lyrics show" marks them) after which the singer takes a breath, in the silence that follows. Each needs at least 0.15 s of silence.',
+          description: '换气的音符号，在其后静默内换气（该静默需 ≥0.15s）。',
           items: { type: 'integer' },
         },
-        voice: { type: 'string', description: 'Voicebank id; defaults to the configured voice.' },
-        jobId: { type: 'string', description: 'Collect a render that answered "pending" earlier.' },
+        voice: { type: 'string', description: '音源 id；默认用配置音源。' },
+        jobId: { type: 'string', description: '收取此前 pending 的渲染。' },
       },
     },
     output: {
@@ -178,9 +168,9 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
             notes: { type: 'integer' },
             seconds: { type: 'number' },
             provider: { type: 'string' },
-            rests: { type: 'integer', description: 'Silence that was rendered as rests; absent when there was none.' },
-            breaths: { type: 'integer', description: 'Breaths that were rendered; absent when there were none.' },
-            warning: { type: 'string', description: 'Something to know about this render, such as audio shorter than the score.' },
+            rests: { type: 'integer', description: '渲染为休止的静默数。' },
+            breaths: { type: 'integer', description: '渲染出的气口数。' },
+            warning: { type: 'string', description: '渲染提示，如音频短于谱面。' },
             url: { type: 'string' },
             file: { type: 'string' },
           },
@@ -206,14 +196,13 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
     async execute(args, context = {}) {
       if (typeof args.jobId === 'string' && args.jobId !== '') return statusOf(jobs, args.jobId)
       if (typeof args.songId !== 'string' || args.songId === '') {
-        throw new Error('svs_sing needs either songId (start a render) or jobId (collect one that answered pending)')
+        throw new Error('svs_sing 需要 songId（开始渲染）或 jobId（收取 pending 渲染）')
       }
       const hasLines = Array.isArray(args.lines) && args.lines.length > 0
       const flat = typeof args.syllables === 'string' && args.syllables.trim() !== ''
       if (!hasLines && !flat) {
-        throw new Error('svs_sing needs "lines": one entry per line of the sung range, like '
-          + '[{"line":2,"syllables":"wan feng chuan guo"}], with exactly one pinyin syllable per note of that line '
-          + '(SP silences a note, AP makes it a breath); run "svs lyrics show <songId>" for the line numbers and note counts')
+        throw new Error('svs_sing 需要 "lines"：range 内每行一项，每音符一个拼音音节（SP=休止，AP=气口）；'
+          + '行号与音符数见 "svs lyrics show <songId>"')
       }
 
       const config = store.readConfig()

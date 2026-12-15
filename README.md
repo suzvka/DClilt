@@ -46,12 +46,14 @@ the model discovers operations instead of matching schemas.
 
 | Tool | Purpose |
 |---|---|
-| `svs` | the song library: list / show / rename / intro / copy / breaks / delete, lyrics and notes by line, line annotations |
+| `svs` | the song library: import (learn a score), list / show / rename / intro / copy / breaks / delete, lyrics and notes by line, line annotations |
 | `svs_edit` | build a variant from operations over line ranges |
 | `svs_sing` | render a song or variant from pinyin syllables, one entry per line — **waits for a real singing protocol** |
 
 ```
 svs caps
+svs import analyze <file|sha256> [--json]
+svs import learn <sha256> <candidateId> [--title T] [--name FILE] [--transpose N] [--json]
 svs song list [--limit N] [--json]
 svs song show <id> [--json]
 svs song rename <id> <new title>
@@ -69,6 +71,10 @@ svs annotations update <id> <annotationId> [--line <n>] [--kind ...] [<text>]
 svs annotations remove <id> <annotationId>
 svs annotations clear <id> [--line <n>] --yes
 ```
+
+Learning a song from an upload is two steps: `import analyze` lists the singable lines of a score (one per track
+and channel) with the facts measured for each, and `import learn` stores the one a human picked. Which line is the
+melody is the one judgement the importers deliberately never make, so the model presents the list and asks.
 
 Three rules keep it predictable:
 

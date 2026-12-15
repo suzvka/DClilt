@@ -5,7 +5,8 @@
 
 - 适用：AstrBot 4.29.x / 4.30.x（4.x），Node.js >= 22.19。
 - 曲库在插件内是**共享**的：所有会话看到同一批歌曲和变体。
-- 默认**只读**：模型只能看曲库和唱歌；导入、填词、改配置由管理员在机器上完成。
+- 默认**只读**：模型只能看曲库和唱歌；导入、填词、删除等写操作需要打开 `allow_writes`（见下）。
+- 用户在聊天里直接发 MIDI 文件即可让模型学新歌：插件解析出候选声部并交给模型转述，**选哪条是旋律仍由用户拍板**。
 
 ## 安装
 
@@ -30,7 +31,7 @@ AstrBot 镜像默认没有 Node.js。确认容器内能执行 `node --version`�
 | `node_path` | `node` | Node.js 可执行文件；用绝对路径可避免 PATH 问题 |
 | `data_dir` | 空 | 独立曲库的绝对路径，如 `/AstrBot/data/svs`；留空则用 `data/plugin_data/astrbot_plugin_svs/svs` |
 | `wait_ms` | `90000` | 单次合成的等待上限（毫秒），超时返回失败；工具声明的执行超时会比它多 15 秒 |
-| `allow_writes` | `false` | 允许聊天工具用户修改曲库（重命名、简介、删除、创建变体）；不影响 WebUI 的「SVS 曲库」页面 |
+| `allow_writes` | `false` | 允许聊天工具用户修改曲库（学习新曲、改词、重命名、简介、删除、创建变体）；不影响 WebUI 的「SVS 曲库」页面 |
 
 并发与重试不在这里配置，而在曲库自己的配置里（`svs` 的「合成服务设置」或 `POST /svs/api/config`）：
 `synthConcurrency` 默认 3（同时发出几句），`synthRetries` 默认 2（每句失败后最多再试几次，只对限流、
@@ -40,21 +41,26 @@ AstrBot 镜像默认没有 Node.js。确认容器内能执行 `node --version`�
 需要只读预览时保持 `allow_writes=false` 即可；也可以保留只读默认，再在 AstrBot WebUI 的工具权限里把
 `svs` 设为 admin，只让管理员改曲库。
 
-## 首次准备：导入一首歌
+## 导入一首歌
 
-模型工具故意不暴露导入和配置（这些操作需要人工选择旋律轨和分行）。可以在 WebUI 的「SVS 曲库」
-页面完成；也可以在插件安装目录用下面的 CLI：
+**在聊天里直接发**：打开 `allow_writes` 后，用户把 `.mid` / `.midi` / `.kar` 文件发进会话即可。插件解析曲谱，
+把候选声部（每条轨道/通道一行，附音符数、音域、单音比例等客观测量）连同 sha256 句柄注入本轮请求；模型转述
+列表、询问用户选哪条，再执行 `svs import learn <sha256> <candidateId> --title <歌名>` 入库。**哪条线是主旋律
+由用户拍板**，模型不自行选择；同一条消息被 agent 循环请求多次时只注入一次。
+
+**管理员手动导入**：也可以在 WebUI 的「SVS 曲库」页面完成；或在插件安装目录用 CLI：
 
 ```sh
 cd /AstrBot/data/plugins/astrbot_plugin_svs
 export SVS_HOME=/AstrBot/data/svs          # 与 data_dir 保持一致
 
-node vendor/bin/svs.mjs import song.mid --dry-run
-node vendor/bin/svs.mjs import song.mid --candidate t1c0 --title 晚风
+node vendor/bin/svs.mjs import analyze song.mid
+node vendor/bin/svs.mjs import learn <sha256> t1c0 --title 晚风 --name song.mid
 node vendor/bin/svs.mjs song list --json
 ```
 
-`--dry-run` 列出候选轨，选择实际候选 ID 再导入。然后配置合成服务：
+`import analyze` 列出候选轨和测量数据（`--json` 给机器可读输出），选定候选 ID 后 `import learn` 入库。
+然后配置合成服务：
 
 ```sh
 export DCSYNTH_API_TOKEN=...               # 供 AstrBot 进程继承
@@ -114,13 +120,17 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 
 | 工具 | 作用 |
 |---|---|
-| `svs` | 曲库命令行：`song list/show`、`lyrics show`、`notes show`、`annotations show`、`caps`、`help`；写入模式下还有改名、简介、复制、删除、注释增删改 |
+| `svs` | 曲库命令行：`song list/show`、`lyrics show`、`notes show`、`annotations show`、`caps`、`help`；写入模式下还有 `import analyze/learn`（学习新曲）、改名、简介、复制、断行、删除、注释增删改 |
 | `svs_sing` | 演唱歌曲或变体，必须带 `lines`（每行一项，每行一个音符一个拼音音节），阻塞等待合成，并把音频直接发进当前会话 |
 | `svs_edit` | 按行区间创建变体（变调、移位、删音、改词）；仅在 `allow_writes=true` 时注册 |
 
 示例对话：
 
 ```
+(用户发来 song.mid) 把这首学进曲库
+→ 候选声部已由插件解析并注入：t0c0（12 音，C4–A4，单音 100%）…；问用户哪条是旋律、歌名是什么
+→ svs import learn ab12cd34ef t0c0 --title 晚风
+
 列出曲库里的歌
 → svs song list
 
@@ -157,6 +167,7 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 | 「SVS 曲库」页面显示只读 | 登录 AstrBot WebUI 后刷新；或在插件配置打开 `allow_writes` 作为管理开关 |
 | 「SVS 曲库」页面 404 | 确认 AstrBot 支持插件页面（4.29+），重载插件；查看日志里 `plugin Web APIs are unavailable` |
 | 页面导入失败 | 容器内 `node --version`、MIDI 大小是否超过 `maxMidiBytes`；看日志里的 `SVS score analysis failed` |
+| 聊天里发了 MIDI 没反应 | `allow_writes` 是否打开；文件后缀是否 `.mid/.midi/.kar`；平台是否把文件作为 File 消息段下发；日志里的 `SVS: score hint failed` |
 | 没有声音/文件 | 合成服务 token、音色是否正确；平台是否支持该消息类型 |
 | 数据丢失/覆盖 | 确认没有和 DSH 共用 `data_dir` |
 

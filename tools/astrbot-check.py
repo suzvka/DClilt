@@ -3,6 +3,7 @@
 import asyncio
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,13 @@ class Record:
         return Record(str(path))
 
 
+class TextPart:
+    """A user content block the on_llm_request hook appends."""
+
+    def __init__(self, text=''):
+        self.text = text
+
+
 class WebRequest:
     """Request proxy the plugin imports as `web_request`."""
 
@@ -99,20 +107,24 @@ def load(folder, legacy=False):
     modules['astrbot.api.star'].StarTools = SimpleNamespace(
         get_data_dir=lambda name: folder / 'plugin_data' / name)
     modules['astrbot.api.event'].MessageChain = Chain
+    modules['astrbot.api.event'].filter = SimpleNamespace(
+        on_llm_request=lambda: (lambda fn: fn))
     modules['astrbot.api.message_components'].File = File
     modules['astrbot.api.message_components'].Record = Record
     modules['pydantic.dataclasses'].dataclass = dataclass
     if not legacy:
         modules['astrbot.api.agents'].AstrAgentContext = SimpleNamespace
         modules['astrbot.api.agents'].ContextWrapper = Tool
+        modules['astrbot.api.agents'].TextPart = TextPart
         modules['astrbot.api.web'].request = WebRequest()
         modules['astrbot.api.web'].json_response = lambda value: value
         modules['astrbot.api.web'].error_response = (
             lambda message, status_code=400: {'error': message, 'status': status_code})
     for name in ('astrbot.core', 'astrbot.core.agent', 'astrbot.core.agent.run_context',
-                 'astrbot.core.astr_agent_context'):
+                 'astrbot.core.agent.message', 'astrbot.core.astr_agent_context'):
         modules.setdefault(name, ModuleType(name))
     modules['astrbot.core.agent.run_context'].ContextWrapper = Tool
+    modules['astrbot.core.agent.message'].TextPart = TextPart
     modules['astrbot.core.astr_agent_context'].AstrAgentContext = SimpleNamespace
     if legacy:
         modules['quart'].request = WebRequest()
@@ -166,8 +178,9 @@ async def check(folder, port):
 
     midi = folder / 'fixture.mid'
     midi.write_bytes(bytes.fromhex('4d546864000000060000000101e04d54726b0000001600903c608360803c0000903e608360803e0000ff2f00'))
-    candidate = cli('import', midi, '--dry-run')['candidates'][0]['id']
-    song = cli('import', midi, '--candidate', candidate)['song']['id']
+    fixture = cli('import', 'analyze', str(midi), '--json')
+    candidate = fixture['candidates'][0]['id']
+    song = cli('import', 'learn', fixture['sha256'], candidate, '--json')['song']['id']
     cli('config', 'set', 'synthProvider', 'http')
     cli('config', 'set', 'synthKeyEnv', 'SVS_EMPTY_TEST_ENV')
     cli('config', 'set', 'synthUrl', f'http://127.0.0.1:{port}/')
@@ -325,6 +338,50 @@ async def check(folder, port):
         assert deleted == {'removed': True}, deleted
     finally:
         await web.terminate()
+
+    # ---- Chat-side learning ---------------------------------------------
+    # A score file sent with a message is analyzed once and offered to the
+    # model as a handle plus the candidate list; the model never sees bytes.
+    hint_tools = {}
+    hint = load(folder)(host(hint_tools), {'data_dir': str(home), 'allow_writes': True, 'wait_ms': 5000})
+    try:
+        req = SimpleNamespace(extra_user_content_parts=[])
+        event = SimpleNamespace(message_obj=SimpleNamespace(
+            message_id='msg-1', message=[File(name='song.mid', file=str(midi))]))
+        await hint.score_upload(event, req)
+        assert len(req.extra_user_content_parts) == 1
+        text = req.extra_user_content_parts[0].text
+        assert 'song.mid' in text and 'import learn' in text and candidate in text, text
+        handle = re.search(r'sha256：([0-9a-f]{64})', text).group(1)
+        assert handle == fixture['sha256'], handle
+
+        # An agent loop may ask several times for one message: never twice.
+        await hint.score_upload(event, req)
+        assert len(req.extra_user_content_parts) == 1
+
+        # What the model then runs learns the line the user picked.
+        learned = cli('import', 'learn', handle, candidate, '--title', '聊天学歌', '--transpose', '1', '--json')
+        assert learned['song']['title'] == '聊天学歌', learned
+
+        # A message without a score file is left alone.
+        plain = SimpleNamespace(extra_user_content_parts=[])
+        await hint.score_upload(SimpleNamespace(message_obj=SimpleNamespace(
+            message_id='msg-2', message=[])), plain)
+        assert plain.extra_user_content_parts == []
+    finally:
+        await hint.terminate()
+
+    # Read-only installs say so instead of offering to learn.
+    reader = load(folder)(host({}), {'data_dir': str(home), 'wait_ms': 5000})
+    try:
+        read_req = SimpleNamespace(extra_user_content_parts=[])
+        await reader.score_upload(SimpleNamespace(message_obj=SimpleNamespace(
+            message_id='msg-3', message=[File(name='song.mid', file=str(midi))])), read_req)
+        assert len(read_req.extra_user_content_parts) == 1
+        assert '只读' in read_req.extra_user_content_parts[0].text, read_req.extra_user_content_parts
+    finally:
+        await reader.terminate()
+    assert not list((home / 'uploads').iterdir()), 'score hint temp file leak'
 
 
 async def main():

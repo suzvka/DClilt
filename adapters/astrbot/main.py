@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import json
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
@@ -12,10 +13,16 @@ from astrbot.api.message_components import File, Record
 from astrbot.api.star import Star, StarTools
 
 try:  # AstrBot >= 4.30
-    from astrbot.api.agents import AstrAgentContext, ContextWrapper
+    from astrbot.api.agents import AstrAgentContext, ContextWrapper, TextPart
 except ImportError:  # 4.29
     from astrbot.core.agent.run_context import ContextWrapper
     from astrbot.core.astr_agent_context import AstrAgentContext
+    from astrbot.core.agent.message import TextPart
+
+try:  # the event listener registry, wherever this build exports it
+    from astrbot.api.event import filter as event_filter
+except ImportError:
+    from astrbot.api import filter as event_filter
 
 try:  # AstrBot >= 4.30 plugin Web API
     from astrbot.api.web import error_response, json_response, request as web_request
@@ -34,6 +41,11 @@ CLI = ROOT / 'vendor' / 'bin' / 'svs.mjs'
 API = ROOT / 'vendor' / 'bin' / 'svs-api.mjs'
 
 WRITE_OPS = frozenset({'edit', 'delete', 'create', 'config.save'})
+
+# A score the chat flow can learn: same extensions the importer claims.
+SCORE_SUFFIXES = {'.mid', '.midi', '.kar'}
+# Mirrors the library's default maxMidiBytes; the bridge enforces the real one.
+SCORE_LIMIT = 4 * 1024 * 1024
 
 
 class BridgeError(RuntimeError):
@@ -80,6 +92,32 @@ def _web_username():
     return getattr(web_request, 'username', None)
 
 
+def _score_files(chain):
+    """The File segments of a message chain that look like score files."""
+    out = []
+    for seg in chain:
+        if not isinstance(seg, File) and seg.__class__.__name__ != 'File':
+            continue
+        suffix = Path(str(getattr(seg, 'name', '') or '')).suffix.lower()
+        if suffix in SCORE_SUFFIXES:
+            out.append(seg)
+    return out
+
+
+def _read_capped(path):
+    if path.stat().st_size > SCORE_LIMIT:
+        raise ValueError(f'文件超过 {SCORE_LIMIT // 1024 // 1024} MB 上限')
+    return path.read_bytes()
+
+
+def _fetch_capped(url):
+    with urllib.request.urlopen(url, timeout=30) as response:  # noqa: S310 — the URL comes from the platform adapter
+        data = response.read(SCORE_LIMIT + 1)
+    if len(data) > SCORE_LIMIT:
+        raise ValueError(f'文件超过 {SCORE_LIMIT // 1024 // 1024} MB 上限')
+    return data
+
+
 @dataclass
 class SvsTool(FunctionTool[AstrAgentContext]):
     plugin: Any = None
@@ -112,6 +150,7 @@ class SingingPlugin(Star):
         self.active = set()
         self.closed = False
         self.names = set()
+        self.seen = set()
 
         specs = json.loads((ROOT / 'catalog.json').read_text(encoding='utf-8'))
         tools = []
@@ -303,6 +342,108 @@ class SingingPlugin(Star):
                     target.unlink()
                 except OSError:
                     pass
+
+    @event_filter.on_llm_request()
+    async def score_upload(self, event, req):
+        """Offer score files sent with the message to the model as handles.
+
+        The model never sees bytes: each upload is analyzed once here and the
+        request carries the sha256 handle plus the candidate lines, so learning
+        is just "svs import learn <sha> <candidateId>" after the user chooses.
+        """
+        try:
+            block = await self.score_hint(event)
+        except Exception:
+            logger.exception('SVS: score hint failed')
+            return
+        if block is None:
+            return
+        parts = getattr(req, 'extra_user_content_parts', None)
+        if not hasattr(parts, 'append'):
+            logger.info('SVS: this agent cannot carry the score hint (no extra_user_content_parts)')
+            return
+        parts.append(TextPart(text=block))
+
+    async def score_hint(self, event):
+        """The context block for a message's score files, or None."""
+        message = getattr(event, 'message_obj', None)
+        chain = getattr(message, 'message', None) if message is not None else None
+        if not chain:
+            return None
+        files = _score_files(chain)
+        if not files:
+            return None
+        key = str(getattr(message, 'message_id', '') or '')
+        if key != '':
+            if key in self.seen:
+                return None
+            self.seen.add(key)
+            if len(self.seen) > 64:
+                self.seen.clear()
+        blocks = []
+        for seg in files:
+            name = Path(str(getattr(seg, 'name', '') or 'upload.mid')).name or 'upload.mid'
+            if not self.writes:
+                blocks.append(f'[SVS] 收到曲谱 {name}，但曲库当前只读（未开启 allow_writes），无法学习新曲。')
+                continue
+            try:
+                data = await self._score_bytes(seg)
+            except ValueError as exc:
+                blocks.append(f'[SVS] 收到曲谱 {name}，但{exc}。')
+                continue
+            if data is None:
+                blocks.append(f'[SVS] 收到曲谱 {name}，但读不到文件内容；可以在「SVS 曲库」页面手动上传。')
+                continue
+            blocks.append(await self._score_block(name, data))
+        return '\n'.join(blocks) if blocks else None
+
+    async def _score_bytes(self, seg):
+        """The bytes of one File segment: a local path, else a URL, else None."""
+        raw = str(getattr(seg, 'file', '') or '')
+        if raw.startswith(('http://', 'https://')):
+            return await asyncio.to_thread(_fetch_capped, raw)
+        if raw != '':
+            path = Path(raw)
+            if path.is_file():
+                return _read_capped(path)
+        url = str(getattr(seg, 'url', '') or '')
+        if url.startswith(('http://', 'https://')):
+            return await asyncio.to_thread(_fetch_capped, url)
+        return None
+
+    async def _score_block(self, name, data):
+        """Analyze one upload and describe it as a model-facing hint block."""
+        folder = self.home / 'uploads'
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f'{uuid.uuid4().hex}{Path(name).suffix or ".mid"}'
+        try:
+            target.write_bytes(data)
+            try:
+                async with self.lock:
+                    value = await self._api('analyze', file=str(target), name=name)
+            except BridgeError as exc:
+                return f'[SVS] 收到曲谱 {name}，但解析失败：{exc}'
+        finally:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        meta = value.get('meta') or {}
+        meter = '/'.join(str(part) for part in (meta.get('meter') or []))
+        summary = '；'.join(part for part in [
+            f"{meta['bpm']} BPM" if meta.get('bpm') else '',
+            meter,
+            f"{meta['durationSec']} 秒" if meta.get('durationSec') is not None else '',
+        ] if part)
+        sha = value.get('sha256', '')
+        candidates = value.get('candidates') or []
+        return (
+            f'[SVS] 本条消息附带曲谱 {name}，已解析为可学习的曲目（sha256：{sha}；{summary}）。'
+            '候选声部如下（JSON）。哪条线是旋律是用户的决定：请把列表转述给用户、询问后，'
+            f'再执行 "svs import learn {sha} <candidateId> --title <歌名>"；'
+            f'重列候选可执行 "svs import analyze {sha}"。'
+            '\n' + json.dumps(candidates, ensure_ascii=False)
+        )
 
     async def invoke(self, name, args, agent):
         try:

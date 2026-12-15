@@ -9,6 +9,12 @@ function songIdOf(sha256, candidateId, transpose) {
 }
 
 export function analyze(service, bytes, name, importerId, cache = true) {
+  // One cap for every byte-based caller: the panel upload, the bridge and the
+  // model-facing verb all end up here, and no importer may face unbounded input.
+  const limit = readConfig().maxMidiBytes
+  if (bytes.byteLength > limit) {
+    throw svsError(ERROR_CODES.TOO_LARGE, `a score file is at most ${limit} bytes, but this one is ${bytes.byteLength}`)
+  }
   const { importer, imported } = service.import(bytes, { name, ...(importerId === undefined ? {} : { importerId }) })
   const sha256 = createHash('sha256').update(bytes).digest('hex')
   if (cache) putSource(bytes)

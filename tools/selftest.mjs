@@ -1419,7 +1419,7 @@ try {
 
   library.writeConfig({ synthProvider: 'gated', singWaitMs: 30 })
   await check('svs_sing refuses a render without a syllable sequence', async () => {
-    await assert.rejects(() => byName.svs_sing.execute({ songId: song.id }, { signal: openSignal() }), /needs "lines"/)
+    await assert.rejects(() => byName.svs_sing.execute({ songId: song.id }, { signal: openSignal() }), /需要 "lines"/)
   })
   let pendingJobId = ''
   await check('a slow render answers pending with a jobId', async () => {

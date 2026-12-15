@@ -1,6 +1,6 @@
 name: astrbot_plugin_svs
 author: dsh-svs
-version: "0.6.0"
+version: "0.7.0"
 desc: MIDI 曲库、变调与阻塞式歌声合成（SVS）
 astrbot_version: ">=4.29,<5"
 views:
