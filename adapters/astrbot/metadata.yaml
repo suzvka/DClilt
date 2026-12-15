@@ -1,0 +1,9 @@
+name: astrbot_plugin_svs
+author: dclilt
+version: "0.7.0"
+desc: MIDI 曲库、变调与阻塞式歌声合成（SVS）
+astrbot_version: ">=4.29,<5"
+views:
+  - name: library
+    target: plugin_page
+    title: SVS 曲库

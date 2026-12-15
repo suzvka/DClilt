@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Check the AstrBot plugin: tools, Web API bridge, page assets and packaging."""
+import asyncio
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+PLUGIN_NAME = 'astrbot_plugin_svs'
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    parameters: dict
+    execution_timeout: float | None = None
+
+    def __class_getitem__(cls, item):
+        return cls
+
+
+class Star:
+    def __init__(self, context, config=None):
+        self.context = context
+
+
+class Chain:
+    def __init__(self, chain=None):
+        self.chain = list(chain or [])
+
+
+class File:
+    def __init__(self, name='', file='', url=''):
+        self.name = name
+        self.file = file
+        self.url = url
+
+
+class Record:
+    def __init__(self, file=''):
+        self.file = file
+
+    @staticmethod
+    def fromFileSystem(path):
+        return Record(str(path))
+
+
+class TextPart:
+    """A user content block the on_llm_request hook appends."""
+
+    def __init__(self, text=''):
+        self.text = text
+
+
+class WebRequest:
+    """Request proxy the plugin imports as `web_request`."""
+
+    def __init__(self):
+        self.json_payload = {}
+        self.uploaded = {}
+        self.username = 'tester'
+
+    async def json(self, default=None):
+        return dict(self.json_payload) if self.json_payload else dict(default or {})
+
+    async def files(self):
+        return dict(self.uploaded)
+
+
+class Upload:
+    """Duck-typed PluginUploadFile: filename plus async save()."""
+
+    def __init__(self, filename, data):
+        self.filename = filename
+        self._data = data
+
+    async def save(self, path):
+        Path(path).write_bytes(self._data)
+
+
+def load(folder, legacy=False):
+    """Load main.py with the smallest AstrBot surface it imports.
+
+    `legacy` drops `astrbot.api.agents` and `astrbot.api.web`, forcing the
+    4.29 fallback imports (Quart for the Web API).
+    """
+    code = folder / 'main.py'
+    names = [
+        'astrbot', 'astrbot.api', 'astrbot.api.star', 'astrbot.api.event',
+        'astrbot.api.message_components', 'pydantic', 'pydantic.dataclasses',
+        'quart',
+    ]
+    if not legacy:
+        names += ['astrbot.api.agents', 'astrbot.api.web']
+    modules = {name: ModuleType(name) for name in names}
+    modules['astrbot.api'].FunctionTool = Tool
+    modules['astrbot.api'].logger = __import__('logging').getLogger('test')
+    modules['astrbot.api.star'].Star = Star
+    modules['astrbot.api.star'].StarTools = SimpleNamespace(
+        get_data_dir=lambda name: folder / 'plugin_data' / name)
+    modules['astrbot.api.event'].MessageChain = Chain
+    modules['astrbot.api.event'].filter = SimpleNamespace(
+        on_llm_request=lambda: (lambda fn: fn))
+    modules['astrbot.api.message_components'].File = File
+    modules['astrbot.api.message_components'].Record = Record
+    modules['pydantic.dataclasses'].dataclass = dataclass
+    if not legacy:
+        modules['astrbot.api.agents'].AstrAgentContext = SimpleNamespace
+        modules['astrbot.api.agents'].ContextWrapper = Tool
+        modules['astrbot.api.agents'].TextPart = TextPart
+        modules['astrbot.api.web'].request = WebRequest()
+        modules['astrbot.api.web'].json_response = lambda value: value
+        modules['astrbot.api.web'].error_response = (
+            lambda message, status_code=400: {'error': message, 'status': status_code})
+    for name in ('astrbot.core', 'astrbot.core.agent', 'astrbot.core.agent.run_context',
+                 'astrbot.core.agent.message', 'astrbot.core.astr_agent_context'):
+        modules.setdefault(name, ModuleType(name))
+    modules['astrbot.core.agent.run_context'].ContextWrapper = Tool
+    modules['astrbot.core.agent.message'].TextPart = TextPart
+    modules['astrbot.core.astr_agent_context'].AstrAgentContext = SimpleNamespace
+    if legacy:
+        modules['quart'].request = WebRequest()
+        modules['quart'].jsonify = lambda value: value
+    with patch.dict(sys.modules, modules):
+        spec = importlib.util.spec_from_file_location('svs_plugin', code)
+        plugin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin)
+        return plugin.SingingPlugin
+
+
+async def respond(reader, writer):
+    try:
+        await reader.readuntil(b'\r\n\r\n')
+        await asyncio.sleep(0.25)
+        writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: 12\r\nConnection: close\r\n\r\nRIFF1234WAVE')
+        await writer.drain()
+    except (ConnectionError, asyncio.IncompleteReadError):
+        pass
+    finally:
+        writer.close()
+
+
+def host(tools, sent=True):
+    routes = []
+
+    def register(route, handler, methods, desc):
+        routes.append(SimpleNamespace(route=route, handler=handler, methods=methods, desc=desc))
+
+    return SimpleNamespace(
+        add_llm_tools=lambda *items: tools.update({t.name: t for t in items}),
+        send_message=AsyncMock(return_value=sent),
+        register_web_api=register,
+        routes=routes,
+    )
+
+
+async def rpc(plugin, op, **fields):
+    proxy = plugin.web_rpc.__globals__['web_request']
+    proxy.json_payload = {'op': op, **fields}
+    response = await plugin.web_rpc()
+    assert response.get('ok') is True, response
+    return response.get('value')
+
+
+async def check(folder, port):
+    home = folder / 'library with spaces'
+
+    def cli(*args):
+        return json.loads(subprocess.check_output(['node', folder / 'vendor/bin/svs.mjs', '--data-dir', home, *args]))
+
+    midi = folder / 'fixture.mid'
+    midi.write_bytes(bytes.fromhex('4d546864000000060000000101e04d54726b0000001600903c608360803c0000903e608360803e0000ff2f00'))
+    fixture = cli('import', 'analyze', str(midi), '--json')
+    candidate = fixture['candidates'][0]['id']
+    song = cli('import', 'learn', fixture['sha256'], candidate, '--json')['song']['id']
+    cli('config', 'set', 'synthProvider', 'http')
+    cli('config', 'set', 'synthKeyEnv', 'SVS_EMPTY_TEST_ENV')
+    cli('config', 'set', 'synthUrl', f'http://127.0.0.1:{port}/')
+    cli('config', 'set', 'singWaitMs', '5')
+
+    # 4.30 layout: read-only by default, no edit tool, no jobId to poll.
+    tools = {}
+    service = host(tools)
+    bot = load(folder)(service, {'data_dir': str(home), 'wait_ms': 5000})
+    assert [r.route for r in service.routes] == [
+        f'/{PLUGIN_NAME}/rpc', f'/{PLUGIN_NAME}/analyze'], service.routes
+    ctx = SimpleNamespace(context=SimpleNamespace(event=SimpleNamespace(unified_msg_origin='test:group:42')))
+    sing = tools['svs_sing']
+    assert set(tools) == {'svs', 'svs_sing'}, tools
+    assert 'jobId' not in sing.parameters['properties']
+    assert 'lines' in sing.parameters['properties'], sing.parameters
+    assert sing.parameters['required'] == ['songId', 'lines']
+    assert sing.execution_timeout >= 5 and tools['svs'].execution_timeout == 60
+    assert song in await tools['svs'].call(ctx, command='song list')
+    assert 'Read-only' in await tools['svs'].call(ctx, command=f'song delete {song} --yes')
+
+    result = await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}])
+    assert '已发送' in result, result
+    assert service.send_message.await_count == 1, result
+    destination, chain = service.send_message.await_args.args
+    assert destination == 'test:group:42'
+    assert Path(chain.chain[0].file).read_bytes() == b'RIFF1234WAVE'
+
+    # Delivery permission and platform refusal are reported without raising.
+    ctx.context.send_to_user = False
+    assert '禁止发送语音' in await sing.call(ctx, songId=song, syllables='la la')
+    ctx.context.send_to_user = True
+    service.send_message = AsyncMock(return_value=False)
+    assert '未接受发送' in await sing.call(ctx, songId=song, syllables='la la')
+
+    # Files outside <data_dir>/media are refused even if the router reports them.
+    outside = folder / 'outside.wav'
+    outside.write_bytes(b'RIFF0000WAVE')
+    guarded = load(folder)(host({}), {'data_dir': str(home), 'wait_ms': 5000})
+    guarded.run = AsyncMock(return_value={'status': 'ready', 'title': 'x', 'file': str(outside)})
+    assert '无效的音频路径' in await guarded.invoke('svs_sing', {'songId': song, 'syllables': 'la la'}, ctx.context)
+    await guarded.terminate()
+
+    # A render that misses the deadline is a failed result, and the child is gone.
+    attempts = service.send_message.await_count
+    bot.wait = 30
+    result = await sing.call(ctx, songId=song, syllables='la la')
+    assert 'timed out' in result, result
+    assert service.send_message.await_count == attempts and not bot.active
+    await bot.terminate()
+
+    # The 4.29 import fallback and the default (plugin data dir) layout work too.
+    old_tools = {}
+    old_service = host(old_tools)
+    old = load(folder, legacy=True)(old_service, {'data_dir': str(home), 'wait_ms': 5000})
+    assert [r.route for r in old_service.routes] == [
+        f'/{PLUGIN_NAME}/rpc', f'/{PLUGIN_NAME}/analyze'], old_service.routes
+    assert set(old_tools) == {'svs', 'svs_sing'}
+    await old.terminate()
+    default_tools = {}
+    default = load(folder)(host(default_tools), {'wait_ms': 5000})
+    assert default.home == (folder / 'plugin_data' / PLUGIN_NAME / 'svs').resolve()
+    await default.terminate()
+
+    # allow_writes adds the edit tool and unlocks the library.
+    write_tools = {}
+    writer = load(folder)(host(write_tools), {'data_dir': str(home), 'allow_writes': True, 'wait_ms': 5000})
+    assert set(write_tools) == {'svs', 'svs_edit', 'svs_sing'}, write_tools
+    edit = await write_tools['svs_edit'].call(ctx, songId=song, ops=[{'kind': 'transpose', 'range': 'p1', 'semitones': 1}])
+    assert json.loads(edit)['variantId'] == 'v1', edit
+    await writer.terminate()
+
+    # ---- Web API bridge used by the library page -------------------------
+    web_tools = {}
+    web_service = host(web_tools)
+    web = load(folder)(web_service, {'data_dir': str(home), 'wait_ms': 5000})
+    proxy = web.web_rpc.__globals__['web_request']
+    try:
+        caps = await rpc(web, 'capabilities')
+        assert caps['songEditor'] == {'syllableEdits': True, 'annotations': True}, caps
+        assert caps['writable'] is True, caps
+        assert caps['importers'][0]['id'] == 'midi'
+
+        songs = await rpc(web, 'songs')
+        assert [entry['id'] for entry in songs['songs']] == [song], songs
+        full = await rpc(web, 'song', id=song)
+        assert len(full['song']['notes']) == 2 and full['song']['updatedAt'], full
+
+        edited = await rpc(web, 'edit', id=song, patch={
+            'title': '页面改名', 'breaks': [], 'syllableEdits': [{'index': 0, 'syllable': '啦'}],
+            'annotations': [{'line': 1, 'kind': 'sing', 'text': '轻声'}],
+        })
+        assert edited['song']['title'] == '页面改名', edited
+        assert edited['song']['annotations'] == 1, edited
+        stored = json.loads(subprocess.check_output([
+            'node', folder / 'vendor/bin/svs.mjs', '--data-dir', home, 'song', 'show', song, '--json']))
+        assert stored['title'] == '页面改名' and stored['lines'] == 1, stored
+        assert stored['annotations'][0]['text'] == '轻声', stored
+
+        # Symbol edits go through the same atomic core edit.
+        reread = await rpc(web, 'song', id=song)
+        assert reread['song']['notes'][0]['syllable'] == '啦', reread
+
+        config = await rpc(web, 'config.get')
+        assert 'dcsynthToken' not in config and config['synthProvider'] == 'http', config
+        saved = await rpc(web, 'config.save', patch={'dcsynthToken': 'web-secret'})
+        assert saved['dcsynthTokenConfigured'] is True and 'dcsynthToken' not in saved, saved
+        cleared = await rpc(web, 'config.save', patch={'clearDcsynthToken': True})
+        assert cleared['dcsynthTokenConfigured'] is False, cleared
+
+        # Score upload: the page sends bytes through the bridge; Python saves a
+        # temp file and the Node bridge analyzes it.
+        proxy.uploaded = {'file': Upload('second.mid', midi.read_bytes())}
+        analyzed = await web.web_analyze()
+        assert analyzed['ok'] is True, analyzed
+        candidate2 = analyzed['value']['candidates'][0]['id']
+        created = await rpc(web, 'create', body={
+            'sha256': analyzed['value']['sha256'], 'importer': 'midi', 'candidateId': candidate2,
+            'name': 'second.mid', 'title': '第二首', 'transpose': 2,
+        })
+        new_id = created['song']['id']
+        assert new_id != song
+        assert not list((home / 'uploads').iterdir()), 'upload temp file leak'
+
+        # Missing songs and unknown ops are business errors, not crashes.
+        proxy.json_payload = {'op': 'song', 'id': 'sq_missing'}
+        missing = await web.web_rpc()
+        assert missing == {'ok': False, 'error': {'code': 'not-found', 'message': 'no such song'}}, missing
+        proxy.json_payload = {'op': 'nope'}
+        unknown = await web.web_rpc()
+        assert unknown['ok'] is False and unknown['error']['code'] == 'invalid', unknown
+
+        # Writes need a dashboard user; reads stay available.
+        proxy.username = None
+        proxy.json_payload = {'op': 'edit', 'id': song, 'patch': {'title': 'x'}}
+        denied = await web.web_rpc()
+        assert denied['ok'] is False and denied['error']['code'] == 'unauthorized', denied
+        proxy.json_payload = {'op': 'songs'}
+        assert (await web.web_rpc())['ok'] is True
+        proxy.username = 'tester'
+
+        # allow_writes is the documented fallback when the host cannot report a
+        # username (4.29 Quart compatibility).
+        flag_tools = {}
+        flag = load(folder)(host(flag_tools), {'data_dir': str(home), 'allow_writes': True, 'wait_ms': 5000})
+        flag_proxy = flag.web_rpc.__globals__['web_request']
+        flag_proxy.username = None
+        flag_proxy.json_payload = {'op': 'songs'}
+        assert (await flag.web_rpc())['ok'] is True
+        flag_proxy.json_payload = {'op': 'edit', 'id': song, 'patch': {'intro': 'flag fallback'}}
+        assert (await flag.web_rpc())['ok'] is True
+        await flag.terminate()
+
+        deleted = await rpc(web, 'delete', id=new_id)
+        assert deleted == {'removed': True}, deleted
+    finally:
+        await web.terminate()
+
+    # ---- Chat-side learning ---------------------------------------------
+    # A score file sent with a message is analyzed once and offered to the
+    # model as a handle plus the candidate list; the model never sees bytes.
+    hint_tools = {}
+    hint = load(folder)(host(hint_tools), {'data_dir': str(home), 'allow_writes': True, 'wait_ms': 5000})
+    try:
+        req = SimpleNamespace(extra_user_content_parts=[])
+        event = SimpleNamespace(message_obj=SimpleNamespace(
+            message_id='msg-1', message=[File(name='song.mid', file=str(midi))]))
+        await hint.score_upload(event, req)
+        assert len(req.extra_user_content_parts) == 1
+        text = req.extra_user_content_parts[0].text
+        assert 'song.mid' in text and 'import learn' in text and candidate in text, text
+        handle = re.search(r'sha256：([0-9a-f]{64})', text).group(1)
+        assert handle == fixture['sha256'], handle
+
+        # An agent loop may ask several times for one message: never twice.
+        await hint.score_upload(event, req)
+        assert len(req.extra_user_content_parts) == 1
+
+        # What the model then runs learns the line the user picked.
+        learned = cli('import', 'learn', handle, candidate, '--title', '聊天学歌', '--transpose', '1', '--json')
+        assert learned['song']['title'] == '聊天学歌', learned
+
+        # A message without a score file is left alone.
+        plain = SimpleNamespace(extra_user_content_parts=[])
+        await hint.score_upload(SimpleNamespace(message_obj=SimpleNamespace(
+            message_id='msg-2', message=[])), plain)
+        assert plain.extra_user_content_parts == []
+    finally:
+        await hint.terminate()
+
+    # Read-only installs say so instead of offering to learn.
+    reader = load(folder)(host({}), {'data_dir': str(home), 'wait_ms': 5000})
+    try:
+        read_req = SimpleNamespace(extra_user_content_parts=[])
+        await reader.score_upload(SimpleNamespace(message_obj=SimpleNamespace(
+            message_id='msg-3', message=[File(name='song.mid', file=str(midi))])), read_req)
+        assert len(read_req.extra_user_content_parts) == 1
+        assert '只读' in read_req.extra_user_content_parts[0].text, read_req.extra_user_content_parts
+    finally:
+        await reader.terminate()
+    assert not list((home / 'uploads').iterdir()), 'score hint temp file leak'
+
+
+async def main():
+    root = Path(__file__).resolve().parents[1]
+    with zipfile.ZipFile(root / 'astrbot_plugin_svs.zip') as archive:
+        names = set(archive.namelist())
+        required = {'main.py', 'metadata.yaml', '_conf_schema.json', 'README.md',
+                    'catalog.json', 'vendor/bin/svs.mjs', 'vendor/bin/svs-api.mjs',
+                    'vendor/core/index.js', 'views/library/index.html',
+                    'views/library/app.js', 'views/library/svs-panel.js',
+                    '.astrbot-plugin/i18n/zh-CN.json'}
+        assert required <= names, sorted(required - names)
+        meta = archive.read('metadata.yaml').decode('utf-8')
+        assert f'name: {PLUGIN_NAME}' in meta and 'astrbot_version:' in meta, meta
+        assert 'views:' in meta and 'name: library' in meta, meta
+        schema = json.loads(archive.read('_conf_schema.json'))
+        assert set(schema) == {'node_path', 'data_dir', 'wait_ms', 'allow_writes'}, schema
+        allowed = {'string', 'text', 'int', 'float', 'bool', 'list', 'file', 'object', 'template_list', 'dict'}
+        assert all(item['type'] in allowed and item.get('description') for item in schema.values()), schema
+        catalog = json.loads(archive.read('catalog.json'))
+        assert [tool['name'] for tool in catalog] == ['svs', 'svs_edit', 'svs_sing'], catalog
+        assert all({'name', 'description', 'parameters'} <= set(tool) for tool in catalog)
+        panel = archive.read('views/library/svs-panel.js').decode('utf-8')
+        assert "customElements.define('svs-panel'" in panel
+    with tempfile.TemporaryDirectory() as tmp:
+        with zipfile.ZipFile(root / 'astrbot_plugin_svs.zip') as archive:
+            archive.extractall(tmp)
+        server = await asyncio.start_server(respond, '127.0.0.1', 0)
+        async with server:
+            await check(Path(tmp), server.sockets[0].getsockname()[1])
+    print('AstrBot bridge passed: tools, page API, upload, config, auth, packaging and cleanup')
+
+
+if __name__ == '__main__':
+    asyncio.run(main())

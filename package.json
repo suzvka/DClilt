@@ -1,0 +1,54 @@
+{
+  "name": "dclilt",
+  "version": "0.6.0",
+  "description": "SVS singing for chat agents: learn a MIDI score into a local song library, then let an agent inspect, edit and sing it. DeepSeek Harness is one adapter; the core is host-neutral.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./core": "./core/index.js",
+    "./core/tools": "./core/tools.js",
+    "./core/service": "./core/service.js",
+    "./core/contracts": "./core/contracts.js",
+    "./core/cli": "./core/cli.js",
+    "./core/editing": "./core/editing.js",
+    "./core/errors": "./core/errors.js",
+    "./core/settings": "./core/settings.js",
+    "./web/svs-panel": "./web/svs-panel.js",
+    "./dsh-schema": "./dsh-schema.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "svs": "./bin/svs.mjs"
+  },
+  "license": "MIT",
+  "files": [
+    "index.js",
+    "client.js",
+    "dsh-schema.js",
+    "cordis.patch.yml",
+    "bin/",
+    "core/",
+    "web/",
+    "adapters/",
+    "tools/",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node tools/selftest.mjs",
+    "check:astrbot": "python tools/astrbot-check.py",
+    "build:astrbot": "python tools/package-astrbot.py"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-tools": { "optional": true }
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web" }
+  },
+  "engines": { "node": ">=22.19" }
+}

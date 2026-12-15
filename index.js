@@ -1,0 +1,364 @@
+/**
+ * dclilt — the DeepSeek Harness adapter for the SVS core.
+ *
+ * The core (`./core`) owns the contracts, the library, the score math and the
+ * tool catalog. This file is the only part that knows DSH exists:
+ *
+ * - every catalog entry becomes a `defineTool`, with its schema translated from
+ *   standard JSON Schema into the dialect that SDK accepts (`./dsh-schema.js`);
+ * - a render that outlives the tool call is announced later through the calling
+ *   agent (`agent.steer`), which is DSH's way to wake an idle conversation;
+ * - the settings panel is served from `/svs`, and rendered audio from
+ *   `/svs/media/<file>`.
+ *
+ * A different bot base gets its own file like this one; nothing else changes.
+ *
+ * @module dclilt
+ */
+
+import { analyze, preview, learn, publicSong } from './core/ingest.js'
+import { publicConfig, saveSettings } from './core/settings.js'
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { createSvs, editSong } from './core/index.js'
+import { getSong, listSongs, mediaPath, readConfig, removeSong } from './core/library.js'
+import { toDshParameters, toDshSchema } from './dsh-schema.js'
+
+/** Stable Loader identity. */
+export const name = 'dclilt'
+
+/** Services used by the Host half. `webServer` is optional and read with `ctx.get`. */
+export const inject = ['tools']
+
+const MAX_BODY = 8 * 1024 * 1024
+
+/** Core error codes are transport-neutral; this is the one HTTP mapping. */
+const STATUS_BY_CODE = {
+  invalid: 400,
+  'not-found': 404,
+  conflict: 409,
+  'too-large': 413,
+  upstream: 502,
+}
+
+/** Absolute base URL of the Web carrier, captured at mount for media links. */
+let publicBase = ''
+
+/**
+ * Register the singing tools and, when a Web carrier exists, the panel API.
+ * @param {import('@deepseek-ai/cordis').Context} ctx Plugin context.
+ */
+export function apply(ctx) {
+  publicBase = ''
+  const svs = createSvs({
+    dataDir: join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'svs'),
+    mediaUrl: (name) => `${publicBase}/svs/media/${name}`,
+    effect: (fn) => ctx.effect(fn, 'dclilt registration'),
+  })
+
+  ctx.provide('svs', svs.service)
+  ctx.effect(() => () => svs.dispose(), 'dclilt: core lifetime')
+
+  for (const tool of svs.tools) registerTool(ctx, tool)
+
+  // The web carrier may not be up when this plugin mounts (and may never be, on
+  // a headless host), so routes register when the service appears instead of
+  // being skipped at mount time.
+  ctx.inject(['webServer'], (webCtx) => {
+    const webServer = webCtx.webServer
+    publicBase = baseUrlOfWebServer(webServer)
+    registerRoutes(webCtx, svs.service, webServer)
+  })
+}
+
+/* -------------------------------------------------------------------- tools */
+
+/**
+ * Map one catalog entry onto `defineTool`.
+ * @param {import('@deepseek-ai/cordis').Context} ctx
+ * @param {any} tool
+ */
+function registerTool(ctx, tool) {
+  ctx.tools.register(defineTool({
+    name: tool.name,
+    description: tool.description,
+    parameters: toDshParameters(tool.parameters),
+    output: {
+      schema: toDshSchema(tool.output),
+      render: (_args, value) => [{ type: 'text', text: tool.render(value) }],
+    },
+    execute: (args, exec) => tool.execute(args, {
+      ...(exec?.signal === undefined ? {} : { signal: exec.signal }),
+      // A slow render answers "pending"; the job keeps running and this wakes
+      // the conversation once it is ready.
+      ...(exec?.agent === undefined ? {} : {
+        onSettled: (value) => { void announce(exec.agent, tool.render(value)) },
+      }),
+    }),
+  }))
+}
+
+/**
+ * Deliver a finished render into the conversation that asked for it.
+ *
+ * `steer` starts a turn when the agent is idle and lands at the next step
+ * boundary when it is busy, so the model sees the audio without polling.
+ * @param {any} agent The calling agent from the tool run context.
+ * @param {string} text What to say.
+ */
+async function announce(agent, text) {
+  /** @type {any} */
+  let message
+  try {
+    // Prefer the real factory: it stamps a stable id and freezes the message.
+    const llm = await import('@deepseek-ai/dsh-llm')
+    message = llm.createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'svs' } })
+  } catch {
+    // The factory is not resolvable (older install, or a test harness): the
+    // shape below is what `steer` consumes.
+    message = { role: 'user', content: [{ type: 'text', text }], source: { kind: 'svs' } }
+  }
+  try {
+    agent.steer(message)
+  } catch {
+    // The agent may have gone away; the pending jobId path still works.
+  }
+}
+
+/* ------------------------------------------------------------------ helpers */
+
+/**
+ * Absolute base URL for media links, from the Web carrier's own address.
+ * @param {any} webServer
+ * @returns {string}
+ */
+function baseUrlOfWebServer(webServer) {
+  const host = webServer?.host === '0.0.0.0' || webServer?.host === undefined ? '127.0.0.1' : webServer.host
+  return typeof webServer?.port === 'number' ? `http://${host}:${webServer.port}` : ''
+}
+
+/* ------------------------------------------------------------------- routes */
+
+/**
+ * @param {import('@deepseek-ai/cordis').Context} ctx
+ * @param {import('./core/service.js').SvsService} service
+ * @param {any} webServer
+ */
+function registerRoutes(ctx, service, webServer) {
+  const connection = ctx.get('connection')
+  /** @param {any} req @returns {number | undefined} */
+  const rejection = (req) => {
+    if (connection?.requestRejection !== undefined) return connection.requestRejection({ headers: req.headers })
+    const host = String(req.headers?.host ?? '').replace(/:\d+$/, '')
+    return host === '' || /^(127\.0\.0\.1|localhost|\[::1\]|::1)$/.test(host) ? undefined : 403
+  }
+
+  ctx.effect(() => webServer.register({
+    kind: 'prefix',
+    path: '/svs',
+    handler: async (req, res) => {
+      const status = rejection(req)
+      if (status !== undefined) { res.writeHead(status); res.end(); return }
+      try {
+        await route(service, req, res)
+      } catch (error) {
+        sendJson(res, STATUS_BY_CODE[error?.code] ?? 400, {
+          error: messageOf(error),
+          ...(error?.song ? { song: error.song } : {}),
+          ...(error?.currentUpdatedAt ? { currentUpdatedAt: error.currentUpdatedAt } : {}),
+        })
+      }
+    },
+  }), 'dclilt: /svs route')
+}
+
+/**
+ * @param {import('./core/service.js').SvsService} service
+ * @param {any} req
+ * @param {any} res
+ */
+async function route(service, req, res) {
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+  const path = url.pathname.startsWith('/svs') ? url.pathname.slice('/svs'.length) : url.pathname
+
+  if (path.startsWith('/web/') && req.method === 'GET') {
+    serveWebFile(res, path.slice('/web/'.length))
+    return
+  }
+
+  if (path.startsWith('/media/') && req.method === 'GET') {
+    serveMedia(res, path.slice('/media/'.length))
+    return
+  }
+
+  if (path === '/api/capabilities' && req.method === 'GET') {
+    sendJson(res, 200, { ...service.capabilities(readConfig().synthProvider), songEditor: { syllableEdits: true, annotations: true } })
+    return
+  }
+
+  if (path === '/api/config') {
+    if (req.method === 'GET') { sendJson(res, 200, publicConfig(readConfig())); return }
+    if (req.method === 'POST') {
+      const body = await readJson(req)
+      sendJson(res, 200, saveSettings(body))
+      return
+    }
+  }
+
+  if (path === '/api/dcsynth/voicebanks' && req.method === 'GET') {
+    const config = readConfig()
+    const base = String(config.dcsynthBaseUrl || 'https://dcsynth.coze.site').replace(/\/+$/, '')
+    const response = await fetch(`${base}/v1/voicebanks`, { signal: AbortSignal.timeout(10_000) })
+    if (!response.ok) { sendJson(res, 502, { error: `DCsynth voicebank catalog returned HTTP ${response.status}` }); return }
+    const body = await response.json()
+    sendJson(res, 200, { voicebanks: Array.isArray(body.voicebanks) ? body.voicebanks : [] })
+    return
+  }
+
+  if (path === '/api/analyze' && req.method === 'POST') {
+    const config = readConfig()
+    const bytes = await readBody(req, config.maxMidiBytes)
+    const name = url.searchParams.get('name') ?? 'upload'
+    const importerId = url.searchParams.get('importer') ?? undefined
+    sendJson(res, 200, analyze(service, bytes, name, importerId))
+    return
+  }
+
+  if (path === '/api/preview' && req.method === 'POST') {
+    const body = await readJson(req)
+    return sendJson(res, 200, preview(service, body))
+  }
+
+  if (path === '/api/songs') {
+    if (req.method === 'GET' && url.searchParams.get('id') === null) {
+      sendJson(res, 200, { songs: listSongs().map(publicSong) })
+      return
+    }
+    if (req.method === 'GET') {
+      const song = getSong(url.searchParams.get('id') ?? '')
+      if (song === undefined) { sendJson(res, 404, { error: 'no such song' }); return }
+      sendJson(res, 200, { song })
+      return
+    }
+    if (req.method === 'POST') {
+      const body = await readJson(req)
+      sendJson(res, 200, learn(service, body))
+      return
+    }
+    if (req.method === 'PATCH') {
+      const body = await readJson(req)
+      sendJson(res, 200, { song: editSong(url.searchParams.get('id') ?? '', body) })
+      return
+    }
+    if (req.method === 'DELETE') {
+      const removed = removeSong(url.searchParams.get('id') ?? '')
+      sendJson(res, removed ? 200 : 404, { removed })
+      return
+    }
+  }
+
+  sendJson(res, 404, { error: `no route for ${req.method} ${path}` })
+}
+
+/**
+ * The browser half is a plain static module, so the same file can be served by
+ * any base. Only this package's own assets are reachable.
+ *
+ * @param {any} res
+ * @param {string} name
+ */
+function serveWebFile(res, name) {
+  if (name !== 'svs-panel.js') {
+    sendJson(res, 404, { error: 'no such asset' })
+    return
+  }
+  let bytes
+  try {
+    bytes = readFileSync(new URL(`./web/${name}`, import.meta.url))
+  } catch {
+    sendJson(res, 404, { error: 'no such asset' })
+    return
+  }
+  res.writeHead(200, {
+    'content-type': 'text/javascript; charset=utf-8',
+    'content-length': String(bytes.byteLength),
+    'cache-control': 'no-store',
+  })
+  res.end(bytes)
+}
+
+/**
+ * @param {any} res
+ * @param {string} name
+ */
+function serveMedia(res, name) {
+  let path
+  try {
+    path = mediaPath(name)
+  } catch {
+    sendJson(res, 400, { error: 'invalid media name' })
+    return
+  }
+  let bytes
+  try {
+    bytes = readFileSync(path)
+  } catch {
+    sendJson(res, 404, { error: 'no such media' })
+    return
+  }
+  const type = name.endsWith('.wav') ? 'audio/wav'
+    : name.endsWith('.ogg') ? 'audio/ogg'
+      : name.endsWith('.flac') ? 'audio/flac'
+        : 'audio/mpeg'
+  res.writeHead(200, { 'content-type': type, 'content-length': String(bytes.byteLength), 'cache-control': 'private, max-age=300' })
+  res.end(bytes)
+}
+
+/**
+ * @param {any} req
+ * @param {number} limit
+ * @returns {Promise<Uint8Array>}
+ */
+async function readBody(req, limit) {
+  /** @type {Buffer[]} */
+  const chunks = []
+  let total = 0
+  for await (const chunk of req) {
+    total += chunk.length
+    if (total > limit) throw new Error(`upload is larger than the configured ${limit} byte limit`)
+    chunks.push(chunk)
+  }
+  if (total === 0) throw new Error('the request body is empty')
+  return new Uint8Array(Buffer.concat(chunks))
+}
+
+/** @param {any} req @returns {Promise<any>} */
+async function readJson(req) {
+  const bytes = await readBody(req, MAX_BODY)
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes))
+  } catch {
+    throw new Error('the request body is not valid JSON')
+  }
+}
+
+/**
+ * @param {any} res
+ * @param {number} status
+ * @param {unknown} body
+ */
+function sendJson(res, status, body) {
+  const text = JSON.stringify(body)
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': String(Buffer.byteLength(text)), 'cache-control': 'no-store' })
+  res.end(text)
+}
+
+/**
+ * @param {unknown} error
+ * @returns {string}
+ */
+function messageOf(error) {
+  return error instanceof Error ? error.message : String(error)
+}
