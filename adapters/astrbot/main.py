@@ -136,6 +136,30 @@ def _fetch_capped(url):
     return data
 
 
+def _sung_receipt(data, lines):
+    """What was actually rendered, in one short line a model can check itself.
+
+    Three facts are enough to tell a real render from a stub: which lines came
+    back, how many notes were sung, and how long the audio is. A flat syllable
+    sequence has no line numbers, and a pending block has no audio, so each part
+    is dropped rather than printed empty.
+    """
+    span = None
+    if isinstance(lines, list):
+        numbers = sorted({entry['line'] for entry in lines
+                          if isinstance(entry, dict) and isinstance(entry.get('line'), int)})
+        if numbers:
+            span = f'第 {numbers[0]} 行' if numbers[0] == numbers[-1] else f'第 {numbers[0]}–{numbers[-1]} 行'
+    notes = data.get('notes')
+    seconds = data.get('seconds')
+    facts = [part for part in [
+        span,
+        f'{notes} 个音符' if isinstance(notes, int) else '',
+        f'{seconds:.1f}s 音频' if isinstance(seconds, (int, float)) else '',
+    ] if part]
+    return '，'.join(facts)
+
+
 @dataclass
 class SvsTool(FunctionTool[AstrAgentContext]):
     plugin: Any = None
@@ -505,8 +529,12 @@ class SingingPlugin(Star):
             sent = await self.context.send_message(agent.event.unified_msg_origin, chain)
             if sent is False:
                 return '音频已生成，但当前平台未接受发送。'
-            title = data.get('title')
-            return f'已发送《{title}》到当前会话。' if title else '已把音频发送到当前会话。'
+            title = data.get('title') or '这首歌'
+            detail = _sung_receipt(data, args.get('lines'))
+            warning = data.get('warning')
+            tail = f'：{detail}' if detail else ''
+            note = f'（注意：{warning}）' if warning else ''
+            return f'已发送《{title}》到当前会话{tail}{note}。'
         except asyncio.TimeoutError:
             return '合成等待超时。'
         except FileNotFoundError:

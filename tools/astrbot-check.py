@@ -213,6 +213,8 @@ async def check(folder, port):
 
     result = await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}])
     assert '已发送' in result, result
+    # The receipt carries what was actually rendered, so the model can confirm it.
+    assert '第 1 行' in result and '个音符' in result and 's 音频' in result, result
     assert service.send_message.await_count == 1, result
     destination, chain = service.send_message.await_args.args
     assert destination == 'test:group:42'
