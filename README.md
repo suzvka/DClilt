@@ -79,7 +79,7 @@ melody is the one judgement the importers deliberately never make, so the model 
 
 `song brief` is the view a singing turn starts from: one line per line — lyric, note count and span, the silence
 after each note, the hints under it — and a last line carrying the two arguments `svs_sing` will ask for
-(`sing: range "p1..p11" · 11 entries · syllables 6/6/9/…`). `song show` stays the metadata view, `lyrics show` the
+(`sing: range "p1..p11" · 11 entries · syllables 6/6/9/… · breathe 21, 33, 42`). `song show` stays the metadata view, `lyrics show` the
 reading view, and `notes show` prints pitch alone (`--full` adds midi/start/dur for the panel's sake). A model that
 reads that one screen has everything the next call needs, so it does not have to join three commands to sing.
 
@@ -144,7 +144,11 @@ a request leaves, it is compiled ([core/compile.js](core/compile.js)): silence i
 phrase is sent to the service on its own and the answers are laid on the score's timeline
 ([core/timeline.js](core/timeline.js)), so the silence between two lines, an interlude of any length, is written
 locally and never has to be sung. Write `SP` only to silence one note of the song, and `AP` to make one note a
-breath; `svs_sing` also takes `breatheAfter`, note numbers to breathe after in the silence that follows them.
+breath; `svs_sing` also takes `breatheAfter`, note numbers to breathe after in the silence that follows them —
+and `song brief` ends its last line with the numbers that can hold one (`· breathe 21, 33, 42`), by the
+compiler's own rule: a silence inside a line needs 0.15 s, while a line end first gives the next phrase its
+0.3 s lead and so needs 0.45 s. A breath that would not fit is refused before anything is sent, and the
+message names the positions that do.
 Two notes that start at the same beat are refused, because a singing line takes one note at a time. The service
 needs a little silence at both ends of a request — without it the first note is squeezed at the front and the last
 one cut at the back — so the rendered audio keeps a 0.3 s lead before the score's beat 0 and a 0.3 s tail after

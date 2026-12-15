@@ -208,7 +208,7 @@ class SingingPlugin(Star):
                     '演唱曲库中的歌曲或变体，按行提交歌词：lines 为每行一项 {"line": 2, "syllables": "wan feng chuan guo"}，'
                     '每行一个无声调拼音音节对一个音符（休止写 SP、呼吸写 AP），数量必须与该行音符数一致，'
                     '行号、每行音符数与 range 取自 svs 的 "song brief <id 或歌名>"；不传 range 时按 lines 覆盖的行推断。'
-                    '可选 breatheAfter 为换气位置（音符编号，其后至少 0.15 秒空白）。'
+                    '可选 breatheAfter 只取 brief 末行 breathe 列出的音符号（行末静音要先让 0.3 秒给下一句，不可用的位置会被拒绝）。'
                     '等待合成结束并自动把音频发送到当前会话，成功后不要重复调用。'
                 )
             elif name == 'svs' and not self.writes:

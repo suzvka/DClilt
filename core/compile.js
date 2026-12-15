@@ -94,6 +94,58 @@ const SAME_INSTANT = 1e-6
  */
 
 /**
+ * The silence a breath can use after one note, in seconds.
+ *
+ * A short rest is not automatically a breath: at a phrase boundary the next
+ * phrase needs its lead first (see `PHRASE_LEAD_SECONDS`), and only the
+ * remainder can be a breath. What is left below `MIN_BREATH_SECONDS` sits in the
+ * voicebank's noise floor, so it is no room at all.
+ *
+ * This is the one place that decides "may a breath go here", so the hint
+ * `song brief` prints and the request `compileScore` builds cannot disagree.
+ *
+ * @param {number} gapBeats Silence after the note, in beats.
+ * @param {{ atCut?: boolean, bpm?: number }} [options]
+ * @returns {number} Seconds available for a breath; 0 when none.
+ */
+export function breathRoom(gapBeats, { atCut = false, bpm = 120 } = {}) {
+  const secondsPerBeat = 60 / Math.max(1, bpm)
+  const gap = gapBeats * secondsPerBeat
+  const lead = atCut ? Math.min(PHRASE_LEAD_SECONDS, gap) : 0
+  const left = gap - lead
+  return left >= MIN_BREATH_SECONDS ? left : 0
+}
+
+/**
+ * The notes after which a breath fits, in the caller's numbering.
+ *
+ * @param {{ start: number, dur: number, midi?: number }[]} notes
+ * @param {object} [options]
+ * @param {number} [options.first] Number of the first note in the caller's numbering.
+ * @param {Iterable<number>} [options.cuts] Notes, in that numbering, that end a segment.
+ * @param {number} [options.maxRestBeats] A rest at least this long ends a segment wherever it falls.
+ * @param {number} [options.bpm]
+ * @returns {number[]} Ascending.
+ */
+export function breathSlots(notes, { first = 1, cuts = [], maxRestBeats = Number.POSITIVE_INFINITY, bpm = 120 } = {}) {
+  const sorted = [...notes].sort((a, b) => a.start - b.start || a.midi - b.midi)
+  const cutSet = new Set(cuts)
+  /** @type {number[]} */
+  const out = []
+  for (const [index, note] of sorted.entries()) {
+    const next = sorted[index + 1]
+    if (next === undefined) break
+    const gap = round(next.start - Math.min(note.start + note.dur, next.start))
+    if (gap < MIN_REST_BEATS) continue
+    const number = first + index
+    const atCut = cutSet.has(number) || gap >= maxRestBeats
+    if (breathRoom(gap, { atCut, bpm }) === 0) continue
+    out.push(number)
+  }
+  return out
+}
+
+/**
  * Compile notes at beat positions into a gap-free sequence.
  *
  * Three things happen to a note, in this order. Two notes that start at the
@@ -135,6 +187,11 @@ export function compileScore(notes, {
   const minBreathBeats = MIN_BREATH_SECONDS / secondsPerBeat
   const breathBeatsOf = breathSeconds / secondsPerBeat
   const leadBeatsOf = PHRASE_LEAD_SECONDS / secondsPerBeat
+  // A breath the compiler would have to give up is refused here, before any
+  // request leaves: the caller pays nothing for an answer it cannot hear, and
+  // the message names the notes that would work instead.
+  const breathable = breaths.size === 0 ? [] : breathSlots(sorted, { first, cuts, maxRestBeats, bpm })
+  const canBreathe = new Set(breathable)
   /** @type {CompiledNote[]} */
   const out = []
   /** @type {Segment[]} */
@@ -163,8 +220,13 @@ export function compileScore(notes, {
     const gap = round(onset - Math.min(end, onset))
     if (breaths.has(number)) {
       if (next === undefined) throw new Error(`note ${number} is the last note of the music here, so nothing follows it to breathe before; breathe after an earlier note`)
-      if (gap < minBreathBeats) {
-        throw new Error(`only ${round(gap * secondsPerBeat)} s of silence follows note ${number}, but a breath needs ${MIN_BREATH_SECONDS} s; drop that breath or breathe after a note with a longer silence`)
+      if (!canBreathe.has(number)) {
+        const atCut = cuts.has(number) || gap >= maxRestBeats
+        const why = atCut
+          ? `, and a line end first gives the next phrase its ${PHRASE_LEAD_SECONDS} s lead`
+          : ''
+        throw new Error(`only ${round(gap * secondsPerBeat)} s of silence follows note ${number}${why}, but a breath needs ${MIN_BREATH_SECONDS} s`
+          + `; the notes that can hold a breath are ${breathable.length === 0 ? 'none' : breathable.join(', ')}`)
       }
     }
     const toRest = gap >= MIN_REST_BEATS
@@ -183,8 +245,9 @@ export function compileScore(notes, {
       // and the V10 measurement). So the lead comes out of the gap first and
       // the breath takes what is left — the lead is what keeps the singing
       // right, the breath is what can be given up. A breath shorter than
-      // MIN_BREATH_SECONDS would sit in the voicebank's noise floor anyway, so
-      // it is dropped and the caller is told.
+      // MIN_BREATH_SECONDS would sit in the voicebank's noise floor anyway, and
+      // such a breath was already refused above, so only a rounding difference
+      // between `breathRoom` and this arithmetic can reach the warning here.
       let leadBeats = round(Math.min(leadBeatsOf, gap))
       let left = round(gap - leadBeats)
       breathBeats = left >= minBreathBeats ? round(Math.min(breathBeatsOf, left)) : 0

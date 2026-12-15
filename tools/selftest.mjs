@@ -489,7 +489,7 @@ try {
   })
 
   console.log('\ncompile')
-  const { compileScore, assertSequential } = await import('../core/compile.js')
+  const { compileScore, assertSequential, breathRoom, breathSlots } = await import('../core/compile.js')
   const { pitchName } = await import('../core/midi.js')
   const line = (positions) => positions.map(([start, dur, midi = 60]) => ({ midi, pitch: pitchName(midi), start, dur, syllable: 'la' }))
   const shape = (notes) => notes.map((note) => `${note.syllable}:${note.dur}@${note.start}`)
@@ -530,15 +530,26 @@ try {
     assert.deepEqual(timing, { rests: 1, breaths: 1, shortened: 0 })
     assert.deepEqual(warnings, [])
   })
-  await check('drops a breath when the gap holds only the lead, and says so', () => {
-    // 0.5 beat at 120 BPM is 0.25 s: enough for the lead, too short for a
-    // breath to be heard over the voicebank's noise floor.
-    const { notes, timing, warnings } = compileScore(line([[0, 1], [1, 1], [2, 1], [3.5, 1]]), {
-      first: 1, splitAfter: [3], breatheAfter: [3], bpm: 120,
-    })
-    assert.deepEqual(shape(notes), ['la:1@0', 'la:1@1', 'la:1@2', 'SP:0.5@3', 'la:1@3.5'])
-    assert.deepEqual(timing, { rests: 1, breaths: 0, shortened: 0 })
-    assert.match(warnings.join(' '), /note 3: the 0\.25 s of silence after it fits neither a breath nor the lead the next phrase needs/)
+  await check('refuses a breath at a line end that leaves too little, and names one that fits', () => {
+    // 0.5 beat at 120 BPM is 0.25 s. A line end gives the next phrase its 0.3 s
+    // lead first, so nothing is left for a breath — that is refused before a
+    // request leaves, and the message points at a silence that would work.
+    assert.throws(
+      () => compileScore(line([[0, 1], [1, 1], [2, 1], [3.5, 1], [5, 1]]), {
+        first: 1, splitAfter: [3], breatheAfter: [3], bpm: 120,
+      }),
+      /only 0\.25 s of silence follows note 3, and a line end first gives the next phrase its 0\.3 s lead, but a breath needs 0\.15 s; the notes that can hold a breath are 4$/,
+    )
+  })
+  await check('measures the room a silence leaves for a breath', () => {
+    const fits = (beats, atCut) => breathRoom(beats, { atCut, bpm: 120 }) > 0
+    assert.equal(fits(0.9, true), true)    // 0.45 s: the 0.3 s lead and a 0.15 s breath
+    assert.equal(fits(0.88, true), false)  // 0.44 s: 0.14 s left, under one breath
+    assert.equal(fits(0.3, false), true)   // 0.15 s inside a line needs no lead
+    assert.equal(fits(0.28, false), false)
+    // The line end after note 1 leaves 0.25 s, too little; the same silence
+    // inside the next line is enough because there is no lead to give.
+    assert.deepEqual(breathSlots(line([[0, 1], [1.5, 1], [3, 1]]), { cuts: [1], bpm: 120 }), [2])
   })
   await check('does not report a tick of legato overlap', () => {
     const { warnings } = compileScore(line([[0, 1.02], [1, 1]]))
@@ -587,7 +598,7 @@ try {
     assert.deepEqual(segments, [{ first: 0, last: 3 }])
   })
   await check('refuses a breath with no silence to go in', () => {
-    assert.throws(() => compileScore(line([[0, 1], [1, 1]]), { breatheAfter: [1] }), /only 0 s of silence follows note 1, but a breath needs 0\.15 s/)
+    assert.throws(() => compileScore(line([[0, 1], [1, 1]]), { breatheAfter: [1] }), /only 0 s of silence follows note 1, but a breath needs 0\.15 s; the notes that can hold a breath are none/)
   })
   await check('folds a leftover sliver of rest into a breath at a cut', () => {
     // 1.62 beats: the 1-beat breath and the 0.6-beat lead leave 0.02 beats,
@@ -1177,7 +1188,7 @@ try {
     assert.match(output, /· 2 lines · 12 notes · /)
     assert.match(output, /^1│ 晚风穿过旧站台啊 {2}\(8 notes · 1–8\) · rest@8 1s$/m)
     assert.match(output, /^2│ .*\(4 notes · 9–12\)/m)
-    assert.match(output, /^sing: range "p1\.\.p2" · 2 entries · syllables 8\/4$/m)
+    assert.match(output, /^sing: range "p1\.\.p2" · 2 entries · syllables 8\/4 · breathe 8$/m)
   })
   await check('svs resolves a song by title and refuses an ambiguous one', async () => {
     const first = library.copySong(song.id, { title: '夜航' })

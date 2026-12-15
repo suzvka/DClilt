@@ -30,7 +30,7 @@ import {
 } from './library.js'
 import { analyze, learn } from './ingest.js'
 import { applyOps, durationSeconds, notesOfLine, parseLines, setLineLyrics, splitSyllables, breakPositionsAtGaps, buildLines } from './score.js'
-import { MIN_REST_BEATS } from './compile.js'
+import { MIN_REST_BEATS, MAX_RENDERED_REST_SECONDS, breathSlots } from './compile.js'
 import { editSong } from './editing.js'
 import {
   ANNOTATION_KINDS, annotationsForLine, annotationCount, annotationKindLabel,
@@ -316,10 +316,23 @@ function songBrief(id, flags, service) {
     ]
   })
   const counts = phrases.map((phrase) => phrase.last - phrase.first + 1)
+  // The silences that can hold a breath, by the compiler's own rule: a line end
+  // gives the next phrase its lead first, so a rest that looks long enough in
+  // the rows above may still be too short to breathe in. Naming the positions
+  // that do work is what keeps `breatheAfter` from being refused later.
+  const breathe = breathSlots(notes, {
+    first: 1,
+    // A cut sits after the note before a line's first note: `line.first` is that
+    // note's 0-based index, which is the 1-based number the compiler uses.
+    cuts: phrases.slice(1).map((phrase) => phrase.first),
+    maxRestBeats: (MAX_RENDERED_REST_SECONDS * song.bpm) / 60,
+    bpm: song.bpm,
+  })
   return [
     head,
     ...rows,
-    `sing: range "p1..p${phrases.length}" · ${phrases.length} ${phrases.length === 1 ? 'entry' : 'entries'} · syllables ${counts.join('/')}`,
+    `sing: range "p1..p${phrases.length}" · ${phrases.length} ${phrases.length === 1 ? 'entry' : 'entries'} · syllables ${counts.join('/')}`
+      + (breathe.length === 0 ? '' : ` · breathe ${breathe.join(', ')}`),
   ].join('\n')
 }
 
@@ -1194,7 +1207,9 @@ export function helpText() {
     '3. import learn：存一条成歌；sha256=上传，candId=候选；分行跟随静音，之后可用 song breaks 调整；--transpose 单位半音；--name 记录原文件名',
     '',
     '## 静音与换气',
-    'lyrics show 标注音符后的静音（"rest after 8: 1 s"）；换气须落在静音内且 ≥0.15 s。',
+    'lyrics show 标注音符后的静音（"rest after 8: 1 s"）；换气规则不是"静音够长"这么简单：',
+    '行内静音 ≥0.15 s 即可换气；行末（分句处）要先让 0.3 s 给下一句开头，故需 ≥0.45 s。',
+    'song brief 末行的 "breathe ..." 直接列出可换气的音符号，照抄即可；不可用的位置在送唱前就会被拒绝。',
     '',
     '## lyrics update',
     '每行一块，标记外文本忽略：',

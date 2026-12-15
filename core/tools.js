@@ -59,7 +59,7 @@ function cliTool(service) {
   return {
     name: 'svs',
     description: `歌曲库命令行。command = 单行命令（无 "svs" 前缀）；完整语法：svs help。
-唱一首歌：先 "song brief <id 或歌名>" —— 一屏给出每行歌词/音符数/静音/标注，以及 svs_sing 要的 range 与每行音节数；然后直接调 svs_sing，其余命令不必先查。
+唱一首歌：先 "song brief <id 或歌名>" —— 一屏给出每行歌词/音符数/静音/标注，以及 svs_sing 要的 range、每行音节数与可换气的音符号；然后直接调 svs_sing，其余命令不必先查。
 id 处可以直接写歌名（精确或不歧义的前缀），只有重名/多义时才会让你在候选里挑。
 改曲库（改词/分行/标注/简介/改名/删除）才用 song·lyrics·annotations 的其它动词。
 notes show 是音高视图：只在用户问音高、时序时用，演唱不需要。
@@ -151,7 +151,7 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
         },
         breatheAfter: {
           type: 'array',
-          description: '换气的音符号，在其后静默内换气（该静默需 ≥0.15s）。',
+          description: '换气的音符号，取 "svs song brief" 末行 breathe 列出的位置；行末的静音要先让 0.3s 给下一句，故需 ≥0.45s，不可用的位置在送唱前即被拒绝。',
           items: { type: 'integer' },
         },
         voice: { type: 'string', description: '音源 id；默认用配置音源。' },
