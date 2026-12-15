@@ -40,8 +40,9 @@ import {
 /**
  * Split a command string into tokens.
  *
- * Whitespace separates; single or double quotes group; a backslash escapes the
- * next character inside or outside quotes. Nothing is expanded and no shell is
+ * Whitespace separates; single or double quotes group. Inside quotes a backslash
+ * escapes only the quote character, so a Windows path keeps its separators and
+ * `"C:\scores\song.mid"` reads as written. Nothing is expanded and no shell is
  * involved, so a token can never become a flag by accident.
  * @param {string} text
  * @returns {string[]}
@@ -58,8 +59,8 @@ export function tokenize(text) {
   for (let index = 0; index < input.length; index++) {
     const char = input[index]
     if (quote !== null) {
-      if (char === '\\' && index + 1 < input.length) {
-        current += input[index + 1]
+      if (char === '\\' && input[index + 1] === quote) {
+        current += quote
         index++
         continue
       }
@@ -172,6 +173,7 @@ export function runArgv(tokens, input, { service }) {
     switch (verb) {
       case 'list': return { output: songList(flags) }
       case 'show': return { output: songShow(rest[0], flags) }
+      case 'brief': return { output: songBrief(rest[0], flags, service) }
       case 'rename': return { output: songRename(rest, flags) }
       case 'intro': return { output: songIntro(rest, flags) }
       case 'copy': return { output: songCopy(rest[0], flags) }
@@ -271,6 +273,57 @@ function songShow(id, flags) {
 }
 
 /**
+ * Everything one singing call needs, on one screen.
+ *
+ * `song show` is the metadata view and `lyrics show` is a human's reading
+ * order; a model that has to sing needs the line table *and* the two arguments
+ * `svs_sing` will ask for (which line range, how many syllables per line). This
+ * verb is that projection: one line per line, the hints under their line, and a
+ * final `sing:` line it can copy. It changes no rule — every number is the one
+ * its own verb reports.
+ *
+ * @param {string | undefined} id
+ * @param {Map<string, any>} flags
+ * @param {import('./service.js').SvsService} [service] Needed only to read a variant.
+ * @returns {string}
+ */
+function songBrief(id, flags, service) {
+  const song = requireSong(needId(id, 'song brief <id>'))
+  const variantId = textFlag(flags, 'variant')
+  const { notes, lines: phrases } = scoreOf(song, variantId, service)
+  const variants = (song.variants ?? []).map((variant) => variant.id)
+  const head = [
+    `${song.title} (${song.id}${variantId === undefined ? '' : ` · ${variantId}`})`,
+    `${phrases.length} line${phrases.length === 1 ? '' : 's'}`,
+    `${notes.length} notes`,
+    `${durationSeconds(notes, song.bpm).toFixed(1)}s`,
+    `bpm ${song.bpm}`,
+    `${song.meter.join('/')}`,
+    ...(variantId === undefined && variants.length > 0 ? [`variants ${variants.join(' ')}`] : []),
+  ].join(' · ')
+  // A variant is re-segmented by its own edits, so base-song hints would point
+  // at the wrong music; they stay on the base document (same rule as `lyrics show`).
+  const rows = phrases.flatMap((phrase, index) => {
+    const line = index + 1
+    const count = phrase.last - phrase.first + 1
+    const rests = restsAfter(notes, phrase, song.bpm)
+      .map((rest) => `rest@${rest.after} ${rest.seconds}s`).join(', ')
+    const hints = (variantId === undefined ? annotationsForLine(song, line) : [])
+      .map((annotation) => `[${annotationKindLabel(annotation.kind)}] ${annotation.text}`)
+    return [
+      `${line}│ ${phrase.lyric === '' ? '(no lyrics)' : phrase.lyric}  (${count} note${count === 1 ? '' : 's'} · ${phrase.first + 1}–${phrase.last + 1})${rests === '' ? '' : ` · ${rests}`}`,
+      ...hints.map((hint) => `   ↳ ${hint}`),
+    ]
+  })
+  const counts = phrases.map((phrase) => phrase.last - phrase.first + 1)
+  return [
+    head,
+    ...rows,
+    `sing: range "p1..p${phrases.length}" · ${phrases.length} ${phrases.length === 1 ? 'entry' : 'entries'} · syllables ${counts.join('/')}`,
+  ].join('\n')
+}
+
+/**
  * @param {string[]} args
  * @param {Map<string, any>} flags
  */
@@ -340,7 +393,7 @@ function songBreaks(args, flags) {
   if (flags.get('dry-run') === true) {
     return describeBreaks({ ...song, lines: buildLines(song.notes, breaks) }, flags)
   }
-  editSong(id, { breaks })
+  editSong(song.id, { breaks })
   return describeBreaks(requireSong(id), flags)
 }
 
@@ -446,10 +499,10 @@ function songDelete(id, flags) {
     throw new Error(`refusing to delete ${target} without --yes; run "svs song delete ${target} --yes" to confirm`)
   }
   const song = requireSong(target)
-  if (!removeSong(target)) throw new Error(`no song has id ${JSON.stringify(target)}`)
+  if (!removeSong(song.id)) throw new Error(`no song has id ${JSON.stringify(song.id)}`)
   return jsonWanted(flags)
-    ? json({ id: target, removed: true, title: song.title })
-    : `Deleted ${target} "${song.title}".`
+    ? json({ id: song.id, removed: true, title: song.title })
+    : `Deleted ${song.id} "${song.title}".`
 }
 
 /**
@@ -543,8 +596,12 @@ function lyricsUpdate(id, input, flags) {
 }
 
 /**
- * Every note of the chosen lines with its number and the silence that follows
- * it, which is what a breath position refers to.
+ * The pitch view: every note of the chosen lines.
+ *
+ * This is not what singing needs — `svs_sing` takes one syllable per note and
+ * the count comes from `song brief` — so it prints the pitch and the silence
+ * only, and `--full` adds the row-level measurements (midi, start, dur) the
+ * panel and a human debugging the score want.
  *
  * @param {string | undefined} id
  * @param {Map<string, any>} flags
@@ -553,6 +610,7 @@ function lyricsUpdate(id, input, flags) {
 function notesShow(id, flags, service) {
   const song = requireSong(needId(id, 'notes show <id> [--lines 1,3-5]'))
   const variantId = textFlag(flags, 'variant')
+  const full = flags.get('full') === true
   const { notes, lines: phrases } = scoreOf(song, variantId, service)
   const entries = parseLines(flags.get('lines'), phrases.length).map((line) => {
     const phrase = phrases[line - 1]
@@ -565,9 +623,7 @@ function notesShow(id, flags, service) {
       rows.push({
         number: index + 1,
         pitch: note.pitch,
-        midi: note.midi,
-        start: note.start,
-        dur: note.dur,
+        ...(full ? { midi: note.midi, start: note.start, dur: note.dur } : {}),
         ...(note.syllable === undefined ? {} : { syllable: note.syllable }),
         ...(next === undefined || gap < MIN_REST_BEATS ? {} : { rest: Math.round((gap * 60) / Math.max(1, song.bpm) * 100) / 100 }),
       })
@@ -582,7 +638,8 @@ function notesShow(id, flags, service) {
     out.push(`line ${entry.line} (${entry.notes.length} note(s) · ${span})`)
     for (const note of entry.notes) {
       const rest = note.rest === undefined ? '' : `  · rest ${note.rest} s`
-      out.push(`  ${String(note.number).padStart(3)}  ${note.pitch.padEnd(4)} start ${String(note.start).padStart(7)}  dur ${String(note.dur).padStart(5)}  ${note.syllable ?? ''}${rest}`.trimEnd())
+      const timing = full ? ` start ${String(note.start).padStart(7)}  dur ${String(note.dur).padStart(5)}` : ''
+      out.push(`  ${String(note.number).padStart(3)}  ${note.pitch.padEnd(4)}${timing}  ${note.syllable ?? ''}${rest}`.trimEnd())
     }
   }
   return out.join('\n')
@@ -650,24 +707,44 @@ function importAnalyze(spec, flags, service) {
   if (jsonWanted(flags)) return json(info)
   const rows = info.candidates.map((candidate) => ({
     id: candidate.id,
-    line: truncate(candidate.label, 40),
+    line: truncate(candidate.label, 32),
     notes: String(candidate.notes),
     range: `${candidate.low}–${candidate.high}`,
+    median: candidate.medianPitch ?? '',
     mono: `${Math.round(candidate.monophonicRatio * 100)}%`,
+    chord: candidate.chordShare === undefined ? '' : `${Math.round(candidate.chordShare * 100)}%`,
     density: String(candidate.density),
-    start: String(candidate.startBeat),
+    mean: candidate.meanBeats === undefined ? '' : `${candidate.meanBeats}b`,
+    span: candidate.endBeat === undefined
+      ? String(candidate.startBeat)
+      : `${candidate.startBeat}–${candidate.endBeat}b`,
+    gap: candidate.longestGapBeats === undefined ? '' : `${candidate.longestGapBeats}b`,
     lyrics: String(candidate.lyrics),
-    prog: candidate.program === undefined ? '' : String(candidate.program),
+    prog: candidate.program === undefined
+      ? ''
+      : truncate(`${candidate.program} ${candidate.programName ?? 'GM'}`, 20),
+    preview: truncate(candidate.preview ?? '', 24),
   }))
   const meta = [
     `${info.meta.bpm} BPM`,
     `${info.meta.meter.join('/')}`,
     `${info.meta.durationSec}s`,
   ].join(' · ')
+  const hints = info.candidates.flatMap((candidate) => {
+    const flags = [
+      candidate.melodicName === true ? 'track name suggests melody' : '',
+      candidate.percussion === true ? 'percussion (channel 10)' : '',
+      typeof candidate.maxPolyphony === 'number' && candidate.maxPolyphony > 1 ? `max polyphony ${candidate.maxPolyphony}` : '',
+      candidate.rangeWarning ?? '',
+      typeof candidate.lyricSample === 'string' && candidate.lyricSample !== '' ? `lyrics: ${candidate.lyricSample}` : '',
+    ].filter(Boolean)
+    return flags.length === 0 ? [] : [`${candidate.id}: ${flags.join('; ')}`]
+  })
   return [
     `${info.name} (${info.importerLabel}) — ${meta}`,
     `sha256: ${info.sha256}`,
-    table(['ID', 'LINE', 'NOTES', 'RANGE', 'MONO', 'DENSITY', 'START', 'LYRICS', 'PROG'], rows),
+    table(['ID', 'LINE', 'NOTES', 'RANGE', 'MED', 'MONO', 'CHORD', 'DENSITY', 'MEAN', 'SPAN', 'GAP', 'LYRICS', 'PROG', 'PREVIEW'], rows),
+    ...hints,
     `Learn one with: import learn ${info.sha256} <ID> [--title <title>] [--transpose N]`,
     'Which line is the melody is the human\'s call, so ask before learning.',
   ].join('\n')
@@ -709,7 +786,7 @@ function importLearn(args, flags, service) {
     `Learned ${song.id} "${song.title}" — ${song.notes} notes, ${song.lines} lines, ${song.durationSec.toFixed(1)}s`,
     `  line: ${song.line}`,
     ...result.diagnostics.map((entry) => `  ! ${entry}`),
-    `Next: "lyrics show ${song.id}" for the note counts, "lyrics update ${song.id}" to write lyrics.`,
+    `Next: "song brief ${song.id}" for the note counts and the range to sing, "lyrics update ${song.id}" to write lyrics.`,
   ].join('\n')
 }
 
@@ -1013,7 +1090,9 @@ function numberFlag(flags, name, fallback) {
 
 /** @param {unknown} value */
 function json(value) {
-  return JSON.stringify(value, null, 2)
+  // One line, no indentation: every consumer of `--json` here is a program
+  // (or a model), and the two-space form was a third of the bytes.
+  return JSON.stringify(value)
 }
 
 /**
@@ -1090,18 +1169,20 @@ export function helpText() {
   return [
     'svs 歌曲库 CLI：svs <组> <动词> …（命令串不含 "svs" 前缀）',
     '',
-    '## 命令（输出类命令支持 --json：JSON 替代表格）',
+    '## 命令（输出类命令支持 --json：单行 JSON 替代表格）',
     'caps | help',
     'svs import analyze <file|sha256> | learn <sha256> <candId> [--title T] [--name F] [--transpose N]',
+    'svs song brief <id|歌名> [--variant v2]（演唱前看这一屏：每行歌词/音符数/静音/标注 + range 与每行音节数）',
     'svs song list [--limit N] | show <id> | rename <id> <title> | intro <id> [<txt>（省略=清空）] | copy <id> [--title T]',
     '         breaks <id> [<note>,...] [--gap B | --none] [--dry-run] | retime <id>（从源谱重算 bpm） | delete <id> --yes',
     'svs lyrics show <id> [--lines 1,3-5] [--variant v2] | update <id>（读 stdin 块）',
-    'svs notes show <id> [--lines 1,3-5] [--variant v2]',
+    'svs notes show <id> [--lines 1,3-5] [--variant v2] [--full]（音高视图；演唱不需要，--full 加 midi/start/dur）',
     'svs annotations show <id> [--lines 1,3-5] | add <id> --line <n> [--kind sing|section|general] <text>',
     '                update <id> <aid> [--line <n>] [--kind ...] [<text>] | remove <id> <aid> | clear <id> [--line <n>] --yes',
     '',
     '## 规则',
     '- 行号 1-based；--lines 1,3-5 = 行 1/3/4/5',
+    '- <id> 处可写歌名（精确或不歧义的前缀）；重名/多义时报候选，此时用 id',
     '- break = 1-based 音符号：song breaks sq_1 5,9 → 行2起于音符5，行3起于音符9；音符1恒为行1起点',
     '- 音符全曲从 1 编号：lyrics show 给每行区间，notes show 给音符号',
     '- --variant v2 按变体读谱；编辑可移动音符，其行/音符号可能异于原曲',
@@ -1120,7 +1201,7 @@ export function helpText() {
     '  # START_UPDATE 2',
     '  晚风轻轻吹过旧站台',
     '  # END_UPDATE',
-    '一音符一音节：CJK 每字一音节，其他文字按空格分；音节数须等于 lyrics show 的音符数。',
+    '一音符一音节：CJK 每字一音节，其他文字按空格分；音节数须等于 song brief 给出的该行音符数。',
     '',
     '## annotations',
     '行级提示：sing(默认，演唱) | section(结构) | general(其他)；text 单行；仅供模型参考，不进合成、不改变音频。',

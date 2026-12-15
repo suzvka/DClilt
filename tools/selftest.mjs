@@ -225,6 +225,54 @@ try {
     assert.equal(piano.monophonicRatio, 0)
     assert.equal(piano.notes, 56)
   })
+  await check('reports note length, span and opening pitches per line', () => {
+    const vocal = imported.candidates[0]
+    assert.equal(vocal.meanBeats, 1)
+    assert.equal(vocal.startBeat, 0)
+    assert.equal(vocal.endBeat, 14)
+    assert.equal(vocal.preview, 'C4 D4 E4 F4 G4 F4 E4 D4 …')
+    assert.equal(vocal.medianPitch, 'E4')
+    assert.equal(vocal.chordShare, 0)
+    assert.equal(vocal.maxPolyphony, 1)
+    assert.equal(vocal.longestGapBeats, 2)
+    assert.equal(vocal.melodicName, true)
+    assert.equal(vocal.percussion, false)
+    assert.equal(vocal.lyrics, 8)
+    assert.equal(vocal.lyricSample, '晚风穿过旧站台啊')
+    assert.equal(vocal.program, 53)
+    assert.equal(vocal.programName, 'Voice Oohs')
+    assert.equal(vocal.rangeWarning, undefined)
+    const piano = imported.candidates[1]
+    assert.equal(piano.startBeat, 0)
+    assert.equal(piano.endBeat, 14)
+    assert.ok(piano.preview.length > 0)
+    assert.equal(piano.chordShare, 1)
+    assert.equal(piano.maxPolyphony, 4)
+    assert.equal(piano.longestGapBeats, 0)
+    assert.equal(piano.melodicName, false)
+    assert.equal(piano.medianPitch, 'C4')
+    assert.equal(piano.programName, 'Acoustic Grand Piano')
+  })
+  await check('counts lyric meta events separately from text meta events', () => {
+    const textMidi = Uint8Array.from([
+      ...chunk('MThd', [...u16(0), ...u16(1), ...u16(PPQ)]),
+      ...track([
+        { tick: 0, bytes: meta(0x03, ascii('Lead')) },
+        { tick: 0, bytes: [0xc0, 73] },
+        { tick: 0, bytes: meta(0x01, ascii('copyright notice')) },
+        { tick: 0, bytes: meta(0x05, ascii('啦')) },
+        { tick: 0, bytes: [0x90, 60, 96] },
+        { tick: PPQ, bytes: [0x80, 60, 0] },
+      ]),
+    ])
+    const parsed = service.import(textMidi, { name: 'text.mid' }).imported
+    assert.equal(parsed.candidates[0].lyrics, 1)
+    assert.equal(parsed.candidates[0].lyricSample, '啦')
+    assert.equal(parsed.candidates[0].melodicName, true)
+    assert.equal(parsed.candidates[0].programName, 'Flute')
+    const { notes } = parsed.materialize('t0c0')
+    assert.equal(notes[0].syllable, '啦')
+  })
   await check('materializes notes with syllables', () => {
     const { notes } = imported.materialize('t1c0')
     assert.equal(notes.length, 12)
@@ -1040,6 +1088,11 @@ try {
   await check('tokenize keeps quoted arguments together', () => {
     assert.deepEqual(tokenize('song rename sq_1 "晚风 轻"'), ['song', 'rename', 'sq_1', '晚风 轻'])
   })
+  await check('tokenize keeps backslashes in Windows paths', () => {
+    assert.deepEqual(tokenize('import analyze "E:\\scores\\my song.mid"'), ['import', 'analyze', 'E:\\scores\\my song.mid'])
+    assert.deepEqual(tokenize('import analyze E:\\scores\\song.mid'), ['import', 'analyze', 'E:\\scores\\song.mid'])
+    assert.deepEqual(tokenize('song rename sq_1 "a \\"b\\" c"'), ['song', 'rename', 'sq_1', 'a "b" c'])
+  })
   await check('tokenize reports an unterminated quote', () => {
     assert.throws(() => tokenize('song show "abc'), /not closed/)
   })
@@ -1119,6 +1172,27 @@ try {
     assert.equal(parsed.songs[0].id, song.id)
     assert.equal(parsed.songs[0].intro, '一首测试曲')
   })
+  await check('svs song brief is the one screen a singer needs', async () => {
+    const output = await run(`song brief ${song.id}`)
+    assert.match(output, /· 2 lines · 12 notes · /)
+    assert.match(output, /^1│ 晚风穿过旧站台啊 {2}\(8 notes · 1–8\) · rest@8 1s$/m)
+    assert.match(output, /^2│ .*\(4 notes · 9–12\)/m)
+    assert.match(output, /^sing: range "p1\.\.p2" · 2 entries · syllables 8\/4$/m)
+  })
+  await check('svs resolves a song by title and refuses an ambiguous one', async () => {
+    const first = library.copySong(song.id, { title: '夜航' })
+    const second = library.copySong(song.id, { title: '夜航灯' })
+    try {
+      assert.match(await run('song brief 夜航'), new RegExp(first.id))
+      assert.match(await run('song brief 夜航灯'), new RegExp(second.id))
+      assert.match(await run(`song brief ${second.id}`), new RegExp(second.id))
+      await assert.rejects(() => run('song brief 夜'), /2 songs start with "夜"/)
+      await assert.rejects(() => run('song brief 不存在的歌'), /no song is "不存在的歌"; known songs: /)
+    } finally {
+      library.removeSong(first.id)
+      library.removeSong(second.id)
+    }
+  })
   await check('svs song rename changes the title', async () => {
     const output = await run(`song rename ${song.id} 新标题`)
     assert.match(output, /Renamed/)
@@ -1150,11 +1224,15 @@ try {
     const parsed = JSON.parse(await run(`lyrics show ${song.id} --lines 2 --json`))
     assert.deepEqual(parsed.lines.map((entry) => entry.line), [2])
   })
-  await check('svs notes show returns midi rows for a line', async () => {
+  await check('svs notes show returns pitch rows for a line', async () => {
     const parsed = JSON.parse(await run(`notes show ${song.id} --lines 2 --json`))
     assert.equal(parsed.lines[0].line, 2)
     assert.equal(parsed.lines[0].notes.length, 4)
-    assert.equal(parsed.lines[0].notes[0].midi, 60)
+    assert.equal(parsed.lines[0].notes[0].pitch, 'C4')
+    assert.equal(parsed.lines[0].notes[0].midi, undefined)
+    const full = JSON.parse(await run(`notes show ${song.id} --lines 2 --full --json`))
+    assert.equal(full.lines[0].notes[0].midi, 60)
+    assert.equal(typeof full.lines[0].notes[0].start, 'number')
   })
   await check('svs lyrics show reports the silence in JSON too', async () => {
     const parsed = JSON.parse(await run(`lyrics show ${song.id} --json`))
@@ -1222,11 +1300,14 @@ try {
     await assert.rejects(() => run(`annotations add ${song.id} --line 1`), /needs text/)
     await assert.rejects(() => run(`annotations update ${song.id} an_abcd1234 x`), /no annotation/)
   })
-  await check('svs notes show numbers the notes and marks the silence', async () => {
+  await check('svs notes show prints the pitch, and --full the timing', async () => {
     const output = await run(`notes show ${song.id} --lines 1`)
     assert.match(output, /^line 1 \(8 note\(s\) · 1–8\)$/m)
-    assert.match(output, /^\s+1\s+C4\s+start\s+0\s+dur\s+1/m)
+    assert.match(output, /^\s+1\s+C4\s+晚/m)
+    assert.doesNotMatch(output, /start/)
     assert.match(output, /rest 1 s/)
+    const full = await run(`notes show ${song.id} --lines 1 --full`)
+    assert.match(full, /^\s+1\s+C4\s+start\s+0\s+dur\s+1/m)
     const parsed = JSON.parse(await run(`notes show ${song.id} --lines 1 --json`))
     assert.equal(parsed.lines[0].notes[0].number, 1)
     assert.equal(parsed.lines[0].notes[7].rest, 1)
@@ -1236,7 +1317,11 @@ try {
     const lyrics = JSON.parse(await run(`lyrics show ${song.id} --variant v1 --json`))
     assert.equal(lyrics.variant, 'v1')
     assert.equal(lyrics.lines.length, 2)
-    const notes = JSON.parse(await run(`notes show ${song.id} --variant v1 --lines 1 --json`))
+    const brief = await run(`song brief ${song.id} --variant v1`)
+    assert.match(brief, /· v1\)/)
+    assert.match(brief, /^sing: range "p1\.\.p\d+"/m)
+    assert.doesNotMatch(brief, /↳/)
+    const notes = JSON.parse(await run(`notes show ${song.id} --variant v1 --lines 1 --full --json`))
     assert.equal(notes.lines[0].notes[0].number, 1)
     assert.equal(notes.lines[0].notes[0].midi, 58)
     await assert.rejects(() => run(`lyrics show ${song.id} --variant v99 --json`), /has no variant "v99"/)
@@ -1291,6 +1376,19 @@ try {
     assert.equal(value.rests, 2)
     assert.equal(value.breaths, 1)
     assert.equal(value.seconds, 7.6)
+  })
+  await check('svs_sing takes a title and infers the range from its lines', async () => {
+    const named = library.copySong(song.id, { title: '标题测试曲' })
+    try {
+      // No range: the one named line says which part of the song is wanted,
+      // instead of being refused for not covering every line of it.
+      const value = await byName.svs_sing.execute({ songId: '标题测试曲', lines: [{ line: 2, syllables: syllablesOf(4) }] }, { signal: new AbortController().signal })
+      assert.equal(value.status, 'ready')
+      assert.equal(value.notes, 4)
+      assert.equal(value.title, '标题测试曲')
+    } finally {
+      library.removeSong(named.id)
+    }
   })
   await check('svs_sing passes on a note the compiler had to shorten', async () => {
     const variantId = `v${library.getSong(song.id).variants.length + 1}`

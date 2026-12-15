@@ -54,6 +54,7 @@ the model discovers operations instead of matching schemas.
 svs caps
 svs import analyze <file|sha256> [--json]
 svs import learn <sha256> <candidateId> [--title T] [--name FILE] [--transpose N] [--json]
+svs song brief <id|title> [--variant v2]   # what one singing call needs, on one screen
 svs song list [--limit N] [--json]
 svs song show <id> [--json]
 svs song rename <id> <new title>
@@ -64,7 +65,7 @@ svs song retime <id>              # re-reads the tempo of the stored score
 svs song delete <id> --yes
 svs lyrics show <id> [--lines 1,3-5] [--json]
 svs lyrics update <id>            # reads # START_UPDATE blocks on stdin
-svs notes show <id> [--lines 1,3-5] [--json]
+svs notes show <id> [--lines 1,3-5] [--json] [--full]   # the pitch view; singing never needs it
 svs annotations show <id> [--lines 1,3-5] [--json]
 svs annotations add <id> --line <n> [--kind sing|section|general] <text>
 svs annotations update <id> <annotationId> [--line <n>] [--kind ...] [<text>]
@@ -76,11 +77,20 @@ Learning a song from an upload is two steps: `import analyze` lists the singable
 and channel) with the facts measured for each, and `import learn` stores the one a human picked. Which line is the
 melody is the one judgement the importers deliberately never make, so the model presents the list and asks.
 
-Three rules keep it predictable:
+`song brief` is the view a singing turn starts from: one line per line — lyric, note count and span, the silence
+after each note, the hints under it — and a last line carrying the two arguments `svs_sing` will ask for
+(`sing: range "p1..p11" · 11 entries · syllables 6/6/9/…`). `song show` stays the metadata view, `lyrics show` the
+reading view, and `notes show` prints pitch alone (`--full` adds midi/start/dur for the panel's sake). A model that
+reads that one screen has everything the next call needs, so it does not have to join three commands to sing.
+
+Four rules keep it predictable:
 
 - **Lines are 1-based.** `--lines 1,3-5` is what a person counts, stored variant ranges use the same numbering
   (library version 1 records are migrated on read), and `song breaks <id> 5,9` starts line 2 at note 5 and line 3
   at note 9. Note 1 always starts line 1.
+- **A song is named the way the conversation names it.** Wherever an `<id>` is expected, the song's title works:
+  exact id wins, then an exact title, then a unique title prefix. Two songs that both match are refused with both
+  ids, because singing the wrong one costs a render.
 - **Lyrics are notes.** A line's text is the concatenation of its notes' syllables, so editing lyrics edits notes.
   A syllable/note mismatch is refused with both counts rather than padded or truncated — such a line could not be
   sung anyway.
@@ -123,9 +133,10 @@ waits a bounded time, and reports one of three states:
 **Pronunciation is an input, never a guess.** `svs_sing` takes `lines`: one entry per line of the sung range,
 `{ line: 3, syllables: "wan feng chuan guo" }`, with one pinyin syllable per note of that line. Those tokens go out
 verbatim as `notes[].lyric`; a hanzi anywhere in them is refused, because the service's own dictionary would decide
-the reading. `svs lyrics show` prints each line's note count (and `--variant` reads the lines as a variant sings
-them), so translate the text yourself — the stored lyric lines stay display text. The whole sequence in one string
-is still accepted when a caller already has it.
+the reading. `svs song brief` prints each line's note count and the `range` to sing (`--variant` reads a variant's
+lines); translate the text into pinyin yourself — the stored lyric lines stay display text. The whole sequence in one string
+is still accepted when a caller already has it. `range` may be left out: the lines a caller names *are* the range it
+wants, so `lines: 1…11` sings the verse of a seventeen-line song instead of being refused for the lines it left out.
 
 **Silence is kept, and lines are sung one at a time.** The silence between two notes is nothing to write. Before
 a request leaves, it is compiled ([core/compile.js](core/compile.js)): silence inside a line becomes an explicit

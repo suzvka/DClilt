@@ -200,7 +200,15 @@ async def check(folder, port):
     assert sing.parameters['required'] == ['songId', 'lines']
     assert sing.execution_timeout >= 5 and tools['svs'].execution_timeout == 60
     assert song in await tools['svs'].call(ctx, command='song list')
+    assert 'sing: range' in await tools['svs'].call(ctx, command=f'song brief {song}')
     assert 'Read-only' in await tools['svs'].call(ctx, command=f'song delete {song} --yes')
+    # Reads skip the lock, writes keep it.
+    is_read = type(bot).__init__.__globals__['_is_read_command']
+    assert is_read(f'song brief {song}')
+    assert is_read('annotations show sq_1')
+    assert is_read('')
+    assert not is_read('lyrics update sq_1')
+    assert not is_read(f'song delete {song} --yes')
 
     result = await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}])
     assert '已发送' in result, result

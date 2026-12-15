@@ -120,8 +120,8 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 
 | 工具 | 作用 |
 |---|---|
-| `svs` | 曲库命令行：`song list/show`、`lyrics show`、`notes show`、`annotations show`、`caps`、`help`；写入模式下还有 `import analyze/learn`（学习新曲）、改名、简介、复制、断行、删除、注释增删改 |
-| `svs_sing` | 演唱歌曲或变体，必须带 `lines`（每行一项，每行一个音符一个拼音音节），阻塞等待合成，并把音频直接发进当前会话 |
+| `svs` | 曲库命令行：`song brief`（演唱前的一屏）、`song list/show`、`lyrics show`、`notes show`、`annotations show`、`caps`、`help`；写入模式下还有 `import analyze/learn`（学习新曲）、改名、简介、复制、断行、删除、注释增删改 |
+| `svs_sing` | 演唱歌曲或变体，必须带 `lines`（每行一项，每行一个音符一个拼音音节），阻塞等待合成，并把音频直接发进当前会话；`songId` 可以直接写歌名 |
 | `svs_edit` | 按行区间创建变体（变调、移位、删音、改词）；仅在 `allow_writes=true` 时注册 |
 
 示例对话：
@@ -134,6 +134,10 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 列出曲库里的歌
 → svs song list
 
+唱《晚风》的主歌
+→ svs song brief sq_1a2b3c
+→ svs_sing songId=sq_1a2b3c range=p1..p8 lines=[{"line":1,"syllables":"wan feng qing qing chui guo …"}]
+
 把《晚风》第二行歌词改成「晚风轻轻吹过」
 → svs lyrics show sq_1a2b3c --lines 2
 → svs lyrics update sq_1a2b3c   (input: # START_UPDATE 2 / 晚风轻轻吹过 / # END_UPDATE)
@@ -144,7 +148,8 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 ```
 
 `svs_sing` 按行提交歌词：`lines` 每项对应一行，`syllables` 里每个音符一个无声调拼音音节、空格分隔，休止写
-`SP`、呼吸写 `AP`。先 `svs lyrics show` 拿到每行的行号和音符数；唱变体时要加 `--variant v1`，因为变体的编辑
+`SP`、呼吸写 `AP`。先 `svs song brief sq_xxx` 一屏拿到每行的行号、音符数，以及可直接照抄的 `range` 和每行
+音节数；唱变体时 brief 加 `--variant v1`，因为变体的编辑
 可能重新分行，行号与音符数会和原曲不同。合成服务只按这串音节发音，不会自己把汉字转成读音，所以多音字要在
 这里写对。音节数量不符、或序列里出现汉字，都会被直接拒绝。可选的 `breatheAfter` 用一个音符编号列表指定
 换气位置，该音符之后至少要有 0.15 秒空白。
@@ -154,7 +159,9 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 - `.wav` 走语音消息；其他本地格式走文件消息；合成服务若只返回远程地址，则回复链接。
 - 平台必须支持对应的消息类型和**主动发送**。`Context.send_message` 不支持 QQ 官方 API 平台；
   语音/文件在 OneBot、Telegram 等适配器上的支持程度也不同。
-- 每次唱歌启动一个独立 Node 进程，不跨调用去重；同一时间可以有多次合成，曲库管理工具则串行执行。
+- 每次唱歌启动一个独立 Node 进程，不跨调用去重；同一时间可以有多次合成。曲库命令里只有写操作串行
+  （`song list/brief/show`、`lyrics show`、`notes show`、`annotations show`、`caps` 不加锁），
+  所以模型一轮内并发读谱是真的并发，写曲库仍然一条一条来，`library.json` 不会被两个进程互相覆盖。
 - 合成失败、平台拒收、路径越界都会以一条文字结果返回，不会让整轮对话报错。
 
 ## 排查

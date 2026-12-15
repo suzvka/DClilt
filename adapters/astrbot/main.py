@@ -42,6 +42,24 @@ API = ROOT / 'vendor' / 'bin' / 'svs-api.mjs'
 
 WRITE_OPS = frozenset({'edit', 'delete', 'create', 'config.save'})
 
+# `svs` commands that only read library.json. They skip the lock so a model's
+# parallel reads really run in parallel; everything else is serialized because
+# two `svs` processes rewriting library.json at once would lose one edit.
+READ_COMMANDS = frozenset({
+    ('help', ''), ('caps', ''),
+    ('song', 'list'), ('song', 'show'), ('song', 'brief'),
+    ('lyrics', 'show'), ('notes', 'show'), ('annotations', 'show'),
+})
+
+
+def _is_read_command(command):
+    """True when a `svs` command string cannot write the library."""
+    parts = str(command or '').split()
+    if not parts or parts[0].startswith('-'):
+        return True  # an empty command prints help
+    return (parts[0], parts[1] if len(parts) > 1 else '') in READ_COMMANDS
+
+
 # A score the chat flow can learn: same extensions the importer claims.
 SCORE_SUFFIXES = {'.mid', '.midi', '.kar'}
 # Mirrors the library's default maxMidiBytes; the bridge enforces the real one.
@@ -161,15 +179,19 @@ class SingingPlugin(Star):
                 # delivers the audio, so a model must not retry or poll.
                 spec['parameters']['properties'].pop('jobId', None)
                 spec['parameters']['required'] = ['songId', 'lines']
-                spec['parameters']['properties']['songId']['description'] = 'Song id from song list'
+                spec['parameters']['properties']['songId']['description'] = '歌曲 id 或歌名（精确或不歧义的前缀）'
                 spec['description'] = (
                     '演唱曲库中的歌曲或变体，按行提交歌词：lines 为每行一项 {"line": 2, "syllables": "wan feng chuan guo"}，'
                     '每行一个无声调拼音音节对一个音符（休止写 SP、呼吸写 AP），数量必须与该行音符数一致，'
-                    '行号与音符数用 svs lyrics show 查询。可选 breatheAfter 为换气位置（音符编号，其后至少 0.15 秒空白）。'
+                    '行号、每行音符数与 range 取自 svs 的 "song brief <id 或歌名>"；不传 range 时按 lines 覆盖的行推断。'
+                    '可选 breatheAfter 为换气位置（音符编号，其后至少 0.15 秒空白）。'
                     '等待合成结束并自动把音频发送到当前会话，成功后不要重复调用。'
                 )
             elif name == 'svs' and not self.writes:
-                spec['description'] = '只读曲库：song list, song show ID, lyrics show ID, notes show ID, caps。'
+                spec['description'] = (
+                    '只读曲库。唱一首歌：先 "song brief <id 或歌名>" 一屏看全（每行歌词/音符数/静音/标注 + range 与每行音节数），'
+                    '再交给 svs_sing。notes show 是音高视图，演唱不需要。'
+                )
             if name == 'svs_edit' and not self.writes:
                 continue
             timeout = self.wait / 1000 + 15 if name == 'svs_sing' else 60
@@ -454,8 +476,11 @@ class SingingPlugin(Star):
                     return '当前会话禁止发送语音。'
                 data = await self.run(name, args)
             else:
-                async with self.lock:
+                if name == 'svs' and _is_read_command(args.get('command')):
                     data = await self.run(name, args)
+                else:
+                    async with self.lock:
+                        data = await self.run(name, args)
                 if 'output' in data:
                     return data['output']
                 return json.dumps(data, ensure_ascii=False)

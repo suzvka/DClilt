@@ -59,16 +59,16 @@ function cliTool(service) {
   return {
     name: 'svs',
     description: `歌曲库命令行。command = 单行命令（无 "svs" 前缀）；完整语法：svs help。
-song: list|show <id>|rename <id> <t>|intro <id> <txt>|copy <id>|breaks <id> <lines>|delete <id> --yes
-lyrics: show <id> [--lines]|update <id> · notes: show <id> [--lines]
-annotations: show|add|update|remove|clear · import: analyze <file|sha256>|learn <sha256> <cand> --title <t>
-行号 1-based "1,3-5"；--json = 可解析输出。
-加歌：analyze 出候选，learn 只存一个；旋律取舍由用户定——列候选、询问，绝不擅自 learn。
-delete 非用户要求不传 --yes。`,
+唱一首歌：先 "song brief <id 或歌名>" —— 一屏给出每行歌词/音符数/静音/标注，以及 svs_sing 要的 range 与每行音节数；然后直接调 svs_sing，其余命令不必先查。
+id 处可以直接写歌名（精确或不歧义的前缀），只有重名/多义时才会让你在候选里挑。
+改曲库（改词/分行/标注/简介/改名/删除）才用 song·lyrics·annotations 的其它动词。
+notes show 是音高视图：只在用户问音高、时序时用，演唱不需要。
+加歌：import analyze 只列候选，learn 只存用户选中的一条；旋律取舍由用户定。delete 非用户要求不传 --yes。
+默认文本输出足够；--json 仅在你需要精确解析结构时用。`,
     parameters: {
       type: 'object', additionalProperties: false, required: ['command'],
       properties: {
-        command: { type: 'string', description: '如 "song list"、"lyrics show sq_1a2b3c --lines 2"。' },
+        command: { type: 'string', description: '如 "song brief sq_1a2b3c"、"song list"、"lyrics update sq_1a2b3c"。' },
         input: { type: 'string', description: '"lyrics update" 的 stdin：每行一个 "# START_UPDATE <line>" … "# END_UPDATE" 块。' },
       },
     },
@@ -128,23 +128,23 @@ function editTool(service) {
 function singTool({ service, jobs, mediaUrl, phrases }) {
   return {
     name: 'svs_sing',
-    description: `逐行演唱歌曲或变体。行号与每行音符数见 "svs lyrics show <songId>"（变体须 --variant <variantId>）；
+    description: `逐行演唱歌曲或变体。行号、每行音符数与 range 见 "svs song brief <songId>"（变体加 --variant <variantId>）；
 音节自行转写，合成 API 原样接收、不转汉字。
 标注仅供参考（拼音/气口/音域），不发给合成服务；变体无自有标注，演唱前不带 --variant 读原曲标注。
 渲染超时返回 pending+jobId：稍后以同一 jobId 收取，勿循环轮询，宿主可能主动通知。`,
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
-        songId: { type: 'string', description: '歌曲 id；与 jobId 二选一。' },
+        songId: { type: 'string', description: '歌曲 id 或歌名（精确或不歧义的前缀）；与 jobId 二选一。' },
         variantId: { type: 'string', description: 'svs_edit 的变体 id；省略=唱原曲。' },
-        range: { type: 'string', description: '"all"（默认）|"p4"|"p4..p7"，1-based。' },
+        range: { type: 'string', description: '"all"|"p4"|"p4..p7"，1-based；省略=按 lines 覆盖的行推断。' },
         lines: {
           type: 'array',
           description: 'range 内每行一项，音节数须等于该行音符数。',
           items: {
             type: 'object', additionalProperties: false, required: ['line', 'syllables'],
             properties: {
-              line: { type: 'integer', description: '1-based 行号，同 "svs lyrics show" 编号。' },
+              line: { type: 'integer', description: '1-based 行号，同 "svs song brief" 编号。' },
               syllables: { type: 'string', description: '空格分隔，每音符一个无声调拼音（汉字被拒）；SP=休止一音符，AP=一音符作气口；音符间静默已含，勿加 token。' },
             },
           },
@@ -202,21 +202,25 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
       const flat = typeof args.syllables === 'string' && args.syllables.trim() !== ''
       if (!hasLines && !flat) {
         throw new Error('svs_sing 需要 "lines"：range 内每行一项，每音符一个拼音音节（SP=休止，AP=气口）；'
-          + '行号与音符数见 "svs lyrics show <songId>"')
+          + '行号、音符数与 range 见 "svs song brief <songId>"')
       }
 
       const config = store.readConfig()
       const { song, notes, lines } = loadScore(service, args.songId, args.variantId)
+      // A caller that names its lines has already said which part of the song
+      // it wants: without this, `lines: 1..11` of a 17-line song is refused for
+      // not covering line 12, which is a round trip bought with nothing.
+      const range = spokenRange(args.range, args.lines)
       const provider = service.resolveSynth(config.synthProvider)
       const voice = args.voice ?? (config.defaultVoice === '' ? undefined : config.defaultVoice)
       const singer = config.dcsynthSinger || ''
       const request = singPayload(song, notes, lines, {
-        range: args.range,
+        range,
         ...(hasLines ? { lyrics: args.lines } : { syllables: args.syllables }),
         ...(args.breatheAfter === undefined ? {} : { breatheAfter: args.breatheAfter }),
         ...(provider.id === 'dcsynth' && singer !== '' ? { voice: singer } : voice === undefined ? {} : { voice }),
       })
-      const key = [song.id, args.variantId ?? '', args.range ?? 'all', voice ?? '', provider.id, request.notes.length, request.bpm, request.lyrics].join('|')
+      const key = [song.id, args.variantId ?? '', range ?? 'all', voice ?? '', provider.id, request.notes.length, request.bpm, request.lyrics].join('|')
       // The compiler's rests and breaths are part of the request but not of the
       // song the caller wrote lyrics for, so they are counted and reported apart.
       const sung = request.notes.filter((note) => note.role === 'sing').length
@@ -246,6 +250,26 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
     },
     render: renderSing,
   }
+}
+
+/**
+ * The line range a call asks for: what it said, else the span its `lines` cover.
+ *
+ * @param {unknown} range The caller's `range`, if it gave one.
+ * @param {unknown} lines The per-line syllable entries, if it gave any.
+ * @returns {string | undefined} A `p3..p7` range, or undefined for the whole song.
+ */
+function spokenRange(range, lines) {
+  if (typeof range === 'string' && range.trim() !== '') return range.trim()
+  if (range !== undefined && range !== null && range !== '') return range
+  if (!Array.isArray(lines)) return range
+  const numbers = lines
+    .map((entry) => Number(/** @type {any} */ (entry)?.line))
+    .filter((number) => Number.isInteger(number) && number >= 1)
+  if (numbers.length === 0) return range
+  const first = Math.min(...numbers)
+  const last = Math.max(...numbers)
+  return first === last ? `p${first}` : `p${first}..p${last}`
 }
 
 /**

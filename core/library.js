@@ -275,18 +275,31 @@ export function getSong(id) {
 }
 
 /**
- * Read one song or fail with the ids that do exist.
- * @param {string} id
+ * Read one song by id, or by the name a conversation actually used.
+ *
+ * A user says 《晚风》, not `sq_1a2b3c`, and asking the model to list first just
+ * to learn an id costs a whole turn before the one call it wanted to make. So:
+ * an exact id wins, then an exact title, then a unique title prefix. Anything
+ * ambiguous is refused with the candidates — guessing would sing the wrong song.
+ *
+ * @param {string} ref
  * @returns {object}
- * @throws {Error} When no song has that id.
+ * @throws {Error} When nothing matches, or more than one song does.
  */
-export function requireSong(id) {
-  const song = getSong(id)
-  if (song === undefined) {
-    const known = listSongs().map((entry) => entry.id).slice(0, 12).join(', ')
-    throw new Error(`no song has id ${JSON.stringify(id)}${known === '' ? '' : `; known ids: ${known}`}`)
-  }
-  return song
+export function requireSong(ref) {
+  const wanted = String(ref ?? '').trim()
+  const songs = listSongs()
+  const byId = songs.find((entry) => entry.id === wanted)
+  if (byId !== undefined) return byId
+  const titlesOf = (matches) => matches.map((entry) => `${entry.id} "${entry.title}"`).join(', ')
+  const titled = wanted === '' ? [] : songs.filter((entry) => String(entry.title ?? '').trim() === wanted)
+  if (titled.length === 1) return titled[0]
+  if (titled.length > 1) throw new Error(`${titled.length} songs are titled ${JSON.stringify(wanted)}; use the id: ${titlesOf(titled)}`)
+  const prefixed = wanted === '' ? [] : songs.filter((entry) => String(entry.title ?? '').startsWith(wanted))
+  if (prefixed.length === 1) return prefixed[0]
+  if (prefixed.length > 1) throw new Error(`${prefixed.length} songs start with ${JSON.stringify(wanted)}; use the id: ${titlesOf(prefixed)}`)
+  const known = titlesOf(songs.slice(0, 12))
+  throw new Error(`no song is ${JSON.stringify(wanted)}${known === '' ? '' : `; known songs: ${known}`}`)
 }
 
 /**

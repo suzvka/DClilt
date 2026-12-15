@@ -45,7 +45,8 @@ async function execute(svs, [verb, ...args]) {
     : { songId: id, variantId: opt.variant, range: opt.range, voice: opt.voice, syllables: opt.syllables }
   if (opt['read-only'] && tool !== 'svs_sing') {
     const [group, action] = parseTokens(tokenize(String(input.command ?? ''))).positional
-    const readable = group === 'help' || group === 'caps' || (group === 'song' && action === 'list') ||
+    const readable = group === 'help' || group === 'caps' ||
+      (group === 'song' && (action === 'list' || action === 'brief')) ||
       (['song', 'lyrics', 'notes'].includes(group) && action === 'show')
     if (tool !== 'svs' || !readable) throw Error('Read-only library; enable allow_writes to edit')
   }
