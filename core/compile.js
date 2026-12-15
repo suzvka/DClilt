@@ -150,7 +150,7 @@ export function compileScore(notes, {
     const end = note.start + note.dur
     const onset = next === undefined ? end : next.start
     if (onset <= note.start + SAME_INSTANT) {
-      throw new Error(`notes ${number} and ${number + 1} both start at beat ${note.start} (${note.pitch} and ${next.pitch}); a singing line takes one note at a time. Drop or shift one of them with svs_edit, then sing the variant.`)
+      throw new Error(`notes ${number} and ${number + 1} both start at beat ${note.start} (${note.pitch} and ${next.pitch}); a singing line takes one note at a time. Drop or shift one of them before singing again.`)
     }
     const overlap = round(end - onset)
     if (overlap >= OVERLAP_WARN_BEATS) {

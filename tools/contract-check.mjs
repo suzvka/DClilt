@@ -111,16 +111,28 @@ contract(byName.svs, await run(`lyrics show ${song.id} --lines 1 --json`))
 contract(byName.svs, await run(`notes show ${song.id} --lines 1`))
 contract(byName.svs, await run(`lyrics update ${song.id}`, '# START_UPDATE 1\n啦啦啦啦\n# END_UPDATE'))
 contract(byName.svs_edit, await byName.svs_edit.execute({ songId: song.id, ops: [{ kind: 'transpose', range: 'all', semitones: 2 }], name: 'high' }, {}))
-contract(byName.svs_sing, await byName.svs_sing.execute({ songId: song.id, syllables: song.notes.map(() => 'la').join(' ') }, { signal }))
+// The stored lyrics written above are what svs_sing sings from.
+contract(byName.svs_sing, await byName.svs_sing.execute({ songId: song.id }, { signal }))
+contract(byName.svs_sing_score, await byName.svs_sing_score.execute({
+  notes: [
+    { midi: 60, start: 0, dur: 1, syllable: '啦' },
+    { midi: 62, start: 1, dur: 1, syllable: 'la' },
+    { midi: 64, start: 3, dur: 1, syllable: 'SP' },
+  ],
+  bpm: 120,
+  name: 'Contract Score',
+}, { signal }))
 
-// The other two branches of the svs_sing union, which the happy path cannot reach.
-for (const shape of [
-  { status: 'pending', jobId: 'j1', etaSeconds: 12, hint: 'still rendering' },
-  { status: 'pending', jobId: 'j2' },
-  { status: 'failed', error: 'the synth service answered 500' },
-]) {
-  const violations = validateJsonSchemaValue(byName.svs_sing.output.schema, shape, '')
-  assert.deepEqual(violations, [], `svs_sing ${shape.status} shape violates its schema: ${violations.join('; ')}`)
+// The other two branches of the render unions, which the happy path cannot reach.
+for (const tool of [byName.svs_sing, byName.svs_sing_score]) {
+  for (const shape of [
+    { status: 'pending', jobId: 'j1', etaSeconds: 12, hint: 'still rendering' },
+    { status: 'pending', jobId: 'j2' },
+    { status: 'failed', error: 'the synth service answered 500' },
+  ]) {
+    const violations = validateJsonSchemaValue(tool.output.schema, shape, '')
+    assert.deepEqual(violations, [], `${tool.name} ${shape.status} shape violates its schema: ${violations.join('; ')}`)
+  }
 }
 
 // A route round trip, so the panel path is covered too.

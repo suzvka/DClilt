@@ -115,7 +115,8 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 | 工具 | 作用 |
 |---|---|
 | `svs` | 曲库命令行：`song list/show`、`lyrics show`、`notes show`、`annotations show`、`caps`、`help`；写入模式下还有改名、简介、复制、删除、注释增删改 |
-| `svs_sing` | 演唱歌曲或变体，必须带 `lines`（每行一项，每行一个音符一个拼音音节），阻塞等待合成，并把音频直接发进当前会话 |
+| `svs_sing` | 演唱歌曲或变体，音节取曲库存储的歌词（汉字自动转无声调拼音），可选 `lines` 逐行覆盖；阻塞等待合成，并把音频直接发进当前会话 |
+| `svs_sing_score` | 直接给一份乐谱（音符+音节）演唱，不经过曲库；同样阻塞等待并发音频到当前会话 |
 | `svs_edit` | 按行区间创建变体（变调、移位、删音、改词）；仅在 `allow_writes=true` 时注册 |
 
 示例对话：
@@ -130,14 +131,16 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 
 把副歌降两个半音再唱一遍
 → svs_edit songId=sq_1a2b3c ops=[{"kind":"transpose","range":"p5..p8","semitones":-2}]
-→ svs_sing songId=sq_1a2b3c variantId=v1 range=p5..p8 lines=[{"line":5,"syllables":"wan feng qing qing chui guo …"}]
+→ svs_sing songId=sq_1a2b3c variantId=v1 range=p5..p8
 ```
 
-`svs_sing` 按行提交歌词：`lines` 每项对应一行，`syllables` 里每个音符一个无声调拼音音节、空格分隔，休止写
-`SP`、呼吸写 `AP`。先 `svs lyrics show` 拿到每行的行号和音符数；唱变体时要加 `--variant v1`，因为变体的编辑
-可能重新分行，行号与音符数会和原曲不同。合成服务只按这串音节发音，不会自己把汉字转成读音，所以多音字要在
-这里写对。音节数量不符、或序列里出现汉字，都会被直接拒绝。可选的 `breatheAfter` 用一个音符编号列表指定
-换气位置，该音符之后至少要有 0.15 秒空白。
+`svs_sing` 默认直接唱曲库存储的歌词：每个音符唱自己的音节，汉字由核心转成无声调拼音（按词级上下文消歧，
+多音字会在结果的 `warning` 里报告取了哪个读音）。读音不对时用 `lines` 逐行覆盖：每项对应一行，`syllables` 里
+每个音符一个音节、空格分隔，休止写 `SP`、呼吸写 `AP`，这里写的拼音原样送达。先 `svs lyrics show` 拿到每行的
+行号和音符数；唱变体时要加 `--variant v1`，因为变体的编辑可能重新分行，行号与音符数会和原曲不同。音节数量
+不符、或一个 token 写了多个音节，都会被直接拒绝。可选的 `breatheAfter` 用一个音符编号列表指定换气位置，该
+音符之后至少要有 0.15 秒空白。`svs_sing_score` 则直接收 `notes`（每音符一项 `{midi, start, dur, syllable}`）
+和 `bpm`，音节规则相同，什么都不写进曲库。
 
 ## 发送行为
 

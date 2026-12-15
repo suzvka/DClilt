@@ -26,7 +26,8 @@ const svs = createSvs({
 })
 
 for (const tool of svs.tools) myBase.registerTool(tool)   // name/description/JSON-Schema/execute/render
-await svs.invoke('svs_sing', { songId, lines: [{ line: 1, syllables: 'wan feng qing qing chui guo' }] }, { signal })  // or call the catalog directly
+await svs.invoke('svs_sing', { songId }, { signal })        // sings the stored lyrics of a library song
+await svs.invoke('svs_sing_score', { notes, bpm: 120 }, { signal })  // sings a score given in full
 
 // A panel (or a CLI) edits the document through the same function:
 editSong(id, { expectedUpdatedAt, breaks, syllableEdits, title, intro, annotations })
@@ -48,7 +49,8 @@ the model discovers operations instead of matching schemas.
 |---|---|
 | `svs` | the song library: list / show / rename / intro / copy / breaks / delete, lyrics and notes by line, line annotations |
 | `svs_edit` | build a variant from operations over line ranges |
-| `svs_sing` | render a song or variant from pinyin syllables, one entry per line — **waits for a real singing protocol** |
+| `svs_sing` | render a song or variant from its stored lyrics (hanzi → pinyin included), with an optional per-line syllable override |
+| `svs_sing_score` | render a score given directly as notes + syllables — no song id, nothing stored |
 
 ```
 svs caps
@@ -103,10 +105,10 @@ svs song list --json
 svs lyrics update sq_1a2b3c < patch.txt
 ```
 
-### `svs_sing` is a job, not a call
+### A render is a job, not a call
 
-Rendering takes seconds to minutes, which is longer than a pleasant tool call. The tool therefore starts a job,
-waits a bounded time, and reports one of three states:
+Rendering takes seconds to minutes, which is longer than a pleasant tool call. Both render tools therefore start a
+job, wait a bounded time, and report one of three states:
 
 ```js
 { status: 'ready',   title, notes, seconds, provider, rests?, breaths?, warning?, url? , file? }
@@ -114,12 +116,14 @@ waits a bounded time, and reports one of three states:
 { status: 'failed',  error }
 ```
 
-**Pronunciation is an input, never a guess.** `svs_sing` takes `lines`: one entry per line of the sung range,
-`{ line: 3, syllables: "wan feng chuan guo" }`, with one pinyin syllable per note of that line. Those tokens go out
-verbatim as `notes[].lyric`; a hanzi anywhere in them is refused, because the service's own dictionary would decide
-the reading. `svs lyrics show` prints each line's note count (and `--variant` reads the lines as a variant sings
-them), so translate the text yourself — the stored lyric lines stay display text. The whole sequence in one string
-is still accepted when a caller already has it.
+**The provider never guesses a reading; the core converts once.** `svs_sing` sings the syllables stored with the
+song's notes, and `svs_sing_score` sings the syllables given per note. Either way the tokens pass through one
+conversion step ([core/g2p.js](core/g2p.js)) before the request is built: a han character becomes toneless pinyin
+there — in the core, with word context ("银行" is yin hang) — and the service still receives every token verbatim,
+which is what keeps its own dictionary out of the pronunciation. Pinyin as written passes through untouched, so a
+wrong reading is fixed by writing that note's syllable as pinyin (`svs lyrics update`, the panel's lyric cells, or a
+per-line override). A polyphonic character is not guessed at silently: the render's `warning` says which characters
+were read from context and which reading each got.
 
 **Silence is kept, and lines are sung one at a time.** The silence between two notes is nothing to write. Before
 a request leaves, it is compiled ([core/compile.js](core/compile.js)): silence inside a line becomes an explicit
@@ -127,7 +131,7 @@ a request leaves, it is compiled ([core/compile.js](core/compile.js)): silence i
 phrase is sent to the service on its own and the answers are laid on the score's timeline
 ([core/timeline.js](core/timeline.js)), so the silence between two lines, an interlude of any length, is written
 locally and never has to be sung. Write `SP` only to silence one note of the song, and `AP` to make one note a
-breath; `svs_sing` also takes `breatheAfter`, note numbers to breathe after in the silence that follows them.
+breath; both render tools also take `breatheAfter`, note numbers to breathe after in the silence that follows them.
 Two notes that start at the same beat are refused, because a singing line takes one note at a time. The service
 needs a little silence at both ends of a request — without it the first note is squeezed at the front and the last
 one cut at the back — so the rendered audio keeps a 0.3 s lead before the score's beat 0 and a 0.3 s tail after
@@ -137,12 +141,13 @@ Three rules make that safe:
 
 - **The job owns its own `AbortSignal`.** A tool timeout, a user interrupt or a cancelled wait ends the *wait*
   only; the render keeps going. `core/jobs.js` is the only place that decides this.
-- **One key, one job.** The same (song, variant, range, voice, provider, syllable sequence) returns the first job
-  instead of paying for a second render, so a retrying model is harmless. A finished job stays reusable for ten
+- **One key, one job.** The key is a content hash of the request (provider, notes, syllables, tempo, voice), so a
+  retry of the same render returns the first job instead of paying for a second one — and a library song and a
+  directly given score share jobs freely when their requests coincide. A finished job stays reusable for ten
   minutes.
-- **A pending answer is collectable.** `svs_sing { jobId }` returns the result whenever the base comes back.
-  Bases with a push channel can do better: the adapter may pass `context.onSettled`, and the dsh adapter turns
-  that into `agent.steer(...)`, which wakes an idle conversation with the audio.
+- **A pending answer is collectable.** Either render tool with `{ jobId }` returns the result whenever the base
+  comes back. Bases with a push channel can do better: the adapter may pass `context.onSettled`, and the dsh adapter
+  turns that into `agent.steer(...)`, which wakes an idle conversation with the audio.
 
 ## The three extension seams
 
@@ -239,19 +244,20 @@ Annotations are hints the model reads before singing:
 → svs lyrics show sq_1a2b3c
 ```
 
-Singing and variants use the DCsynth v1 score synthesis API. Configure a voicebank and paste the Bearer credential in **合成服务设置**. The credential is a core setting (`core/settings.js`): the panel is one editor, `svs config set dcsynthToken --stdin` is another, and both validate and write the same file. It is saved only in the local dsh-svs config file; public config responses report `dcsynthTokenConfigured` and never return the value. Every note must have a lyric, and every `svs_sing` call must carry one pinyin syllable per note in `syllables`; use `SP` for rests and `AP` for breaths. An environment variable named by `synthKeyEnv` (default `DCSYNTH_API_TOKEN`) remains available as a server-side fallback.
+Singing and variants use the DCsynth v1 score synthesis API. Configure a voicebank and paste the Bearer credential in **合成服务设置**. The credential is a core setting (`core/settings.js`): the panel is one editor, `svs config set dcsynthToken --stdin` is another, and both validate and write the same file. It is saved only in the local dsh-svs config file; public config responses report `dcsynthTokenConfigured` and never return the value. Every note must have a lyric; a render takes the stored syllables as they are (han characters are converted to pinyin in the core) and `SP`/`AP` silence a note or turn it into a breath. An environment variable named by `synthKeyEnv` (default `DCSYNTH_API_TOKEN`) remains available as a server-side fallback.
 
 ```
 把第二段副歌降两个半音再唱一遍
 → svs_edit  [{ kind: 'transpose', range: 'p5..p8', semitones: -2 }] → v3
-→ svs_sing  { songId: 'sq_1a2b3c', variantId: 'v3', range: 'p5..p8', lines: [{ line: 5, syllables: 'wan feng …' }] } → audio URL, or a jobId to collect
+→ svs_sing  { songId: 'sq_1a2b3c', variantId: 'v3', range: 'p5..p8' } → audio URL, or a jobId to collect
 ```
 
 ## AstrBot (blocking)
 
 `adapters/astrbot/` packages the same router as an AstrBot 4.29+ plugin. It registers `svs`
-(read-only by default) and `svs_sing`, which waits for a real render and sends the audio into the
-calling conversation; `allow_writes` adds `svs_edit`. It also serves the shared panel as a WebUI page
+(read-only by default) and the two render tools `svs_sing` and `svs_sing_score`, which wait for a
+real render and send the audio into the calling conversation; `allow_writes` adds `svs_edit`. It
+also serves the shared panel as a WebUI page
 (**SVS 曲库**): two plugin Web APIs call `bin/svs-api.mjs` for list/edit/import and synth settings,
 with writes tied to the logged-in WebUI user. It needs Node.js 22.19+ on the AstrBot host and its
 own persistent `data_dir` — do not point it at a library a running DSH instance is writing.
@@ -273,8 +279,9 @@ node vendor/bin/svs.mjs --data-dir /AstrBot/data/svs song list --json
 ```
 
 Every note needs a lyric; fill lines with `lyrics update` on stdin, move line breaks with
-`song breaks <id> 5,9`, or do both in the DSH panel. `svs_sing` additionally takes `lines` (one pinyin token per
-note, one entry per line) because the service never converts characters — see the pronunciation rule above.
+`song breaks <id> 5,9`, or do both in the DSH panel. A render takes the stored syllables as they are (han
+characters are converted to pinyin in the core); `svs_sing` also accepts `lines` to override them per line, and
+`svs_sing_score` sings a score given directly as notes + syllables.
 Blocking calls never return pending: `--wait` is a total deadline in milliseconds, and a miss is a failed result,
 not a `jobId`. See [installation, configuration and caveats](adapters/astrbot/README.md).
 
@@ -315,10 +322,12 @@ to upload again. Library records are migrated on read: version 1 (0-based lines,
   (`core/editing.js`: breaks, `syllableEdits`, title, intro) and `song breaks` exposes the break part from any
   base; the DSH page is the renderer, not the owner of the rule.
 - **MIDI is the only importer.** MusicXML/USTX/SVP are the next registrations, not core changes.
-- **Lyrics are display text; singing takes a pronunciation.** Lyric editing keeps one token per note and refuses
-  a count mismatch, but `svs_sing` never reuses those characters as pronunciation: it requires an explicit pinyin
-  syllable per note. There is no automatic G2P anywhere, by design — a polyphonic character is resolved by whoever
-  writes the sequence, not by the service dictionary.
+- **Hanzi become pinyin in the core, with word context and a warning.** The service never resolves characters
+  itself: `core/g2p.js` converts a single-hanzi token to toneless pinyin (word context picks the reading, "银行" is
+  yin hang), and a polyphonic character is reported in the render's `warning` instead of being resolved silently.
+  When the chosen reading is wrong, write that note's syllable as pinyin — the stored lyric, or `svs_sing`'s
+  per-line override — and it passes through verbatim. Punctuation or any token that is not exactly one syllable is
+  refused, because one note sings one syllable.
 - **DCsynth is the production synth provider.** It requires a valid `DCSYNTH_API_TOKEN`, an authorized voicebank,
   and a reachable inference backend. Every note needs a lyric, and every silence between notes is sent as an
   explicit `SP` rest.

@@ -181,11 +181,14 @@ async def check(folder, port):
         f'/{PLUGIN_NAME}/rpc', f'/{PLUGIN_NAME}/analyze'], service.routes
     ctx = SimpleNamespace(context=SimpleNamespace(event=SimpleNamespace(unified_msg_origin='test:group:42')))
     sing = tools['svs_sing']
-    assert set(tools) == {'svs', 'svs_sing'}, tools
+    assert set(tools) == {'svs', 'svs_sing', 'svs_sing_score'}, tools
     assert 'jobId' not in sing.parameters['properties']
+    assert 'jobId' not in tools['svs_sing_score'].parameters['properties']
     assert 'lines' in sing.parameters['properties'], sing.parameters
-    assert sing.parameters['required'] == ['songId', 'lines']
+    assert sing.parameters['required'] == ['songId']
+    assert tools['svs_sing_score'].parameters['required'] == ['notes', 'bpm']
     assert sing.execution_timeout >= 5 and tools['svs'].execution_timeout == 60
+    assert tools['svs_sing_score'].execution_timeout == sing.execution_timeout
     assert song in await tools['svs'].call(ctx, command='song list')
     assert 'Read-only' in await tools['svs'].call(ctx, command=f'song delete {song} --yes')
 
@@ -198,23 +201,23 @@ async def check(folder, port):
 
     # Delivery permission and platform refusal are reported without raising.
     ctx.context.send_to_user = False
-    assert '禁止发送语音' in await sing.call(ctx, songId=song, syllables='la la')
+    assert '禁止发送语音' in await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}])
     ctx.context.send_to_user = True
     service.send_message = AsyncMock(return_value=False)
-    assert '未接受发送' in await sing.call(ctx, songId=song, syllables='la la')
+    assert '未接受发送' in await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}])
 
     # Files outside <data_dir>/media are refused even if the router reports them.
     outside = folder / 'outside.wav'
     outside.write_bytes(b'RIFF0000WAVE')
     guarded = load(folder)(host({}), {'data_dir': str(home), 'wait_ms': 5000})
     guarded.run = AsyncMock(return_value={'status': 'ready', 'title': 'x', 'file': str(outside)})
-    assert '无效的音频路径' in await guarded.invoke('svs_sing', {'songId': song, 'syllables': 'la la'}, ctx.context)
+    assert '无效的音频路径' in await guarded.invoke('svs_sing', {'songId': song}, ctx.context)
     await guarded.terminate()
 
     # A render that misses the deadline is a failed result, and the child is gone.
     attempts = service.send_message.await_count
     bot.wait = 30
-    result = await sing.call(ctx, songId=song, syllables='la la')
+    result = await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}])
     assert 'timed out' in result, result
     assert service.send_message.await_count == attempts and not bot.active
     await bot.terminate()
@@ -225,7 +228,7 @@ async def check(folder, port):
     old = load(folder, legacy=True)(old_service, {'data_dir': str(home), 'wait_ms': 5000})
     assert [r.route for r in old_service.routes] == [
         f'/{PLUGIN_NAME}/rpc', f'/{PLUGIN_NAME}/analyze'], old_service.routes
-    assert set(old_tools) == {'svs', 'svs_sing'}
+    assert set(old_tools) == {'svs', 'svs_sing', 'svs_sing_score'}
     await old.terminate()
     default_tools = {}
     default = load(folder)(host(default_tools), {'wait_ms': 5000})
@@ -235,7 +238,7 @@ async def check(folder, port):
     # allow_writes adds the edit tool and unlocks the library.
     write_tools = {}
     writer = load(folder)(host(write_tools), {'data_dir': str(home), 'allow_writes': True, 'wait_ms': 5000})
-    assert set(write_tools) == {'svs', 'svs_edit', 'svs_sing'}, write_tools
+    assert set(write_tools) == {'svs', 'svs_edit', 'svs_sing', 'svs_sing_score'}, write_tools
     edit = await write_tools['svs_edit'].call(ctx, songId=song, ops=[{'kind': 'transpose', 'range': 'p1', 'semitones': 1}])
     assert json.loads(edit)['variantId'] == 'v1', edit
     await writer.terminate()
@@ -345,7 +348,7 @@ async def main():
         allowed = {'string', 'text', 'int', 'float', 'bool', 'list', 'file', 'object', 'template_list', 'dict'}
         assert all(item['type'] in allowed and item.get('description') for item in schema.values()), schema
         catalog = json.loads(archive.read('catalog.json'))
-        assert [tool['name'] for tool in catalog] == ['svs', 'svs_edit', 'svs_sing'], catalog
+        assert [tool['name'] for tool in catalog] == ['svs', 'svs_edit', 'svs_sing', 'svs_sing_score'], catalog
         assert all({'name', 'description', 'parameters'} <= set(tool) for tool in catalog)
         panel = archive.read('views/library/svs-panel.js').decode('utf-8')
         assert "customElements.define('svs-panel'" in panel

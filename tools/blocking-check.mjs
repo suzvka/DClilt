@@ -26,10 +26,29 @@ const config = run(['config', 'set', 'dcsynthToken', '--stdin'], 'test-value')
 assert.ok(config.dcsynthTokenConfigured && !config.dcsynthToken)
 run(['config', 'set', 'enableMockSynth', 'true'])
 run(['config', 'set', 'synthProvider', 'mock'])
+// The imported song has no stored lyric yet, so a render names the note.
+assert.match(run(['tool', 'svs_sing'], JSON.stringify({ songId: song.id, variantId: 'v1' }), true), /no stored lyric/)
+// A per-line override still sings without one.
 const ready = run(['tool', 'svs_sing'], JSON.stringify({ songId: song.id, variantId: 'v1', lines: [{ line: 1, syllables: 'la la' }] }))
 assert.equal(ready.status, 'ready')
 assert.equal(readFileSync(ready.file).toString('ascii', 0, 4), 'RIFF')
-assert.match(run(['tool', 'svs_sing'], JSON.stringify({ songId: song.id, variantId: 'v1' }), true), /needs "lines"/)
-const sung = run(['sing', song.id, '--variant', 'v1', '--syllables', 'la la'])
+// With stored lyrics, the blocking verbs need no syllables at all.
+run(['tool', 'svs'], JSON.stringify({
+  command: `lyrics update ${song.id}`,
+  input: '# START_UPDATE 1\nla\n# END_UPDATE\n# START_UPDATE 2\nha\n# END_UPDATE',
+}))
+const sung = run(['sing', song.id, '--variant', 'v1'])
 assert.equal(sung.status, 'ready')
+// A directly given score renders through the same blocking path…
+const score = run(['tool', 'svs_sing_score'], JSON.stringify({
+  notes: [{ midi: 60, start: 0, dur: 1, syllable: '晚' }, { midi: 62, start: 1, dur: 1, syllable: '风' }],
+  bpm: 120, name: 'Blocking',
+}))
+assert.equal(score.status, 'ready')
+assert.equal(score.title, 'Blocking')
+// …and both render tools are allowed in read-only mode: they write nothing.
+const readOnly = run(['tool', 'svs_sing_score', '--read-only'], JSON.stringify({
+  notes: [{ midi: 60, start: 0, dur: 1, syllable: 'la' }], bpm: 120,
+}))
+assert.equal(readOnly.status, 'ready')
 console.log('Blocking CLI smoke tests passed')

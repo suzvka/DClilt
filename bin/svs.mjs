@@ -38,7 +38,7 @@ async function execute(svs, [verb, ...args]) {
   if (verb === 'config') return config(args.filter(x => x !== '--json'))
   const { values: opt, positionals: [id, ...extra] } = parseArgs({ args, allowPositionals: true, options: {
     'read-only': { type: 'boolean' }, json: { type: 'boolean' }, 'dry-run': { type: 'boolean' },
-    ...Object.fromEntries('candidate title transpose breaks range voice variant wait ops name args syllables'.split(' ').map(k => [k, { type: 'string' }]))
+    ...Object.fromEntries('candidate title transpose breaks range voice variant wait ops name args'.split(' ').map(k => [k, { type: 'string' }]))
   } })
   if (!id || extra.length) throw Error('Expected one file, song id or tool name')
   if (verb === 'import') {
@@ -57,8 +57,8 @@ async function execute(svs, [verb, ...args]) {
   const tool = verb === 'tool' ? id : 'svs_' + verb
   const input = verb === 'tool' ? JSON.parse(opt.args ?? await stdin()) : verb === 'edit'
     ? { songId: id, ops: JSON.parse(opt.ops ?? await stdin()), name: opt.name }
-    : { songId: id, variantId: opt.variant, range: opt.range, voice: opt.voice, syllables: opt.syllables }
-  if (opt['read-only'] && tool !== 'svs_sing') {
+    : { songId: id, variantId: opt.variant, range: opt.range, voice: opt.voice }
+  if (opt['read-only'] && tool !== 'svs_sing' && tool !== 'svs_sing_score') {
     const [group, action] = parseTokens(tokenize(String(input.command ?? ''))).positional
     const readable = group === 'help' || group === 'caps' || (group === 'song' && action === 'list') ||
       (['song', 'lyrics', 'notes'].includes(group) && action === 'show')
@@ -89,7 +89,7 @@ try {
   } else {
     const input = argv.includes('update') ? await stdin() : undefined
     console.log(runArgv(argv, input, { service: svs.service }).output)
-    if (!argv.length || argv[0] === 'help') console.log('Local only: [--data-dir DIR] import FILE --dry-run | import FILE --candidate ID | config get/set/unset | edit ID --ops JSON | sing ID --syllables "wan feng ..." [--wait MS] | tool NAME --args JSON')
+    if (!argv.length || argv[0] === 'help') console.log('Local only: [--data-dir DIR] import FILE --dry-run | import FILE --candidate ID | config get/set/unset | edit ID --ops JSON | sing ID [--variant ID] [--range p1..p2] [--wait MS] | tool NAME --args JSON')
   }
 } catch (error) {
   console.error('svs: ' + error.message)

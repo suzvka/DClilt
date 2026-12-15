@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / 'adapters' / 'astrbot'
+PINYIN = ROOT / 'node_modules' / 'pinyin-pro'
 OUT = ROOT / 'astrbot_plugin_svs.zip'
 FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 PLUGIN_FILES = ['main.py', 'metadata.yaml', '_conf_schema.json', 'README.md']
@@ -26,12 +27,13 @@ def main():
         catalog = subprocess.check_output(['node', ROOT / 'bin/svs.mjs', '--data-dir', tmp, 'catalog'])
     tools = json.loads(catalog)
     names = {tool['name'] for tool in tools}
-    if names != {'svs', 'svs_edit', 'svs_sing'}:
+    if names != {'svs', 'svs_edit', 'svs_sing', 'svs_sing_score'}:
         raise SystemExit(f'Unexpected catalog: {sorted(names)}')
-    if 'jobId' not in next(tool for tool in tools if tool['name'] == 'svs_sing')['parameters']['properties']:
-        raise SystemExit('catalog is missing the svs_sing jobId field')
-    if 'lines' not in next(tool for tool in tools if tool['name'] == 'svs_sing')['parameters']['properties']:
-        raise SystemExit('catalog is missing the svs_sing lines field')
+    for name, fields in [('svs_sing', ('jobId', 'lines')), ('svs_sing_score', ('jobId', 'notes'))]:
+        spec = next(tool for tool in tools if tool['name'] == name)
+        for field in fields:
+            if field not in spec['parameters']['properties']:
+                raise SystemExit(f'catalog is missing the {name} {field} field')
 
     entries = []
     for name in PLUGIN_FILES:
@@ -40,6 +42,18 @@ def main():
     for path in [*sorted((ROOT / 'bin').glob('*.mjs')), *sorted((ROOT / 'core').rglob('*.js'))]:
         entries.append(entry('vendor/' + path.relative_to(ROOT).as_posix(), path.read_bytes()))
     entries.append(entry('vendor/package.json', b'{"type":"module","license":"MIT"}'))
+    # The core converts hanzi to pinyin through pinyin-pro; the vendor tree has
+    # no node_modules of its own, so the package travels with it. Only the
+    # runtime files go in: types/ and the README are documentation.
+    if not (PINYIN / 'dist').is_dir():
+        raise SystemExit('node_modules/pinyin-pro is missing; run npm install first')
+    for path in sorted(PINYIN.rglob('*')):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(PINYIN).as_posix()
+        if rel.startswith('types/') or rel.endswith('.md'):
+            continue
+        entries.append(entry('vendor/node_modules/pinyin-pro/' + rel, path.read_bytes()))
     for path in sorted((PLUGIN / 'views').rglob('*')):
         if path.is_file():
             entries.append(entry(path.relative_to(PLUGIN).as_posix(), path.read_bytes()))

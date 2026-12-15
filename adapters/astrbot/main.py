@@ -94,7 +94,8 @@ class SingingPlugin(Star):
     """Expose the shared `svs` command router as blocking AstrBot tools.
 
     A call starts one Node process with the plugin's library, waits for it and
-    (for `svs_sing`) sends the produced audio into the calling conversation.
+    (for the render tools) sends the produced audio into the calling
+    conversation.
     """
 
     def __init__(self, context, config=None):
@@ -121,19 +122,30 @@ class SingingPlugin(Star):
                 # Blocking mode has no job to collect: the call itself waits and
                 # delivers the audio, so a model must not retry or poll.
                 spec['parameters']['properties'].pop('jobId', None)
-                spec['parameters']['required'] = ['songId', 'lines']
+                spec['parameters']['required'] = ['songId']
                 spec['parameters']['properties']['songId']['description'] = 'Song id from song list'
                 spec['description'] = (
-                    '演唱曲库中的歌曲或变体，按行提交歌词：lines 为每行一项 {"line": 2, "syllables": "wan feng chuan guo"}，'
-                    '每行一个无声调拼音音节对一个音符（休止写 SP、呼吸写 AP），数量必须与该行音符数一致，'
+                    '演唱曲库中的歌曲或变体，音节取曲库存储的歌词（汉字自动转无声调拼音）。'
+                    '可选 lines 逐行覆盖音节：{"line": 2, "syllables": "wan feng chuan guo"}，'
+                    '每行一个音节对一个音符（休止写 SP、呼吸写 AP），数量必须与该行音符数一致，'
                     '行号与音符数用 svs lyrics show 查询。可选 breatheAfter 为换气位置（音符编号，其后至少 0.15 秒空白）。'
+                    '等待合成结束并自动把音频发送到当前会话，成功后不要重复调用。'
+                )
+            elif name == 'svs_sing_score':
+                spec['parameters']['properties'].pop('jobId', None)
+                spec['parameters']['required'] = ['notes', 'bpm']
+                spec['description'] = (
+                    '直接给一份乐谱演唱，不经过曲库：notes 为每音符一项 '
+                    '{"midi": 60, "start": 0, "dur": 1, "syllable": "la"}（拍为单位），bpm 为速度；'
+                    '每音符一个音节（汉字自动转无声调拼音，休止写 SP、呼吸写 AP），音符间静音留在拍位空档里。'
+                    '可选 breatheAfter 为换气位置（音符编号，其后至少 0.15 秒空白）。'
                     '等待合成结束并自动把音频发送到当前会话，成功后不要重复调用。'
                 )
             elif name == 'svs' and not self.writes:
                 spec['description'] = '只读曲库：song list, song show ID, lyrics show ID, notes show ID, caps。'
             if name == 'svs_edit' and not self.writes:
                 continue
-            timeout = self.wait / 1000 + 15 if name == 'svs_sing' else 60
+            timeout = self.wait / 1000 + 15 if name in ('svs_sing', 'svs_sing_score') else 60
             tools.append(SvsTool(name=name, description=spec['description'],
                                  parameters=spec['parameters'], plugin=self,
                                  execution_timeout=timeout))
@@ -159,7 +171,7 @@ class SingingPlugin(Star):
         if self.closed:
             raise RuntimeError('插件已关闭')
         cmd = [self.node, str(CLI), '--data-dir', str(self.home), 'tool', name]
-        if name == 'svs_sing':
+        if name in ('svs_sing', 'svs_sing_score'):
             cmd += ['--wait', str(self.wait)]
         elif not self.writes:
             cmd.append('--read-only')
@@ -308,7 +320,7 @@ class SingingPlugin(Star):
         try:
             if name not in self.names:
                 return 'SVS: 未知工具。'
-            if name == 'svs_sing':
+            if name in ('svs_sing', 'svs_sing_score'):
                 if not getattr(agent, 'send_to_user', True):
                     return '当前会话禁止发送语音。'
                 data = await self.run(name, args)

@@ -15,6 +15,7 @@
 
 import { assertNotes } from './contracts.js'
 import { compileScore, MAX_RENDERED_REST_SECONDS } from './compile.js'
+import { hasHanzi, isSingleHanzi, toPinyinTokens } from './g2p.js'
 
 /** Bumped whenever normalization output changes, so stored songs can be re-derived. */
 export const PIPELINE_VERSION = 2
@@ -391,22 +392,84 @@ export function applyOps(service, song, ops) {
   return { notes, lines, changed: { notes: notes.length, lines: lines.length, operations: ops.length } }
 }
 
-/** A hanzi must never reach the synth provider: the service would re-run its dictionary. */
-const HANZI = /[\u3400-\u9fff\uf900-\ufaff]/
+/**
+ * Build the in-memory score for a directly given note and syllable sequence.
+ *
+ * This is the library-free path: no source file, no stored record, no line
+ * choice — the caller *is* the score. Notes are validated exactly as an
+ * imported materialization is (`assertNotes`, with `pitch` derived from `midi`
+ * first), lines are proposed at the same silence gap the importer uses, and
+ * the "song" that comes back holds only what `singPayload` reads. Notes may be
+ * given in any order; they are sung, numbered and broken into lines in beat
+ * order.
+ *
+ * @param {{ notes: { midi: number, start: number, dur: number, syllable: string }[], bpm: number, meter?: [number, number] }} input
+ * @returns {{ song: object, notes: SongNote[], lines: object[] }}
+ * @throws {Error} Naming the note or field that does not fit.
+ */
+export function buildRawScore({ notes, bpm, meter } = {}) {
+  if (!Array.isArray(notes) || notes.length === 0) {
+    throw new Error('notes must be a non-empty array of { midi, start, dur, syllable }, one entry per note')
+  }
+  const tempo = Number(bpm)
+  if (!Number.isFinite(tempo) || tempo <= 0) {
+    throw new Error(`bpm must be a positive number of beats per minute (got ${JSON.stringify(bpm)})`)
+  }
+  const normalized = notes.map((entry, index) => {
+    const where = `note ${index + 1}`
+    if (entry === null || typeof entry !== 'object') {
+      throw new Error(`${where} must be an object like { midi: 60, start: 0, dur: 1, syllable: "la" }`)
+    }
+    const midi = Number(entry.midi)
+    const start = Number(entry.start)
+    const dur = Number(entry.dur)
+    if (!Number.isFinite(midi)) throw new Error(`${where} needs a numeric midi note number`)
+    if (!Number.isFinite(start)) throw new Error(`${where} needs a start in beats`)
+    if (!Number.isFinite(dur) || dur <= 0) throw new Error(`${where} needs a positive dur in beats`)
+    const syllable = typeof entry.syllable === 'string' ? entry.syllable.trim() : ''
+    if (syllable === '') {
+      throw new Error(`${where} needs a syllable; one token per note (SP silences it, AP turns it into a breath)`)
+    }
+    return { midi, start: round(start), dur: round(dur), syllable, pitch: pitchNameOf(midi) }
+  })
+  normalized.sort((a, b) => a.start - b.start)
+  assertNotes(normalized, 'the given score')
+  return {
+    song: { bpm: Math.max(1, Math.round(tempo)), meter: normalizeMeter(meter) },
+    notes: normalized,
+    lines: segmentLines(normalized, 1.5),
+  }
+}
+
+/**
+ * @param {unknown} meter
+ * @returns {[number, number]}
+ * @throws {Error} When the meter is not two whole numbers.
+ */
+function normalizeMeter(meter) {
+  const bad = () => new Error(`meter must be two whole numbers, like [4, 4] (got ${JSON.stringify(meter)})`)
+  if (meter === undefined || meter === null) return [4, 4]
+  if (!Array.isArray(meter) || meter.length !== 2) throw bad()
+  const [beats, beat] = meter.map(Number)
+  if (!Number.isInteger(beats) || beats < 1 || !Number.isInteger(beat) || beat < 1) throw bad()
+  return [beats, beat]
+}
 
 /**
  * Project a song into a synth request.
  *
- * The pronunciation is an **input**, not something the provider may guess: the
- * caller supplies the syllables and those exact tokens are what the provider
- * sends. A hanzi token is refused here, because the SVS API resolves hanzi
- * through its own dictionary — which is exactly the polyphonic-character
- * ambiguity this argument exists to remove.
+ * The syllables are resolved in one of two ways and both end in the same
+ * place: `options.lyrics` gives its own syllable per note of the sung range,
+ * one entry per line; without it, every note sings the syllable it already
+ * carries — the stored lyrics of a learned song, or the notes of a directly
+ * given score. A note with no syllable is refused, naming the line.
  *
- * Lyrics arrive one line at a time (`options.lyrics`). A line is the unit the
- * caller reads and a human can check: `svs lyrics show` prints each line's note
- * count, and a mismatch names the line that does not fit. `options.syllables`
- * takes the whole sequence at once, for a caller that already has it.
+ * Whatever the source, the tokens then pass through `toPinyinTokens`: a han
+ * character is converted to toneless pinyin here, in the core. The provider
+ * still receives every token verbatim — that is what keeps its own dictionary
+ * out of the pronunciation and the polyphonic-character ambiguity with it. A
+ * token that is not exactly one syllable is refused, because one note sings
+ * one syllable.
  *
  * The request is then compiled (`compileScore`): silence between the notes of
  * the range becomes explicit `SP` rests, a line boundary that falls in silence
@@ -417,18 +480,20 @@ const HANZI = /[\u3400-\u9fff\uf900-\ufaff]/
  * @param {object} song
  * @param {SongNote[]} notes
  * @param {object[]} lines Stored line bounds.
- * @param {{ range?: string, lyrics?: { line: number, syllables: string }[], syllables?: string, breatheAfter?: number[], voice?: string }} options
+ * @param {{ range?: string, lyrics?: { line: number, syllables: string }[], breatheAfter?: number[], voice?: string }} options
  * @returns {import('./contracts.js').SynthesisRequest}
- * @throws {Error} When the lyrics are missing or do not fit the range, a breath
- *   has no silence to go in, or two notes of the range start at the same beat.
+ * @throws {Error} When a syllable is missing or does not fit the range, a
+ *   breath has no silence to go in, or two notes of the range start at the
+ *   same beat.
  */
 export function singPayload(song, notes, lines, options) {
   const range = resolveRange(options.range, lines)
   const slice = notes.slice(range.first, range.last + 1)
   const where = options.range === undefined || options.range === '' ? 'the whole song' : `range ${options.range}`
-  const syllables = options.lyrics === undefined
-    ? flatSyllables(options.syllables, slice.length, where)
+  const given = options.lyrics === undefined
+    ? storedSyllables(slice, lines, range)
     : lineSyllables(options.lyrics, lines, range, where)
+  const { tokens: syllables, warnings: pronunciation } = toPinyinTokens(given)
   const firstStart = slice[0].start
   // Each line goes to the service as a phrase of its own, so the silence before
   // a line is written here and never has to be sung. A cut only falls where the
@@ -444,6 +509,7 @@ export function singPayload(song, notes, lines, options) {
     breatheAfter: breathNumbers(options.breatheAfter, range, where),
     bpm: song.bpm,
   })
+  const warnings = [...compiled.warnings, ...pronunciation]
   return {
     notes: compiled.notes,
     segments: compiled.segments,
@@ -452,8 +518,47 @@ export function singPayload(song, notes, lines, options) {
     meter: song.meter,
     ...(options.voice === undefined || options.voice === '' ? {} : { voice: options.voice }),
     timing: compiled.timing,
-    ...(compiled.warnings.length === 0 ? {} : { warnings: compiled.warnings }),
+    ...(warnings.length === 0 ? {} : { warnings }),
   }
+}
+
+/**
+ * The syllables the notes already carry: the stored lyrics of a learned song,
+ * or the notes of a directly given score.
+ *
+ * @param {SongNote[]} slice The notes of the sung range, in note order.
+ * @param {object[]} lines Stored line bounds, for the line each note is on.
+ * @param {{ first: number }} range
+ * @returns {string[]}
+ * @throws {Error} Naming the line and note whose syllable is missing or holds
+ *   more than one syllable.
+ */
+function storedSyllables(slice, lines, range) {
+  /** @type {string[]} */
+  const out = []
+  for (const [offset, note] of slice.entries()) {
+    const index = range.first + offset
+    const where = `line ${lineNumberOf(lines, index)} (note ${index + 1})`
+    const syllable = typeof note.syllable === 'string' ? note.syllable.trim() : ''
+    if (syllable === '') {
+      throw new Error(`${where} has no stored lyric; run "svs lyrics update" to write one, or give "lines" with a syllable per note`)
+    }
+    if (hasHanzi(syllable) && !isSingleHanzi(syllable)) {
+      throw new Error(`${where} has ${JSON.stringify(syllable)}: one note takes one syllable; fix it with "svs lyrics update" or give "lines" with a syllable per note`)
+    }
+    out.push(syllable)
+  }
+  return out
+}
+
+/**
+ * @param {object[]} lines
+ * @param {number} index A note index.
+ * @returns {number} The 1-based line holding that note, or 0 when the lines do
+ *   not cover it.
+ */
+function lineNumberOf(lines, index) {
+  return lines.findIndex((line) => line.first <= index && index <= line.last) + 1
 }
 
 /**
@@ -497,37 +602,13 @@ function lineSyllables(entries, lines, range, where) {
       throw new Error(`line ${line} has ${count} note(s) but its "syllables" has ${tokens.length} syllable(s); give exactly ${count}, one per note`)
     }
     for (const [index, token] of tokens.entries()) {
-      if (HANZI.test(token)) {
-        throw new Error(`line ${line} syllable ${index + 1} is ${JSON.stringify(token)}; the synth request carries these tokens verbatim, so write it as pinyin (for example "hang" for 行)`)
+      if (hasHanzi(token) && !isSingleHanzi(token)) {
+        throw new Error(`line ${line} syllable ${index + 1} is ${JSON.stringify(token)}: one note takes one syllable; give one character per note or write it as pinyin`)
       }
     }
     out.push(...tokens)
   }
   return out
-}
-
-/**
- * The whole syllable sequence, for a caller that already has it.
- *
- * @param {unknown} text Space-separated syllables, one per note.
- * @param {number} count How many notes the range has.
- * @param {string} where
- * @returns {string[]}
- * @throws {Error} When the sequence is missing, of the wrong length, or holds a hanzi.
- */
-function flatSyllables(text, count, where) {
-  const tokens = parseSyllables(text)
-  if (tokens.length === 0) {
-    throw new Error(`svs_sing needs "syllables" for ${where}: ${count} space-separated pinyin syllable(s), one per note (SP silences a note, AP makes it a breath)`)
-  }
-  if (tokens.length !== count) {
-    throw new Error(`${where} has ${count} note(s) but the syllable sequence has ${tokens.length} syllable(s); give exactly ${count}`)
-  }
-  const hanziIndex = tokens.findIndex((token) => HANZI.test(token))
-  if (hanziIndex >= 0) {
-    throw new Error(`syllable ${hanziIndex + 1} is ${JSON.stringify(tokens[hanziIndex])}; the synth request carries these tokens verbatim, so write that note as pinyin (for example "hang" for 行)`)
-  }
-  return tokens
 }
 
 /**
