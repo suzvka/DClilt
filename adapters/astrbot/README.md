@@ -10,6 +10,23 @@
 
 ## 安装
 
+**一键安装（推荐，给 agent 或命令行用）**：在能访问 AstrBot `data/plugins` 的机器上：
+
+```sh
+git clone --depth 1 https://github.com/suzvka/DClilt.git
+python DClilt/tools/install-astrbot.py --astrbot-root <AstrBot 根目录>
+```
+
+脚本会检查 Node 版本、打包插件、备份旧版并写入 `<root>/data/plugins/astrbot_plugin_svs`，最后用临时曲库
+自检；`--json` 输出机器可读结果，`--dry-run` 只打包自检不写入。成功输出 `[dclilt] OK`。
+
+**链接直装**：AstrBot WebUI → 插件 → 从链接安装，填
+`https://github.com/suzvka/DClilt/tree/astrbot-plugin`（CI 从 main 自动发布的插件分支，目录根即插件根）。
+
+完整的前置条件、验证与失败对照见仓库根目录的 [INSTALL.md](../../INSTALL.md)。
+
+**手动安装**：
+
 1. 在仓库根目录打包（会把 `bin/`、`core/` 和工具目录一并放进 ZIP）：
 
    ```sh

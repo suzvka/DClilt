@@ -3,6 +3,9 @@
 Singing (SVS) for chat agents: learn a score file into a local song library once, then let the agent inspect,
 edit and sing it from any conversation.
 
+**Install (agent or human): [INSTALL.md](INSTALL.md)** — one-shot install for AstrBot and DeepSeek Harness,
+with copyable commands, verification and the failure table.
+
 The package is **core + adapters**. `core/` is host-neutral — it owns the contracts, the library, the score math,
 the document edit (breaks, per-note lyrics, title, intro), the settings and credential file, the render jobs and
 the tool catalog. Everything that knows about a particular bot base lives in an adapter file; DeepSeek Harness is
@@ -276,6 +279,11 @@ calling conversation; `allow_writes` adds `svs_edit`. It also serves the shared 
 (**SVS 曲库**): two plugin Web APIs call `bin/svs-api.mjs` for list/edit/import and synth settings,
 with writes tied to the logged-in WebUI user. It needs Node.js 22.19+ on the AstrBot host and its
 own persistent `data_dir` — do not point it at a library a running DSH instance is writing.
+
+Two ways in: run `python tools/install-astrbot.py` (add `--astrbot-root <dir>` when AstrBot's
+`data/plugins` is not found automatically), or install the ready-made plugin link
+`https://github.com/suzvka/DClilt/tree/astrbot-plugin` from the AstrBot WebUI. Both are
+described in [INSTALL.md](INSTALL.md). To build the ZIP by hand:
 
 ```sh
 python tools/package-astrbot.py     # -> astrbot_plugin_svs.zip

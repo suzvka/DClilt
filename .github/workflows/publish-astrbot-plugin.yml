@@ -1,0 +1,53 @@
+# Keep a ready-to-install plugin tree on the `astrbot-plugin` branch.
+#
+# AstrBot installs plugins from a repository URL that has metadata.yaml at its
+# root. This repo is a monorepo (the plugin lives in adapters/astrbot), so CI
+# builds astrbot_plugin_svs.zip and publishes its contents on a dedicated
+# orphan branch. Install URL:
+#
+#   https://github.com/suzvka/DClilt/tree/astrbot-plugin
+name: Publish AstrBot plugin branch
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19'
+
+      - name: Build plugin package
+        run: python tools/package-astrbot.py
+
+      - name: Check plugin package
+        run: python tools/astrbot-check.py
+
+      - name: Publish astrbot-plugin branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          rm -rf out && mkdir out
+          python -c "import zipfile; zipfile.ZipFile('astrbot_plugin_svs.zip').extractall('out')"
+          cd out
+          git init -q -b astrbot-plugin
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -q -m "chore: publish astrbot plugin ${GITHUB_SHA::7}"
+          git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            HEAD:refs/heads/astrbot-plugin
