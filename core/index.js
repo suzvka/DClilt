@@ -24,6 +24,7 @@ import { createTools, dispatch } from './tools.js'
 // the rules. Re-exported here so an adapter needs one import.
 export { applyEdit, editSong } from './editing.js'
 export { publicConfig, saveSettings } from './settings.js'
+export { listSkills, readSkill } from './skills.js'
 export { ERROR_CODES, svsError } from './errors.js'
 
 /**

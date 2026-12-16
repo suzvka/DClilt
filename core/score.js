@@ -26,6 +26,29 @@ export { breakPositionsAtGaps, breaksOf, buildLines, segmentLines }
 /** Bumped whenever normalization output changes, so stored songs can be re-derived. */
 export const PIPELINE_VERSION = 2
 
+/** Lyric written on every note created without one. */
+export const DEFAULT_LYRIC = '呐'
+
+/**
+ * Fill in the default lyric on any note that has none.
+ *
+ * A new score carries one lyric per note: imported lines without lyric events
+ * and composed lines without `lyrics` both pass through here, so `lyrics
+ * show`, `song brief` and the panel never show a freshly created note with no
+ * text. Existing syllables are kept, including a later edit that clears one.
+ *
+ * @param {SongNote[]} notes
+ * @param {string} [fallback]
+ * @returns {SongNote[]}
+ */
+export function withDefaultLyrics(notes, fallback = DEFAULT_LYRIC) {
+  return notes.map((note) => (
+    typeof note.syllable === 'string' && note.syllable.trim() !== ''
+      ? note
+      : { ...note, syllable: fallback }
+  ))
+}
+
 /**
  * @typedef {import('./contracts.js').SongNote} SongNote
  */
@@ -53,8 +76,8 @@ export function buildSong({ id, title, source, imported, candidateId, transpose 
   if (candidate === undefined) {
     throw new Error(`this file has no line ${JSON.stringify(candidateId)}; candidates are ${imported.candidates.map((entry) => entry.id).join(', ')}`)
   }
-  const { notes, diagnostics = [] } = imported.materialize(candidateId, { transpose })
-  assertNotes(notes, 'materialize')
+  const { notes: materialized, diagnostics = [] } = imported.materialize(candidateId, { transpose })
+  const notes = withDefaultLyrics(assertNotes(materialized, 'materialize'))
 
   const manual = givenLines !== undefined || givenBreaks !== undefined
   let lines

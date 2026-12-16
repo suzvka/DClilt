@@ -51,7 +51,7 @@ AstrBot 镜像默认没有 Node.js。确认容器内能执行 `node --version`�
 | `node_path` | `node` | Node.js 可执行文件；用绝对路径可避免 PATH 问题 |
 | `data_dir` | 空 | 独立曲库的绝对路径，如 `/AstrBot/data/svs`；留空则用 `data/plugin_data/astrbot_plugin_svs/svs` |
 | `wait_ms` | `90000` | 单次合成的等待上限（毫秒），超时返回失败；工具声明的执行超时会比它多 15 秒 |
-| `allow_writes` | `false` | 允许聊天工具用户修改曲库（学习新曲、改词、重命名、简介、删除、创建变体）；不影响 WebUI 的「SVS 曲库」页面 |
+| `allow_writes` | `false` | 允许聊天工具用户修改曲库（学习新曲、写谱新建、改词、重命名、简介、删除、创建变体）；不影响 WebUI 的「SVS 曲库」页面 |
 
 并发与重试不在这里配置，而在曲库自己的配置里（`svs` 的「合成服务设置」或 `POST /svs/api/config`）：
 `synthConcurrency` 默认 3（同时发出几句），`synthRetries` 默认 2（每句失败后最多再试几次，只对限流、
@@ -141,9 +141,12 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 
 | 工具 | 作用 |
 |---|---|
-| `svs` | 曲库命令行：`song brief`（演唱前的一屏）、`song list/show`、`lyrics show`、`notes show`、`annotations show`、`caps`、`help`；写入模式下还有 `import analyze/learn`（学习新曲）、改名、简介、复制、断行、删除、注释增删改 |
+| `svs` | 曲库命令行：`song brief`（演唱前的一屏）、`song list/show`、`lyrics show`、`notes show`、`annotations show`、`guide`（技能库：`guide list` 列内置+用户技能、`guide <name>` 读正文、`guide compose` 读内置作曲指南；写入模式下还可用 `guide install <目录|SKILL.md|URL> [--name N] [--force]`、`guide remove <name>`）、`caps`、`help`；写入模式下还有 `import analyze/learn`（学习新曲）、`compose`（stdin JSON 写谱）、改名、简介、复制、断行、删除、注释增删改 |
+| `svs_compose` | 直接写谱新建曲目：每行一串 `音高:拍数` token（`C4:1 F#4:0.5 R:1`）+ 可选歌词（省略则该行每个音符默认“呐”），返回 songId；仅在 `allow_writes=true` 时注册 |
 | `svs_sing` | 演唱歌曲或变体，必须带 `lines`（每行一项，每行一个音符一个拼音音节），阻塞等待合成，并把音频直接发进当前会话；`songId` 可以直接写歌名 |
 | `svs_edit` | 按行区间创建变体（变调、移位、删音、改词）；仅在 `allow_writes=true` 时注册 |
+
+插件 ZIP 把 core 默认的 `skills/compose/SKILL.md` 放在插件根 `skills/` 下，AstrBot 的 SkillManager 会自动把它列为插件技能 `compose`（只读、默认启用）；模型读到技能描述后，用 `svs` 的 `guide compose` 即可取到同一份正文，不依赖 Computer Use 或文件读取工具。用户在曲库数据目录 `/skills` 下通过 `guide install` 添加的自定义技能由 core 技能库统一管理，通过 `svs guide list` / `guide <name>` 读取；`guide install` 与 `guide remove` 属于写操作，受 `allow_writes` 限制。
 
 示例对话：
 

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { getSong, putSong, putSource, readSource, readConfig, MAX_TITLE, MAX_INTRO } from './library.js'
-import { buildLines, breaksOf, buildSong, segmentLines } from './score.js'
+import { buildLines, breaksOf, buildSong, segmentLines, withDefaultLyrics } from './score.js'
 import { beatNotesOfDoc } from './document.js'
 import { annotationCount, normalizeAnnotations } from './annotations.js'
 import { ERROR_CODES, svsError } from './errors.js'
@@ -44,7 +44,8 @@ export function preview(service, body) {
   const transpose = Number(body.transpose) || 0
   const requested = Number(body.gapBeats)
   const gapBeats = Number.isFinite(requested) && requested > 0 ? requested : config.phraseGapBeats
-  const { notes } = imported.materialize(candidateId, { transpose })
+  const { notes: rawNotes } = imported.materialize(candidateId, { transpose })
+  const notes = withDefaultLyrics(rawNotes)
   const lines = Array.isArray(body.breaks)
     ? buildLines(notes, body.breaks)
     : segmentLines(notes, gapBeats)

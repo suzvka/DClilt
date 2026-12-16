@@ -32,6 +32,7 @@ MIN_NODE = (22, 19)
 REQUIRED = [
     'main.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'INSTALL.md',
     'catalog.json',
+    'skills/compose/SKILL.md', 'vendor/skills/compose/SKILL.md',
     'vendor/bin/svs.mjs', 'vendor/bin/svs-api.mjs', 'vendor/core/index.js',
     'vendor/node_modules/@yungui/omni-score/package.json',
     'vendor/node_modules/@yungui/omni-score/dist/index.mjs',
@@ -158,7 +159,7 @@ def verify(plugin_dir, node):
     if code != 0:
         raise RuntimeError('打包后的 CLI 无法运行: ' + (stderr.strip() or f'exit {code}'))
     tools = sorted(tool['name'] for tool in json.loads(stdout))
-    if tools != ['svs', 'svs_edit', 'svs_sing']:
+    if tools != ['svs', 'svs_compose', 'svs_edit', 'svs_sing']:
         raise RuntimeError(f'工具目录异常: {tools}')
     return tools
 

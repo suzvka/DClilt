@@ -15,7 +15,7 @@ PLUGIN = ROOT / 'adapters' / 'astrbot'
 OUT = ROOT / 'astrbot_plugin_svs.zip'
 FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 PLUGIN_FILES = ['main.py', 'metadata.yaml', '_conf_schema.json', 'README.md']
-TOOL_NAMES = {'svs', 'svs_edit', 'svs_sing'}
+TOOL_NAMES = {'svs', 'svs_edit', 'svs_sing', 'svs_compose'}
 
 # Runtime dependencies of the shared core. The AstrBot ZIP is extracted
 # straight into the plugin directory without npm, so the packages the core
@@ -80,6 +80,15 @@ def entries(node='node'):
     built.append(entry('catalog.json', catalog(node).encode('utf-8')))
     for path in [*sorted((ROOT / 'bin').glob('*.mjs')), *sorted((ROOT / 'core').rglob('*.js'))]:
         built.append(entry('vendor/' + path.relative_to(ROOT).as_posix(), path.read_bytes()))
+    # Core skills ship twice: at the plugin root so AstrBot's SkillManager
+    # discovers them as plugin skills, and under vendor/ so `svs guide <name>`
+    # resolves them from the bundled core. Both copies come from the same source.
+    for path in sorted((ROOT / 'skills').rglob('*')):
+        if path.is_file():
+            rel = path.relative_to(ROOT).as_posix()
+            data = path.read_bytes()
+            built.append(entry(rel, data))
+            built.append(entry('vendor/' + rel, data))
     built.append(entry('vendor/package.json', b'{"type":"module","license":"MIT"}'))
     built.extend(dependency_entries())
     for path in sorted((PLUGIN / 'views').rglob('*')):

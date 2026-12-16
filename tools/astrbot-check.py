@@ -202,11 +202,19 @@ async def check(folder, port):
     assert song in await tools['svs'].call(ctx, command='song list')
     assert 'sing: range' in await tools['svs'].call(ctx, command=f'song brief {song}')
     assert await tools['svs'].call(ctx, command=f'annotations show {song}')  # a read, not a write
+    assert await tools['svs'].call(ctx, command='guide compose')
+    assert 'compose' in await tools['svs'].call(ctx, command='guide list')
+    assert 'Read-only' in await tools['svs'].call(ctx, command='guide remove compose')
+    assert 'Read-only' in await tools['svs'].call(ctx, command='guide install "C:/tmp/nowhere"')
     assert 'Read-only' in await tools['svs'].call(ctx, command=f'song delete {song} --yes')
     # Reads skip the lock, writes keep it.
     is_read = type(bot).__init__.__globals__['_is_read_command']
     assert is_read(f'song brief {song}')
     assert is_read('annotations show sq_1')
+    assert is_read('guide compose')
+    assert is_read('guide list')
+    assert not is_read('guide install "C:/tmp/nowhere"')
+    assert not is_read('guide remove compose')
     assert is_read('')
     assert not is_read('lyrics update sq_1')
     assert not is_read(f'song delete {song} --yes')
@@ -256,12 +264,26 @@ async def check(folder, port):
     assert default.home == (folder / 'plugin_data' / PLUGIN_NAME / 'svs').resolve()
     await default.terminate()
 
-    # allow_writes adds the edit tool and unlocks the library.
+    # allow_writes adds the edit and compose tools and unlocks the library.
     write_tools = {}
     writer = load(folder)(host(write_tools), {'data_dir': str(home), 'allow_writes': True, 'wait_ms': 5000})
-    assert set(write_tools) == {'svs', 'svs_edit', 'svs_sing'}, write_tools
+    assert set(write_tools) == {'svs', 'svs_compose', 'svs_edit', 'svs_sing'}, write_tools
     edit = await write_tools['svs_edit'].call(ctx, songId=song, ops=[{'kind': 'transpose', 'range': 'p1', 'semitones': 1}])
     assert json.loads(edit)['variantId'] == 'v1', edit
+    composed = json.loads(await write_tools['svs_compose'].call(
+        ctx, title='写谱测试', lines=[{'notes': 'C4:1 D4:1', 'lyrics': '啦 啦'}]))
+    assert composed['created'] is True and composed['songId'].startswith('sq_'), composed
+    await write_tools['svs'].call(ctx, command=f"song delete {composed['songId']} --yes")
+    skill_dir = home / 'fixture-skill'
+    skill_dir.mkdir()
+    (skill_dir / 'SKILL.md').write_text(
+        '---\nname: fixture-skill\ndescription: 写作测试技能。\n---\n\n# Fixture Skill\n', encoding='utf-8')
+    installed = json.loads(await write_tools['svs'].call(
+        ctx, command=f'guide install "{skill_dir}" --json'))
+    assert installed['name'] == 'fixture-skill' and installed['source'] == 'user', installed
+    assert '# Fixture Skill' in await write_tools['svs'].call(ctx, command='guide fixture-skill')
+    await write_tools['svs'].call(ctx, command='guide remove fixture-skill')
+    assert 'no guide named' in await write_tools['svs'].call(ctx, command='guide fixture-skill')
     await writer.terminate()
 
     # ---- Web API bridge used by the library page -------------------------
@@ -400,7 +422,8 @@ async def main():
     with zipfile.ZipFile(root / 'astrbot_plugin_svs.zip') as archive:
         names = set(archive.namelist())
         required = {'main.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'INSTALL.md',
-                    'catalog.json', 'vendor/bin/svs.mjs', 'vendor/bin/svs-api.mjs',
+                    'catalog.json', 'skills/compose/SKILL.md', 'vendor/skills/compose/SKILL.md',
+                    'vendor/bin/svs.mjs', 'vendor/bin/svs-api.mjs',
                     'vendor/core/index.js', 'views/library/index.html',
                     'views/library/app.js', 'views/library/svs-panel.js',
                     '.astrbot-plugin/i18n/zh-CN.json'}
@@ -413,7 +436,7 @@ async def main():
         allowed = {'string', 'text', 'int', 'float', 'bool', 'list', 'file', 'object', 'template_list', 'dict'}
         assert all(item['type'] in allowed and item.get('description') for item in schema.values()), schema
         catalog = json.loads(archive.read('catalog.json'))
-        assert [tool['name'] for tool in catalog] == ['svs', 'svs_edit', 'svs_sing'], catalog
+        assert [tool['name'] for tool in catalog] == ['svs', 'svs_edit', 'svs_sing', 'svs_compose'], catalog
         assert all({'name', 'description', 'parameters'} <= set(tool) for tool in catalog)
         panel = archive.read('views/library/svs-panel.js').decode('utf-8')
         assert "customElements.define('svs-panel'" in panel

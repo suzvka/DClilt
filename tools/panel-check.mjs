@@ -31,7 +31,9 @@ globalThis.window = window
 globalThis.document = window.document
 globalThis.requestAnimationFrame = (callback) => setTimeout(() => callback(Date.now()), 0)
 globalThis.cancelAnimationFrame = (id) => clearTimeout(id)
-window.confirm = () => true
+window.confirm = () => {
+  throw new Error('the panel must not depend on window.confirm (blocked in sandboxed iframes)')
+}
 
 const waitFor = async (predicate, label) => {
   const end = Date.now() + 3000
@@ -280,8 +282,18 @@ try {
   assert.equal(root.textContent.includes('secret-token'), false, 'the token never comes back to the DOM')
 
   click(button('删除'))
+  const dialog = await waitFor(() => root.querySelector('.svs-dialog'), 'delete confirmation dialog')
+  assert.match(dialog.textContent, /删除《测试曲目》/)
+  click([...dialog.querySelectorAll('button')].find((element) => element.textContent === '取消'))
+  await waitFor(() => root.querySelector('.svs-dialog') === null, 'cancelled delete closes dialog')
+  assert.equal(calls.some((call) => call.name === 'deleteSong'), false, 'cancel keeps the song')
+
+  click(button('删除'))
+  const confirmed = await waitFor(() => root.querySelector('.svs-dialog'), 'delete confirmation dialog again')
+  click([...confirmed.querySelectorAll('button')].find((element) => element.textContent === '删除'))
   await waitFor(() => calls.some((call) => call.name === 'deleteSong'), 'delete call')
   assert.equal(calls.find((call) => call.name === 'deleteSong').args, 'sq_panel')
+  await waitFor(() => root.querySelector('.svs-dialog') === null, 'dialog closes after delete')
 
   console.log('panel ok: mount, annotate, fill, split, merge, undo, shift, save, reopen, config and delete')
 } finally {

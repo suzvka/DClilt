@@ -104,6 +104,9 @@ const signal = new AbortController().signal
 const run = (command, input) => byName.svs.execute(input === undefined ? { command } : { command, input }, {})
 contract(byName.svs, await run('help'))
 contract(byName.svs, await run('caps'))
+contract(byName.svs, await run('guide'))
+contract(byName.svs, await run('guide compose'))
+contract(byName.svs, await run('guide compose --json'))
 contract(byName.svs, await run('song list'))
 contract(byName.svs, await run('song list --json'))
 contract(byName.svs, await run(`song show ${song.id}`))
@@ -115,6 +118,7 @@ contract(byName.svs, await run(`import analyze ${sha}`))
 contract(byName.svs, await run(`import analyze ${sha} --json`))
 contract(byName.svs, await run(`import learn ${sha} ${imported.candidates[0].id} --title "Contract Import" --json`))
 contract(byName.svs_edit, await byName.svs_edit.execute({ songId: song.id, ops: [{ kind: 'transpose', range: 'all', semitones: 2 }], name: 'high' }, {}))
+contract(byName.svs_compose, await byName.svs_compose.execute({ title: 'Contract Compose', bpm: 96, lines: [{ notes: 'C4:1 D4:1 E4:2', lyrics: '啦 啦 啦' }] }, {}))
 contract(byName.svs_sing, await byName.svs_sing.execute({ songId: song.id, syllables: song.notes.map(() => 'la').join(' ') }, { signal }))
 
 // The other two branches of the svs_sing union, which the happy path cannot reach.

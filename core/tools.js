@@ -1,9 +1,10 @@
 /**
  * The model-facing tool catalog, platform neutral.
  *
- * Three tools: one command line for the library (`svs`), and the two rendering
- * tools (`svs_edit`, `svs_sing`) that wait for a real singing protocol. Each
- * entry is plain data plus `execute(args, context)` and `render(value)`.
+ * Four tools: one command line for the library (`svs`), the score writer
+ * (`svs_compose`), and the two rendering tools (`svs_edit`, `svs_sing`) that
+ * wait for a real singing protocol. Each entry is plain data plus
+ * `execute(args, context)` and `render(value)`.
  *
  * Schemas are standard JSON Schema (`required: [...]`); adapters translate to
  * their dialect. See `dsh-schema.js` for the one dialect that needs it.
@@ -12,6 +13,7 @@
  */
 
 import { runCli } from './cli.js'
+import { compose, composeSummary, renderComposed } from './compose.js'
 import * as store from './library.js'
 import { createPhraseCache } from './phrase-cache.js'
 import { applyOps, singPayload } from './score.js'
@@ -34,6 +36,7 @@ export function createTools({ service, jobs, mediaUrl, phrases = createPhraseCac
     cliTool(service),
     editTool(service),
     singTool({ service, jobs, mediaUrl, phrases }),
+    composeTool(),
   ]
 }
 
@@ -63,13 +66,15 @@ function cliTool(service) {
 id 处可以直接写歌名（精确或不歧义的前缀），只有重名/多义时才会让你在候选里挑。
 改曲库（改词/分行/标注/简介/改名/删除）才用 song·lyrics·annotations 的其它动词。
 notes show 是音高视图：只在用户问音高、时序时用，演唱不需要。
-加歌：import analyze 只列候选，learn 只存用户选中的一条；旋律取舍由用户定。delete 非用户要求不传 --yes。
+写新曲目用 svs_compose 工具（直接写谱，不需要 MIDI 文件）；写谱前先 "guide compose" 读内置作曲指南。
+技能库：guide list 列出内置与用户技能，guide <name> 读正文；guide install <目录|SKILL.md|URL> [--name N] [--force] 添加用户技能，guide remove <name> 删除。
+加歌：import analyze 只列候选，learn 只存用户选中的一条；旋律取舍由用户定；未提供歌词的音符默认填“呐”。delete 非用户要求不传 --yes。
 默认文本输出足够；--json 仅在你需要精确解析结构时用。`,
     parameters: {
       type: 'object', additionalProperties: false, required: ['command'],
       properties: {
-        command: { type: 'string', description: '如 "song brief sq_1a2b3c"、"song list"、"lyrics update sq_1a2b3c"。' },
-        input: { type: 'string', description: '"lyrics update" 的 stdin：每行一个 "# START_UPDATE <line>" … "# END_UPDATE" 块。' },
+        command: { type: 'string', description: '如 "song brief sq_1a2b3c"、"guide compose"、"song list"、"lyrics update sq_1a2b3c"。' },
+        input: { type: 'string', description: '"lyrics update" 的 stdin：每行一个 "# START_UPDATE <line>" … "# END_UPDATE" 块；"compose" 的 stdin：整份 JSON 谱面（与 svs_compose 参数相同）。' },
       },
     },
     output: {
@@ -380,6 +385,57 @@ function estimateSeconds(request) {
  */
 function waitBudget(config) {
   return Number.isFinite(config.singWaitMs) ? Math.max(0, Number(config.singWaitMs)) : DEFAULT_SING_WAIT_MS
+}
+
+/* ------------------------------------------------------------------ compose */
+
+function composeTool() {
+  return {
+    name: 'svs_compose',
+    description: `写新歌前先运行 svs 命令 "guide compose" 读内置作曲指南（节奏密度/语速/旋律写法与自检）；本工具负责校验谱面并入库。
+把每行的音符直接写成一首可唱的曲目存入曲库，返回 songId（之后照常 song brief + svs_sing 演唱，改词/断行/注释用 svs 命令，变体用 svs_edit）。
+输入：title + lines，每行一项，行界就是曲目的分行。lines[].notes 为空格分隔的 token：音高:拍数，如 "E4:0.5 G4:0.5 A4:1 G4:0.5 E4:0.5 C4:2 R:0.5" —— 音高用科学音名（C4、F#4、Bb3）或 MIDI 数字（60），R=休止（推进时间不发声），拍数可写小数或分数（0.25、0.5、1/2），省略=1 拍。音符按书写顺序连续排布（天然单声部，不写 start）；第 1 行开头与最后一行末尾不能有 R。
+lines[].lyrics 可选，音节数须等于该行音符数（CJK 每字一音节，其他按空格分；省略则该行每个音符默认填“呐”）；lines[].annotation 可选，一行演唱提示（存为 sing 标注）。
+相同谱面（title/bpm/meter/lines）重复提交返回既有曲目（created=false），改已有歌曲不要重复写谱。歌词拼音不在写谱时给：svs_sing 时每个音符一个拼音音节。`,
+    parameters: {
+      type: 'object', additionalProperties: false, required: ['title', 'lines'],
+      properties: {
+        title: { type: 'string', description: '歌名（非空，≤120 字符）。' },
+        bpm: { type: 'number', description: '速度 1..300，默认 120。' },
+        meter: { type: 'string', description: '拍号，如 "4/4"（默认）。' },
+        intro: { type: 'string', description: '一句简介。' },
+        voice: { type: 'string', description: '默认音源 id（可选）。' },
+        lines: {
+          type: 'array', minItems: 1,
+          description: '按顺序每行一项；行边界就是曲目的分行（breaks）。',
+          items: {
+            type: 'object', additionalProperties: false, required: ['notes'],
+            properties: {
+              notes: { type: 'string', description: '空格分隔的 音高:拍数 token，如 "E4:0.5 G4:0.5 A4:1 G4:0.5 E4:0.5 C4:2"；R=休止。' },
+              lyrics: { type: 'string', description: '可选；省略则该行每个音符默认填“呐”；音节数须等于该行音符数，如 "晚风轻轻吹过"。' },
+              annotation: { type: 'string', description: '可选的一行演唱提示（sing 标注）。' },
+            },
+          },
+        },
+      },
+    },
+    output: {
+      type: 'object', additionalProperties: false, required: ['songId', 'title', 'notes', 'lines', 'durationSec', 'created'],
+      properties: {
+        songId: { type: 'string' },
+        title: { type: 'string' },
+        notes: { type: 'integer' },
+        lines: { type: 'integer' },
+        durationSec: { type: 'number' },
+        created: { type: 'boolean', description: 'true=新建；false=相同谱面已存在，返回原曲。' },
+        warning: { type: 'string' },
+      },
+    },
+    execute(args) {
+      return composeSummary(compose(args))
+    },
+    render: renderComposed,
+  }
 }
 
 /* ------------------------------------------------------------------ helpers */

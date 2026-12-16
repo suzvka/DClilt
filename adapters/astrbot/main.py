@@ -42,7 +42,7 @@ API = ROOT / 'vendor' / 'bin' / 'svs-api.mjs'
 
 WRITE_OPS = frozenset({'edit', 'delete', 'create', 'config.save'})
 
-# `svs` commands that only read library.json. They skip the lock so a model's
+# `svs` commands that never write the library. They skip the lock so a model's
 # parallel reads really run in parallel; everything else is serialized because
 # two `svs` processes rewriting library.json at once would lose one edit.
 READ_COMMANDS = frozenset({
@@ -57,6 +57,8 @@ def _is_read_command(command):
     parts = str(command or '').split()
     if not parts or parts[0].startswith('-'):
         return True  # an empty command prints help
+    if parts[0] == 'guide':
+        return len(parts) < 2 or parts[1] not in ('install', 'remove')
     return (parts[0], parts[1] if len(parts) > 1 else '') in READ_COMMANDS
 
 
@@ -216,7 +218,7 @@ class SingingPlugin(Star):
                     '只读曲库。唱一首歌：先 "song brief <id 或歌名>" 一屏看全（每行歌词/音符数/静音/标注 + range 与每行音节数），'
                     '再交给 svs_sing。notes show 是音高视图，演唱不需要。'
                 )
-            if name == 'svs_edit' and not self.writes:
+            if name in ('svs_edit', 'svs_compose') and not self.writes:
                 continue
             timeout = self.wait / 1000 + 15 if name == 'svs_sing' else 60
             tools.append(SvsTool(name=name, description=spec['description'],

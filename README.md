@@ -49,12 +49,17 @@ the model discovers operations instead of matching schemas.
 
 | Tool | Purpose |
 |---|---|
-| `svs` | the song library: import (learn a score), list / show / rename / intro / copy / breaks / delete, lyrics and notes by line, line annotations |
+| `svs` | the song library: import (learn a score), list / show / rename / intro / copy / breaks / delete, lyrics and notes by line, line annotations, `guide` (read bundled core skills) |
+| `svs_compose` | write a new song directly from `pitch:beats` tokens per line (optionally with lyrics and per-line hints) |
 | `svs_edit` | build a variant from operations over line ranges |
 | `svs_sing` | render a song or variant from pinyin syllables, one entry per line — **waits for a real singing protocol** |
 
 ```
 svs caps
+svs guide [list|<name>] [--json]  # skill inventory + read one SKILL.md guide
+svs guide install <folder|file.md|url> [--name N] [--force]  # add a user skill (URL = raw SKILL.md)
+svs guide remove <name>            # remove a user skill; bundled skills stay
+svs compose                        # reads one JSON score from stdin (same payload as svs_compose)
 svs import analyze <file|sha256> [--json]
 svs import learn <sha256> <candidateId> [--title T] [--name FILE] [--transpose N] [--json]
 svs song brief <id|title> [--variant v2]   # what one singing call needs, on one screen
@@ -78,7 +83,35 @@ svs annotations clear <id> [--line <n>] --yes
 
 Learning a song from an upload is two steps: `import analyze` lists the singable lines of a score (one per track
 and channel) with the facts measured for each, and `import learn` stores the one a human picked. Which line is the
-melody is the one judgement the importers deliberately never make, so the model presents the list and asks.
+melody is the one judgement the importers deliberately never make, so the model presents the list and asks. Any
+note created without a lyric — an imported line with no lyric event, or a composed line without `lyrics` — gets
+the default lyric `呐`, so a newly stored score always carries one syllable per note.
+
+A song can also be **written directly** instead of imported: `svs_compose` (or `svs compose` reading the same JSON
+on stdin) takes a title, tempo and explicit `lines`. Each line's `notes` is a whitespace-separated run of
+`pitch:beats` tokens — `E4:1 G4:1 A4:0.5 R:1`; a pitch is a scientific name (`C4`, `F#4`, `Bb3`) or a MIDI number
+(`60`), `R` is a rest (it advances time without sounding), and `beats` may be a decimal or a fraction (`1/2`),
+defaulting to 1. Notes are laid end to end on one monophonic timeline, so no caller computes `start`; a line's
+optional `lyrics` must give exactly one syllable per note of that line (omitting it fills every note of the line
+with `呐`; optional `annotation` becomes a `sing` hint). The written song is an ordinary record — canonical
+`score` plus explicit `breaks` set by the line entries —
+so `song brief`, `lyrics`, `breaks`, `annotations`, `svs_edit` and `svs_sing` all apply. The same title/score
+returns the existing song instead of storing a copy; a rest before the first note or after the last one is refused.
+
+The craft of composing lives in a bundled core skill, `skills/compose/SKILL.md`, not in the tool description: tempo,
+syllable density (most notes at 0.25–0.5 beats, long notes only at phrase ends), melodic phrasing, a check list and a
+worked example.
+
+Skills are a small core inventory rather than one hardcoded guide: **bundled** skills ship in the package's
+`skills/<name>/SKILL.md`, **user** skills live in `<data dir>/skills/<name>/SKILL.md` (a user skill with the same
+name overrides the bundled one). `svs guide` / `svs guide list` lists both sources, `svs guide <name>` reads one,
+`svs guide install <source> [--name N] [--force]` adds a user skill — from a local skill folder (its resources are
+copied too), a single `SKILL.md` file, or an `http(s)://` URL returning the raw `SKILL.md` text — and
+`svs guide remove <name>` deletes a user skill (revealing the bundled copy if it was overridden). Finding a skill
+on the internet is left to the user or the host's web search: there is no built-in marketplace; once a raw
+`SKILL.md` URL is known, `guide install` stores it locally. Any host reads guides through `svs guide <name>`; hosts
+with a native skill system can surface the same files directly — the AstrBot package installs the bundled `compose`
+skill under the plugin's `skills/` directory.
 
 `song brief` is the view a singing turn starts from: one line per line — lyric, note count and span, the silence
 after each note, the hints under it — and a last line carrying the two arguments `svs_sing` will ask for
@@ -275,7 +308,7 @@ Singing and variants use the DCsynth v1 score synthesis API. Configure a voiceba
 
 `adapters/astrbot/` packages the same router as an AstrBot 4.29+ plugin. It registers `svs`
 (read-only by default) and `svs_sing`, which waits for a real render and sends the audio into the
-calling conversation; `allow_writes` adds `svs_edit`. It also serves the shared panel as a WebUI page
+calling conversation; `allow_writes` adds `svs_edit` and `svs_compose`. It also serves the shared panel as a WebUI page
 (**SVS 曲库**): two plugin Web APIs call `bin/svs-api.mjs` for list/edit/import and synth settings,
 with writes tied to the logged-in WebUI user. It needs Node.js 22.19+ on the AstrBot host and its
 own persistent `data_dir` — do not point it at a library a running DSH instance is writing.
@@ -302,9 +335,10 @@ node vendor/bin/svs.mjs --data-dir /AstrBot/data/svs config set dcsynthSinger YO
 node vendor/bin/svs.mjs --data-dir /AstrBot/data/svs song list --json
 ```
 
-Every note needs a lyric; fill lines with `lyrics update` on stdin, move line breaks with
-`song breaks <id> 5,9`, or do both in the DSH panel. `svs_sing` additionally takes `lines` (one pinyin token per
-note, one entry per line) because the service never converts characters — see the pronunciation rule above.
+Every note needs a lyric; a new score fills missing notes with `呐` by default, and `lyrics update` rewrites lines
+on stdin, `song breaks <id> 5,9` moves line breaks, or do both in the DSH panel. `svs_sing` additionally takes
+`lines` (one pinyin token per note, one entry per line) because the service never converts characters — see the
+pronunciation rule above.
 Blocking calls never return pending: `--wait` is a total deadline in milliseconds, and a miss is a failed result,
 not a `jobId`. See [installation, configuration and caveats](adapters/astrbot/README.md).
 

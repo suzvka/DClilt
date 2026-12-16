@@ -46,6 +46,7 @@ async function execute(svs, [verb, ...args]) {
   if (opt['read-only'] && tool !== 'svs_sing') {
     const [group, action] = parseTokens(tokenize(String(input.command ?? ''))).positional
     const readable = group === 'help' || group === 'caps' ||
+      (group === 'guide' && action !== 'install' && action !== 'remove') ||
       (group === 'song' && (action === 'list' || action === 'brief')) ||
       (group === 'lyrics' && action === 'show') ||
       (group === 'notes' && action === 'show') ||
@@ -75,9 +76,9 @@ try {
   if (['catalog', 'config', 'tool', 'edit', 'sing'].includes(argv[0])) {
     console.log(JSON.stringify(await execute(svs, argv)))
   } else {
-    const input = argv.includes('update') ? await stdin() : undefined
-    console.log(runArgv(argv, input, { service: svs.service }).output)
-    if (!argv.length || argv[0] === 'help') console.log('Local only: [--data-dir DIR] config get/set/unset | edit ID --ops JSON | sing ID --syllables "wan feng ..." [--wait MS] | tool NAME --args JSON')
+    const input = argv[0] === 'compose' || argv.includes('update') ? await stdin() : undefined
+    console.log((await runArgv(argv, input, { service: svs.service })).output)
+    if (!argv.length || argv[0] === 'help') console.log('Local only: [--data-dir DIR] config get/set/unset | compose < score.json | edit ID --ops JSON | sing ID --syllables "wan feng ..." [--wait MS] | tool NAME --args JSON')
   }
 } catch (error) {
   console.error('svs: ' + error.message)

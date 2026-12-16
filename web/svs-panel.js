@@ -92,6 +92,15 @@ const CSS = `
 .svs-panel .candidate-table{overflow:auto}
 .svs-panel .settings{border-top:1px solid var(--svs-border);padding-top:12px}
 .svs-panel .settings .row{margin-top:8px}
+.svs-dialog-backdrop{position:fixed;inset:0;z-index:100;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(15,23,42,.38)}
+.svs-dialog{width:min(360px,100%);box-sizing:border-box;display:flex;flex-direction:column;gap:14px;padding:16px;border-radius:12px;border:1px solid var(--svs-border);background:var(--svs-layer);color:var(--svs-fg);box-shadow:0 12px 32px rgba(0,0,0,.2);font-size:13px}
+.svs-dialog-message{margin:0;line-height:1.5;overflow-wrap:anywhere}
+.svs-dialog-actions{display:flex;justify-content:flex-end;gap:8px}
+.svs-dialog button{font:inherit;font-size:13px;padding:5px 12px;border-radius:8px;border:1px solid var(--svs-border);background:var(--svs-layer2);color:var(--svs-fg);cursor:pointer}
+.svs-dialog button:hover{border-color:var(--svs-muted)}
+.svs-dialog button.primary{background:var(--svs-fg);color:var(--svs-layer);border-color:transparent}
+.svs-dialog button.danger{background:#e5484d;color:#fff;border-color:transparent}
+.svs-dialog button:focus-visible{outline:2px solid var(--svs-fg);outline-offset:1px}
 @container(max-width:535px){
   .svs-panel .workspace{grid-template-columns:minmax(0,1fr)}
   .svs-panel .line-nav{border-inline-end:0;border-bottom:1px solid var(--svs-border)}
@@ -363,6 +372,7 @@ export class SvsPanel extends HTMLElement {
     this._transportUsed = null
     this._state = this._initialState()
     this._settingsOpen = false
+    this._confirmClose = null
     this._beforeUnload = (event) => {
       if (!this._dirty()) return
       event.preventDefault()
@@ -391,6 +401,7 @@ export class SvsPanel extends HTMLElement {
 
   disconnectedCallback() {
     window.removeEventListener('beforeunload', this._beforeUnload)
+    this._confirmClose?.(false)
   }
 
   /* ------------------------------------------------------------------ state */
@@ -472,12 +483,68 @@ export class SvsPanel extends HTMLElement {
     return dirty(this._state.editor) || Boolean(this._state.batch?.trim())
   }
 
-  _canLeaveBatch() {
-    return !this._state.batch?.trim() || window.confirm('整行歌词尚未套用到音符，确定丢弃这段文字吗？')
+  /**
+   * Ask before a destructive or discarding action.
+   *
+   * Hosts may embed this panel in a sandboxed iframe without `allow-modals`
+   * (AstrBot's plugin view does), where `window.confirm()` is ignored and
+   * returns false without showing anything. The dialog lives inside the shadow
+   * root so it works everywhere.
+   *
+   * @param {string} message
+   * @param {{ confirmLabel?: string, danger?: boolean }} [options]
+   * @returns {Promise<boolean>}
+   */
+  _confirm(message, options = {}) {
+    if (this._confirmClose !== null) return Promise.resolve(false)
+    return new Promise((resolve) => {
+      const cancel = h('button', { type: 'button', onclick: () => close(false) }, '取消')
+      const accept = h('button', {
+        type: 'button',
+        class: options.danger === true ? 'danger' : 'primary',
+        onclick: () => close(true),
+      }, options.confirmLabel ?? '确定')
+      const backdrop = h('div', { class: 'svs-dialog-backdrop' },
+        h('div', { class: 'svs-dialog', role: 'alertdialog', 'aria-modal': 'true', 'aria-label': '确认操作' },
+          h('p', { class: 'svs-dialog-message' }, message),
+          h('div', { class: 'svs-dialog-actions' }, cancel, accept),
+        ),
+      )
+      const previousFocus = document.activeElement
+      const onKeydown = (event) => {
+        if (event.key !== 'Escape') return
+        event.preventDefault()
+        close(false)
+      }
+      const close = (answer) => {
+        if (this._confirmClose !== close) return
+        this._confirmClose = null
+        window.removeEventListener('keydown', onKeydown)
+        backdrop.remove()
+        try {
+          if (typeof previousFocus?.focus === 'function') previousFocus.focus({ preventScroll: true })
+        } catch {
+          /* focus is best-effort */
+        }
+        resolve(answer)
+      }
+      this._confirmClose = close
+      window.addEventListener('keydown', onKeydown)
+      this.shadowRoot.append(backdrop)
+      try {
+        cancel.focus({ preventScroll: true })
+      } catch {
+        /* focus is best-effort */
+      }
+    })
   }
 
-  _canLeaveEditor() {
-    return !this._dirty() || window.confirm('有未保存的曲目修改，确定放弃吗？')
+  async _canLeaveBatch() {
+    return !this._state.batch?.trim() || await this._confirm('整行歌词尚未套用到音符，确定丢弃这段文字吗？', { confirmLabel: '丢弃' })
+  }
+
+  async _canLeaveEditor() {
+    return !this._dirty() || await this._confirm('有未保存的曲目修改，确定放弃吗？', { confirmLabel: '放弃' })
   }
 
   _resetLineTools() {
@@ -1077,16 +1144,16 @@ export class SvsPanel extends HTMLElement {
     this._focusLineHeading()
   }
 
-  _selectLine(first) {
-    if (!this._canLeaveBatch()) return
+  async _selectLine(first) {
+    if (!(await this._canLeaveBatch())) return
     this._state.selectedNote = first
     this._state.batch = null
     this._render()
     this._focusLineHeading()
   }
 
-  _changeBreaks(breaks, anchor = this._state.selectedNote) {
-    if (!this._canLeaveBatch() || this._state.editor === null) return
+  async _changeBreaks(breaks, anchor = this._state.selectedNote) {
+    if (!(await this._canLeaveBatch()) || this._state.editor === null) return
     const editor = this._state.editor
     const oldLines = lineBounds(editor.notes, editor.breaks)
     const newLines = lineBounds(editor.notes, breaks)
@@ -1121,8 +1188,8 @@ export class SvsPanel extends HTMLElement {
     this._changeBreaks(editor.breaks.map((index) => (index === active.first ? first : index)), first)
   }
 
-  _undoBreaks() {
-    if (!this._canLeaveBatch() || this._state.editor === null || this._state.previousBreaks === null) return
+  async _undoBreaks() {
+    if (!(await this._canLeaveBatch()) || this._state.editor === null || this._state.previousBreaks === null) return
     const editor = this._state.editor
     const previous = this._state.previousBreaks
     const oldLines = lineBounds(editor.notes, editor.breaks)
@@ -1141,8 +1208,8 @@ export class SvsPanel extends HTMLElement {
     this._focusComposer()
   }
 
-  _cancelBatch() {
-    if (!this._canLeaveBatch()) return
+  async _cancelBatch() {
+    if (!(await this._canLeaveBatch())) return
     this._state.batch = null
     this._render()
     this._focusLineHeading()
@@ -1194,7 +1261,7 @@ export class SvsPanel extends HTMLElement {
 
   async _openSong(id) {
     const state = this._state
-    if (state.editor?.songId === id || !this._canLeaveEditor()) return
+    if (state.editor?.songId === id || !(await this._canLeaveEditor())) return
     state.busy = 'open'
     state.error = ''
     state.notice = ''
@@ -1271,7 +1338,7 @@ export class SvsPanel extends HTMLElement {
   async _onFile(event) {
     const file = event?.target?.files?.[0]
     if (!file) return
-    if (!this._canLeaveEditor()) {
+    if (!(await this._canLeaveEditor())) {
       event.target.value = ''
       return
     }
@@ -1304,7 +1371,7 @@ export class SvsPanel extends HTMLElement {
     const state = this._state
     if (state.analysis === null) return
     if (state.editor?.mode === 'create' && id === state.candidateId) return
-    if (!this._canLeaveEditor()) return
+    if (!(await this._canLeaveEditor())) return
     state.notice = ''
     await this._preview(state.analysis, state.fileName, id, 0)
   }
@@ -1382,8 +1449,11 @@ export class SvsPanel extends HTMLElement {
 
   async _deleteSong(id, label) {
     const state = this._state
-    if (state.editor?.songId === id && !this._canLeaveEditor()) return
-    if (!window.confirm(`删除《${label}》？`)) return
+    const dirtyEdit = state.editor?.songId === id && this._dirty()
+    const question = dirtyEdit
+      ? `删除《${label}》？这首曲目未保存的修改也会丢失。`
+      : `删除《${label}》？`
+    if (!(await this._confirm(question, { confirmLabel: '删除', danger: true }))) return
     state.busy = `rm:${id}`
     state.error = ''
     state.notice = ''
@@ -1403,8 +1473,8 @@ export class SvsPanel extends HTMLElement {
     }
   }
 
-  _closeEditor() {
-    if (!this._canLeaveEditor()) return
+  async _closeEditor() {
+    if (!(await this._canLeaveEditor())) return
     this._state.editor = null
     this._state.candidateId = null
     this._resetLineTools()
@@ -1457,7 +1527,7 @@ export class SvsPanel extends HTMLElement {
   }
 
   async _clearToken() {
-    if (!window.confirm('确定清除本机保存的 DCsynth Token？')) return
+    if (!(await this._confirm('确定清除本机保存的 DCsynth Token？', { confirmLabel: '清除', danger: true }))) return
     await this._saveConfig({ clearDcsynthToken: true })
   }
 }

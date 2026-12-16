@@ -30,6 +30,8 @@ import {
 } from './library.js'
 import { analyze, learn } from './ingest.js'
 import { applyOps, durationSeconds, notesOfLine, parseLines, splitSyllables, breakPositionsAtGaps, buildLines } from './score.js'
+import { compose, composeSummary, renderComposed } from './compose.js'
+import { listSkills, readSkill, installSkill, removeSkill } from './skills.js'
 import { MIN_REST_BEATS, MAX_RENDERED_REST_SECONDS, breathSlots } from './compile.js'
 import { editSong } from './editing.js'
 import {
@@ -135,10 +137,10 @@ export function parseTokens(tokens) {
  * @param {string} command
  * @param {string | undefined} input stdin (only `lyrics update` reads it)
  * @param {{ service: import('./service.js').SvsService }} options
- * @returns {{ output: string }} Text ready for a model or a terminal.
+ * @returns {Promise<{ output: string }>} Text ready for a model or a terminal.
  * @throws {Error} On a usage error or a rule the command breaks.
  */
-export function runCli(command, input, { service }) {
+export async function runCli(command, input, { service }) {
   return runArgv(tokenize(command), input, { service })
 }
 
@@ -147,9 +149,9 @@ export function runCli(command, input, { service }) {
  * @param {string[]} tokens
  * @param {string | undefined} input
  * @param {{ service: import('./service.js').SvsService }} options
- * @returns {{ output: string }}
+ * @returns {Promise<{ output: string }>}
  */
-export function runArgv(tokens, input, { service }) {
+export async function runArgv(tokens, input, { service }) {
   if (tokens.length === 0) return { output: helpText() }
   const { positional, flags } = parseTokens(tokens)
   const [group, verb, ...rest] = positional
@@ -159,6 +161,14 @@ export function runArgv(tokens, input, { service }) {
   if (group === 'caps') {
     if (service === undefined) throw new Error('caps needs the service')
     return { output: renderCaps(service) }
+  }
+
+  if (group === 'guide') {
+    return { output: await guideCommand(verb, rest, flags) }
+  }
+
+  if (group === 'compose') {
+    return { output: composeCommand(input, flags) }
   }
 
   if (group === 'import') {
@@ -216,6 +226,104 @@ export function runArgv(tokens, input, { service }) {
 
 /* ------------------------------------------------------------------ commands */
 
+/**
+ * The core skill inventory: list, read, install and remove SKILL.md guides.
+ * Bundled guides live in `<package>/skills/`, user guides in
+ * `<data dir>/skills/`; a user guide with the same name overrides a bundled one.
+ *
+ * @param {string | undefined} verb `undefined` or `list` lists guides; `install`
+ *   and `remove` manage user guides; anything else is a guide name to read.
+ * @param {string[]} rest positionals after the verb.
+ * @param {Map<string, any>} flags
+ * @returns {Promise<string>}
+ */
+async function guideCommand(verb, rest, flags) {
+  if (verb === undefined || verb === '' || verb === 'list') {
+    if (rest.length > 0) throw new Error('usage: svs guide list [--json]')
+    const skills = listSkills()
+    if (jsonWanted(flags)) {
+      return json({
+        guides: skills.map(({ name, description, source, path, overrides }) => ({
+          name,
+          description,
+          source,
+          path,
+          ...(overrides === undefined ? {} : { overrides }),
+        })),
+      })
+    }
+    if (skills.length === 0) return 'No guides are installed.'
+    const label = (skill) => (skill.overrides === 'bundled' ? 'user, overrides bundled' : skill.source)
+    return [
+      'guides（读法：svs guide <name>；添加：svs guide install <目录|SKILL.md|URL> [--name <名>] [--force]）',
+      ...skills.map((skill) => `  ${skill.name} — ${skill.description || '(no description)'}  [${label(skill)}]`),
+    ].join('\n')
+  }
+  if (verb === 'install') {
+    if (rest.length !== 1) {
+      throw new Error('usage: svs guide install <folder|SKILL.md|http(s)://...> [--name <name>] [--force]')
+    }
+    const nameFlag = flags.get('name')
+    if (nameFlag !== undefined && typeof nameFlag !== 'string') throw new Error('--name needs a value')
+    const installed = await installSkill(rest[0], { name: nameFlag, force: flags.get('force') === true })
+    if (jsonWanted(flags)) return json(installed)
+    const lines = [`Installed skill "${installed.name}" → ${installed.path}`]
+    if (installed.overrides === 'bundled') {
+      lines.push(`It overrides the bundled skill "${installed.name}"; "svs guide remove ${installed.name}" restores the bundled copy.`)
+    }
+    lines.push(`Read it with: svs guide ${installed.name}`)
+    return lines.join('\n')
+  }
+  if (verb === 'remove') {
+    if (rest.length !== 1) throw new Error('usage: svs guide remove <name>')
+    const removed = removeSkill(rest[0])
+    if (jsonWanted(flags)) return json(removed)
+    const tail = removed.revealed === 'bundled' ? ` Bundled skill "${removed.name}" is active again.` : ''
+    return `Removed user skill "${removed.name}".${tail}`
+  }
+  if (rest.length > 0) {
+    throw new Error(`unexpected argument after guide ${JSON.stringify(verb)}; usage: svs guide <name>`)
+  }
+  const skill = readSkill(verb)
+  if (jsonWanted(flags)) {
+    return json({
+      name: skill.name,
+      description: skill.description,
+      source: skill.source,
+      body: skill.body,
+      ...(skill.overrides === undefined ? {} : { overrides: skill.overrides }),
+    })
+  }
+  return skill.body
+}
+
+/**
+ * Write a new song from one JSON score on stdin.
+ *
+ * The payload is the same object `svs_compose` takes, so a shell, a script or
+ * a base without a panel has the exact same capability as the model tool:
+ * `svs compose < score.json`.
+ *
+ * @param {string | undefined} input JSON `{ title, bpm?, meter?, intro?, voice?, lines: [{ notes, lyrics?, annotation? }] }`.
+ * @param {Map<string, any>} flags
+ * @returns {string}
+ * @throws {Error} On missing/invalid JSON or a payload rule.
+ */
+function composeCommand(input, flags) {
+  const text = typeof input === 'string' ? input.trim() : ''
+  if (text === '') {
+    throw new Error('compose reads one JSON score from stdin, like {"title":"晚风","bpm":84,"lines":[{"notes":"E4:1 G4:1","lyrics":"晚 风"}]}')
+  }
+  let payload
+  try {
+    payload = JSON.parse(text)
+  } catch {
+    throw new Error('compose input is not valid JSON; pass {"title":"…","bpm":84,"lines":[{"notes":"E4:1 G4:1","lyrics":"…"}]}')
+  }
+  const summary = composeSummary(compose(payload))
+  return jsonWanted(flags) ? json(summary) : renderComposed(summary)
+}
+
 /** @param {Map<string, any>} flags */
 function songList(flags) {
   const limit = numberFlag(flags, 'limit', 20)
@@ -261,7 +369,7 @@ function songShow(id, flags) {
     `${song.title} (${song.id})`,
     `  lines: ${song.lines.length}   notes: ${song.notes.length}   duration: ${song.durationSec.toFixed(1)}s   bpm: ${song.bpm}   meter: ${song.meter.join('/')}`,
     `  source: ${song.source?.name ?? '?'} (${song.source?.format ?? '?'}, line ${song.candidate?.label ?? '?'})`,
-    `  segmentation: ${song.segmentation?.mode ?? 'gap'}${song.segmentation?.mode === 'gap' ? ` at ${song.segmentation.gapBeats} beats` : ' (breaks moved by hand)'}`,
+    `  segmentation: ${song.segmentation?.mode ?? 'gap'}${segmentationDetail(song.segmentation)}`,
     `  created: ${song.createdAt}   updated: ${song.updatedAt}`,
     `  intro: ${song.intro === '' ? '(none)' : song.intro}`,
     `  annotations: ${annotationCount(song)}`,
@@ -270,6 +378,18 @@ function songShow(id, flags) {
     )),
     ...(Array.isArray(song.variants) && song.variants.length === 0 ? [] : [`  variants: ${(song.variants ?? []).map((variant) => variant.id).join(', ')}`]),
   ].join('\n')
+}
+
+/**
+ * How the stored line breaks came to be, as `song show` prints it.
+ * @param {any} segmentation
+ * @returns {string}
+ */
+function segmentationDetail(segmentation) {
+  const mode = segmentation?.mode ?? 'gap'
+  if (mode === 'gap') return ` at ${segmentation?.gapBeats} beats`
+  if (mode === 'composed') return ' (lines written with the score)'
+  return ' (breaks moved by hand)'
 }
 
 /**
@@ -1185,6 +1305,9 @@ export function helpText() {
     '',
     '## 命令（输出类命令支持 --json：单行 JSON 替代表格）',
     'caps | help',
+    'svs guide [list|<name>] [--json]（技能库：内置+用户技能；guide compose=作曲/写谱流程，写新歌前先读）',
+    'svs guide install <目录|SKILL.md|URL> [--name N] [--force] | remove <name>（添加/删除用户技能；URL 须指向原始 SKILL.md 文本）',
+    'svs compose（stdin 读 JSON 谱面写新歌：{"title","bpm","lines":[{"notes":"E4:0.5 G4:0.5 A4:1","lyrics":"晚 风 轻"}]}；返回 songId）',
     'svs import analyze <file|sha256> | learn <sha256> <candId> [--title T] [--name F] [--transpose N]',
     'svs song brief <id|歌名> [--variant v2]（演唱前看这一屏：每行歌词/音符数/静音/标注 + range 与每行音节数）',
     'svs song list [--limit N] | show <id> | rename <id> <title> | intro <id> [<txt>（省略=清空）] | copy <id> [--title T]',
@@ -1199,8 +1322,15 @@ export function helpText() {
     '- <id> 处可写歌名（精确或不歧义的前缀）；重名/多义时报候选，此时用 id',
     '- break = 1-based 音符号：song breaks sq_1 5,9 → 行2起于音符5，行3起于音符9；音符1恒为行1起点',
     '- 音符全曲从 1 编号：lyrics show 给每行区间，notes show 给音符号',
+    '- 新建曲目（MIDI 导入与 compose 写谱）中未提供歌词的音符默认填“呐”；之后仍可 lyrics update 修改',
     '- --variant v2 按变体读谱；编辑可移动音符，其行/音符号可能异于原曲',
     '- 引号保留空格：song rename sq_1 "晚风 轻"',
+    '',
+    '## compose（写谱，写前先读 svs guide compose）',
+    'lines[].notes 是空格分隔的 token：音高:拍数（C4:1、F#4:0.5、C4:0.25、R:1 休止；拍数省略=1，可写 n/d 分数）；',
+    '音高可用 MIDI 数字（60:1）；音符按书写顺序连续排布，不写 start；行界即分行；',
+    'lyrics 可选且音节数须等于该行音符数，省略时该行每个音符默认填“呐”；第 1 行开头与最后一行末尾不能有 R；',
+    '相同谱面（title/bpm/meter/lines）重复提交返回既有曲目。',
     '',
     '## 加歌',
     '1. import analyze：读上传（文件路径或已缓存 sha256），按轨/声道列出可唱候选及测量事实',

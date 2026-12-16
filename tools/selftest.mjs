@@ -18,6 +18,7 @@
 
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createDcsynthSynth, encodeWav } from '../core/synth/dcsynth.js'
@@ -322,7 +323,13 @@ try {
     assert.equal(song.lines.length, 2)
     assert.equal(song.lines[0].lyric, '晚风穿过旧站台啊')
     assert.equal(song.lines[1].notes, 4)
+    assert.equal(song.lines[1].lyric, '呐呐呐呐')
     assert.equal(song.segmentation.mode, 'gap')
+  })
+  await check('fills missing imported lyrics with the default syllable', () => {
+    assert.equal(song.notes[0].syllable, '晚')
+    assert.equal(song.notes[8].syllable, '呐')
+    assert.equal(song.score.notes[8].lyric, '呐')
   })
 
   console.log('\nline model')
@@ -1258,9 +1265,9 @@ try {
   apply(ctx)
   const published = provided.get('svs')
   const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]))
-  await check('provides ctx.svs and registers three tools', () => {
+  await check('provides ctx.svs and registers four tools', () => {
     assert.ok(published instanceof SvsService)
-    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['svs', 'svs_edit', 'svs_sing'])
+    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['svs', 'svs_compose', 'svs_edit', 'svs_sing'])
   })
   await check('registers the /svs route', () => {
     assert.equal(routes.length, 1)
@@ -1883,9 +1890,12 @@ try {
     const { status, json } = await call(JSON.stringify({ sha256: analyzed.json.sha256, candidateId: 't1c0', gapBeats: 1.5 }), '/svs/api/preview')
     assert.equal(status, 200, JSON.stringify(json))
     assert.equal(json.notes.length, 12)
+    assert.equal(json.notes[0].syllable, '晚')
+    assert.equal(json.notes[8].syllable, '呐')
     assert.equal(json.lines.length, 2)
     assert.equal(json.lines[0].i, 1)
     assert.equal(json.lines[1].first, 8)
+    assert.equal(json.lines[1].lyric, '呐呐呐呐')
   })
   await check('POST /svs/api/songs honours explicit breaks', async () => {
     const analyzed = await call(midi, '/svs/api/analyze?name=test.mid')
@@ -1895,6 +1905,7 @@ try {
     assert.equal(status, 200, JSON.stringify(json))
     const stored = library.getSong(json.song.id)
     assert.deepEqual(stored.lines.map((line) => line.first), [0, 3, 6])
+    assert.equal(stored.lines[0].lyric, '呐呐呐')
     assert.equal(stored.segmentation.mode, 'manual')
   })
   await check('PATCH /svs/api/songs rewrites the lines', async () => {
@@ -1904,7 +1915,7 @@ try {
     assert.equal(patched.status, 200, JSON.stringify(patched.json))
     const stored = library.getSong(target.id)
     assert.deepEqual(stored.lines.map((line) => line.first), [0, 2, 4, 6])
-    assert.equal(stored.lines[0].lyric, '')
+    assert.equal(stored.lines[0].lyric, '呐呐')
   })
   await check('POST saves lyric edits alongside manual breaks while preserving imported notes', async () => {
     const analyzed = await call(midi, '/svs/api/analyze?name=test.mid')
@@ -1936,7 +1947,7 @@ try {
     assert.equal(valid.status, 200, JSON.stringify(valid.json))
     const saved = library.getSong(target.id)
     assert.deepEqual(saved.lines.map((line) => line.first), [0, 2, 4])
-    assert.deepEqual(saved.lines.map((line) => line.lyric), ['晚风', '啦过', '旧站台啊'])
+    assert.deepEqual(saved.lines.map((line) => line.lyric), ['晚风', '啦过', '旧站台啊呐呐呐呐'])
     const invalid = await call(JSON.stringify({
       title: 'not saved', breaks: [5], syllableEdits: [{ index: 2, syllable: '啦' }, { index: 2, syllable: '' }],
     }), url, 'PATCH')
@@ -2184,6 +2195,266 @@ try {
     } finally {
       library.removeSong(copy.id)
     }
+  })
+
+  console.log('\ncompose')
+  const composeModule = await import('../core/compose.js')
+  const composedPayload = {
+    title: '写谱测试', bpm: 90, meter: '3/4', intro: '模型写的曲',
+    lines: [
+      { notes: 'C4:1 D4:1 E4:1 R:1', lyrics: '晚 风 轻', annotation: '轻声' },
+      { notes: 'E4:0.5 D4:0.5 C4:1', lyrics: '吹 过 了' },
+    ],
+  }
+  let composedId = ''
+  await check('compose tokens read fractions, default beats and MIDI numbers', () => {
+    assert.deepEqual(composeModule.parseNoteTokens('C4 D4:1/2 R:1 60:0.25', 'line 1'), [
+      { kind: 'note', midi: 60, beats: 1 },
+      { kind: 'note', midi: 62, beats: 0.5 },
+      { kind: 'rest', beats: 1 },
+      { kind: 'note', midi: 60, beats: 0.25 },
+    ])
+  })
+  await check('svs_compose writes an ordinary singable song with explicit lines', async () => {
+    const value = await byName.svs_compose.execute(composedPayload, {})
+    assert.equal(value.created, true)
+    assert.match(value.songId, /^sq_[0-9a-f]{10}$/)
+    assert.equal(value.lines, 2)
+    assert.equal(value.notes, 6)
+    assert.equal(value.durationSec, 4)
+    assert.equal(value.warning, undefined)
+    composedId = value.songId
+    const stored = library.getSong(composedId)
+    assert.equal(stored.title, '写谱测试')
+    assert.equal(stored.intro, '模型写的曲')
+    assert.equal(stored.bpm, 90)
+    assert.deepEqual(stored.meter, [3, 4])
+    assert.equal(stored.source.format, 'composed')
+    assert.equal(stored.candidate.label, 'written')
+    assert.equal(stored.segmentation.mode, 'composed')
+    assert.equal(stored.manual.lines, true)
+    assert.equal(stored.manual.lyrics, true)
+    assert.equal(stored.manual.annotations, true)
+    assert.equal(stored.score.ticksPerBeat, 1000)
+    assert.deepEqual(stored.score.notes.map((note) => note.lyric), ['晚', '风', '轻', '吹', '过', '了'])
+    assert.equal(stored.score.notes[4].length, 500)
+    assert.deepEqual(stored.lines.map((line) => line.lyric), ['晚风轻', '吹过了'])
+    assert.deepEqual(stored.lines.map((line) => line.first), [0, 3])
+    assert.equal(stored.notes[3].start, 4)
+    assert.equal(stored.annotations.length, 1)
+    assert.equal(stored.annotations[0].line, 1)
+    assert.equal(stored.annotations[0].text, '轻声')
+    const brief = await run(`song brief ${composedId}`)
+    assert.match(brief, /· 2 lines · 6 notes · 4\.0s · /)
+    assert.match(brief, /^1│ 晚风轻 {2}\(3 notes · 1–3\) · rest@3 0\.67s$/m)
+    assert.match(brief, /^2│ 吹过了 {2}\(3 notes · 4–6\)$/m)
+    assert.match(brief, /^sing: range "p1\.\.p2" · 2 entries · syllables 3\/3 · breathe 3$/m)
+    assert.match(await run(`song show ${composedId}`), /segmentation: composed \(lines written with the score\)/)
+    assert.match(await run(`lyrics show ${composedId}`), /↳ \[演唱\] 轻声/)
+  })
+  await check('a composed song sings and takes variants like any learned song', async () => {
+    library.writeConfig({ synthProvider: 'mock' })
+    const sung = await byName.svs_sing.execute({
+      songId: composedId,
+      lines: [{ line: 1, syllables: 'wan feng qing' }, { line: 2, syllables: 'chui guo le' }],
+    }, { signal: new AbortController().signal })
+    assert.equal(sung.status, 'ready')
+    assert.equal(sung.notes, 6)
+    const edited = await byName.svs_edit.execute({ songId: composedId, ops: [{ kind: 'transpose', range: 'p2', semitones: 2 }], name: 'high' }, {})
+    assert.equal(edited.variantId, 'v1')
+  })
+  await check('svs_compose fills missing lyrics with the default syllable', () => {
+    const built = composeModule.buildComposedSong({
+      title: '默认歌词测试',
+      lines: [
+        { notes: 'C4:1 D4:1 R:1', lyrics: '晚 风' },
+        { notes: 'E4:1 G4:1 A4:2' },
+      ],
+    })
+    assert.deepEqual(built.record.score.notes.map((note) => note.lyric), ['晚', '风', '呐', '呐', '呐'])
+    assert.deepEqual(built.record.lines.map((line) => line.lyric), ['晚风', '呐呐呐'])
+    assert.equal(built.record.manual.lyrics, true)
+    const allDefault = composeModule.buildComposedSong({
+      title: '全默认歌词',
+      lines: [{ notes: 'C4:1 D4:1' }],
+    })
+    assert.deepEqual(allDefault.record.score.notes.map((note) => note.lyric), ['呐', '呐'])
+    assert.equal(allDefault.record.manual.lyrics, undefined)
+    const explicit = composeModule.buildComposedSong({
+      title: '全默认歌词',
+      lines: [{ notes: 'C4:1 D4:1', lyrics: '呐 呐' }],
+    })
+    assert.equal(allDefault.record.id, explicit.record.id)
+  })
+  await check('svs_compose returns the existing song for the same score', async () => {
+    const again = await byName.svs_compose.execute({ ...composedPayload, intro: '另一个简介' }, {})
+    assert.equal(again.created, false)
+    assert.equal(again.songId, composedId)
+    assert.equal(library.getSong(composedId).intro, '模型写的曲')
+  })
+  await check('svs_compose validates lyrics, tokens, rests and limits', () => {
+    const base = { title: '错误测试' }
+    assert.throws(() => byName.svs_compose.execute({ ...base, lines: [{ notes: 'C4:1 D4:1', lyrics: '晚' }] }, {}), /line 1 has 2 note\(s\).*1 syllable/)
+    assert.throws(() => byName.svs_compose.execute({ ...base, lines: [{ notes: 'H9:1' }] }, {}), /not a pitch/)
+    assert.throws(() => byName.svs_compose.execute({ ...base, lines: [{ notes: 'SP' }] }, {}), /singing token for svs_sing/)
+    assert.throws(() => byName.svs_compose.execute({ ...base, lines: [{ notes: 'R:1 C4:1' }] }, {}), /line 1 starts with a rest/)
+    assert.throws(() => byName.svs_compose.execute({ ...base, lines: [{ notes: 'C4:1 R:1' }] }, {}), /last line ends with a rest/)
+    assert.throws(() => byName.svs_compose.execute({ ...base, lines: [{ notes: 'C4:3/0' }] }, {}), /zero denominator/)
+    assert.throws(() => byName.svs_compose.execute({ ...base, bpm: 400, lines: [{ notes: 'C4:1' }] }, {}), /bpm must be/)
+    assert.throws(() => byName.svs_compose.execute({ title: ' ', lines: [{ notes: 'C4:1' }] }, {}), /non-empty title/)
+    assert.throws(() => byName.svs_compose.execute({ ...base, lines: [] }, {}), /at least one/)
+    assert.throws(() => byName.svs_compose.execute({ ...base, lines: [{ notes: 'C4:1' }], meter: '4' }, {}), /meter/)
+    assert.equal(library.listSongs().filter((entry) => entry.title === '错误测试').length, 0)
+  })
+  await check('svs_compose warns on an out-of-voice range and a sub-sixteenth rest', async () => {
+    const value = await byName.svs_compose.execute({ title: '低音测试', lines: [{ notes: 'B1:1 R:0.05 C2:1' }] }, {})
+    assert.equal(value.created, true)
+    assert.match(value.warning, /range B1–C2 is outside a typical singing voice/)
+    assert.match(value.warning, /shorter than a sixteenth/)
+    library.removeSong(value.songId)
+  })
+  await check('svs compose reads the same JSON from stdin', async () => {
+    const output = await run('compose', JSON.stringify({ title: 'CLI 写谱', bpm: 120, lines: [{ notes: '60:1 62:1', lyrics: '啦 啦' }] }))
+    assert.match(output, /Wrote sq_[0-9a-f]{10} "CLI 写谱"/)
+    const id = /Wrote (sq_[0-9a-f]{10})/.exec(output)[1]
+    try {
+      assert.equal(library.getSong(id).notes[0].pitch, 'C4')
+      assert.match(await run(`song brief ${id}`), /1│ 啦啦/)
+    } finally {
+      library.removeSong(id)
+    }
+    await assert.rejects(() => run('compose', ''), /JSON/)
+    const jsonOutput = JSON.parse(await run('compose --json', JSON.stringify({ title: 'CLI 写谱二', lines: [{ notes: 'E4:1' }] })))
+    assert.equal(jsonOutput.created, true)
+    assert.equal(library.getSong(jsonOutput.songId).score.notes[0].lyric, '呐')
+    library.removeSong(jsonOutput.songId)
+  })
+  if (composedId !== '') library.removeSong(composedId)
+
+  console.log('\nskills')
+  const skillsModule = await import('../core/skills.js')
+  await check('core skills list and read the bundled compose guide', () => {
+    const listed = skillsModule.listSkills()
+    assert.deepEqual(listed.map((skill) => skill.name), ['compose'])
+    assert.equal(listed[0].source, 'bundled')
+    assert.match(listed[0].path, /skills[\\/]compose[\\/]SKILL\.md$/)
+    assert.ok(listed[0].description.length > 0)
+    const skill = skillsModule.readSkill('compose')
+    assert.equal(skill.name, 'compose')
+    assert.equal(skill.source, 'bundled')
+    assert.ok(skill.body.trim().length > 0)
+    assert.throws(() => skillsModule.readSkill('../compose'), /invalid guide name/)
+    assert.throws(() => skillsModule.readSkill('nope'), /no guide named/)
+  })
+  await check('svs guide lists and returns the core compose skill', async () => {
+    const listed = await run('guide')
+    assert.match(listed, /compose — /)
+    assert.match(listed, /\[bundled\]/)
+    const body = await run('guide compose')
+    assert.ok(body.trim().length > 0)
+    const parsed = JSON.parse(await run('guide compose --json'))
+    assert.equal(parsed.name, 'compose')
+    assert.equal(parsed.source, 'bundled')
+    assert.ok(parsed.description.length > 0)
+    assert.ok(parsed.body.trim().length > 0)
+    const jsonList = JSON.parse(await run('guide list --json'))
+    assert.deepEqual(jsonList.guides.map((guide) => guide.name), ['compose'])
+    assert.equal(jsonList.guides[0].source, 'bundled')
+    await assert.rejects(() => run('guide nope'), /no guide named/)
+    assert.match(await run('help'), /guide \[list\|<name>\]/)
+    assert.match(await run('help'), /guide install/)
+  })
+
+  const skillFixtures = join(tempHome, 'skill-fixtures')
+  const localSkillDir = join(skillFixtures, 'local-demo')
+  mkdirSync(join(localSkillDir, 'references'), { recursive: true })
+  writeFileSync(join(localSkillDir, 'SKILL.md'), '---\nname: local-demo\ndescription: 本地示例技能：测试安装与资源复制。\n---\n\n# Local Demo\n')
+  writeFileSync(join(localSkillDir, 'references', 'note.txt'), 'kept\n')
+  const userSkillsRoot = join(tempHome, 'svs', 'skills')
+
+  await check('guide install copies a local skill folder with its resources', async () => {
+    await assert.rejects(() => run('guide remove compose'), /bundled and cannot be removed/)
+    const installed = JSON.parse(await run(`guide install "${localSkillDir}" --json`))
+    assert.equal(installed.name, 'local-demo')
+    assert.equal(installed.description, '本地示例技能：测试安装与资源复制。')
+    assert.equal(installed.source, 'user')
+    assert.equal(installed.path, join(userSkillsRoot, 'local-demo', 'SKILL.md'))
+    assert.equal(existsSync(join(userSkillsRoot, 'local-demo', 'references', 'note.txt')), true)
+    assert.match(await run('guide'), /local-demo — .*\[user\]/)
+    assert.match(await run('guide local-demo'), /^# Local Demo/)
+    const detail = JSON.parse(await run('guide local-demo --json'))
+    assert.equal(detail.source, 'user')
+    const listed = JSON.parse(await run('guide list --json'))
+    assert.deepEqual(listed.guides.map((guide) => guide.name), ['compose', 'local-demo'])
+    assert.equal(listed.guides.find((guide) => guide.name === 'local-demo').source, 'user')
+  })
+  await check('guide install validates conflicts, --force, files and reserved names', async () => {
+    await assert.rejects(() => run(`guide install "${localSkillDir}"`), /already installed as a user skill/)
+    const markdown = join(skillFixtures, 'single.md')
+    writeFileSync(markdown, '---\nname: single-skill\ndescription: 单文件技能。\n---\n\n# Single\n')
+    const installed = JSON.parse(await run(`guide install "${markdown}" --json`))
+    assert.equal(installed.name, 'single-skill')
+    assert.equal(existsSync(join(userSkillsRoot, 'single-skill', 'SKILL.md')), true)
+    const alias = JSON.parse(await run(`guide install "${markdown}" --name single-alias --json`))
+    assert.equal(alias.name, 'single-alias')
+    const bad = join(skillFixtures, 'bad.md')
+    writeFileSync(bad, '# no frontmatter\n')
+    await assert.rejects(() => run(`guide install "${bad}"`), /frontmatter/)
+    const reserved = join(skillFixtures, 'reserved.md')
+    writeFileSync(reserved, '---\nname: list\ndescription: 保留了名字。\n---\n# x\n')
+    await assert.rejects(() => run(`guide install "${reserved}"`), /reserved/)
+    const noName = join(skillFixtures, 'noname.md')
+    writeFileSync(noName, '---\ndescription: 没有名字。\n---\n# no name\n')
+    await assert.rejects(() => run(`guide install "${noName}" --name 'Bad Name'`), /must use lowercase letters/)
+    writeFileSync(join(localSkillDir, 'SKILL.md'), '---\nname: local-demo\ndescription: 更新后的本地技能。\n---\n\n# Local Demo v2\n')
+    const replaced = JSON.parse(await run(`guide install "${localSkillDir}" --force --json`))
+    assert.equal(replaced.replaced, true)
+    assert.match(await run('guide local-demo'), /^# Local Demo v2/)
+    const overrideDir = join(skillFixtures, 'compose')
+    mkdirSync(overrideDir, { recursive: true })
+    writeFileSync(join(overrideDir, 'SKILL.md'), '---\nname: compose\ndescription: 覆盖内置作曲技能。\n---\n\n# Custom Compose\n')
+    await assert.rejects(() => run(`guide install "${overrideDir}"`), /bundled; pass --force/)
+    const overridden = JSON.parse(await run(`guide install "${overrideDir}" --force --json`))
+    assert.equal(overridden.overrides, 'bundled')
+    assert.match(await run('guide compose'), /^# Custom Compose/)
+    assert.equal(JSON.parse(await run('guide compose --json')).source, 'user')
+    assert.match(await run('guide'), /compose — .*\[user, overrides bundled\]/)
+    const removed = JSON.parse(await run('guide remove compose --json'))
+    assert.equal(removed.revealed, 'bundled')
+    assert.ok((await run('guide compose')).trim().length > 0)
+    assert.match(await run('guide'), /compose — .*\[bundled\]/)
+    await run('guide remove single-skill')
+    await run('guide remove single-alias')
+    await run('guide remove local-demo')
+    await assert.rejects(() => run('guide remove local-demo'), /no user guide named/)
+  })
+  await check('guide install fetches a raw SKILL.md URL and rejects HTML or 404', async () => {
+    const server = createServer((request, response) => {
+      if (request.url === '/skill.md') {
+        response.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' })
+        response.end('---\nname: remote-skill\ndescription: 来自 HTTP 的技能。\n---\n\n# Remote Skill\n')
+      } else if (request.url === '/page') {
+        response.writeHead(200, { 'content-type': 'text/html' })
+        response.end('<!doctype html><title>not a skill</title>')
+      } else {
+        response.writeHead(404, { 'content-type': 'text/plain' })
+        response.end('missing')
+      }
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const port = server.address().port
+    try {
+      const installed = JSON.parse(await run(`guide install "http://127.0.0.1:${port}/skill.md" --json`))
+      assert.equal(installed.name, 'remote-skill')
+      assert.equal(installed.source, 'user')
+      assert.match(await run('guide remote-skill'), /^# Remote Skill/)
+      await assert.rejects(() => run(`guide install "http://127.0.0.1:${port}/missing"`), /HTTP 404/)
+      await assert.rejects(() => run(`guide install "http://127.0.0.1:${port}/page"`), /not a SKILL\.md/)
+    } finally {
+      await new Promise((done) => server.close(done))
+    }
+    await run('guide remove remote-skill')
+    assert.deepEqual(JSON.parse(await run('guide list --json')).guides.map((guide) => guide.name), ['compose'])
   })
 
   console.log(failures === 0 ? '\nall checks passed\n' : `\n${failures} check(s) failed\n`)
