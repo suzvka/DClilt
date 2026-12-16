@@ -210,6 +210,7 @@ async function renderPhrase(provider, request, segments, index, secondsPerBeat, 
     bpm: request.bpm,
     meter: request.meter,
     ...(request.voice === undefined ? {} : { voice: request.voice }),
+    ...(request.language === undefined ? {} : { language: request.language }),
   }
 
   try {

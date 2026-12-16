@@ -143,7 +143,7 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 |---|---|
 | `svs` | 曲库命令行：`song brief`（演唱前的一屏）、`song list/show`、`lyrics show`、`notes show`、`annotations show`、`guide`（技能库：`guide list` 列内置+用户技能、`guide <name>` 读正文、`guide compose` 读内置作曲指南；写入模式下还可用 `guide install <目录|SKILL.md|URL> [--name N] [--force]`、`guide remove <name>`）、`caps`、`help`；写入模式下还有 `import analyze/learn`（学习新曲）、`compose`（stdin JSON 写谱）、改名、简介、复制、断行、删除、注释增删改 |
 | `svs_compose` | 直接写谱新建曲目：每行一串 `音高:拍数` token（`C4:1 F#4:0.5 R:1`）+ 可选歌词（省略则该行每个音符默认“呐”），返回 songId；仅在 `allow_writes=true` 时注册 |
-| `svs_sing` | 演唱歌曲或变体，必须带 `lines`（每行一项，每行一个音符一个拼音音节），阻塞等待合成，并把音频直接发进当前会话；`songId` 可以直接写歌名 |
+| `svs_sing` | 演唱歌曲或变体，必须带 `lines`（每行一项，每个音符一个发音音节）和 `language`（如 `zh`、`en`，须为声库支持的演唱语言），阻塞等待合成，并把音频直接发进当前会话；`songId` 可以直接写歌名 |
 | `svs_edit` | 按行区间创建变体（变调、移位、删音、改词）；仅在 `allow_writes=true` 时注册 |
 
 插件 ZIP 把 core 默认的 `skills/compose/SKILL.md` 放在插件根 `skills/` 下，AstrBot 的 SkillManager 会自动把它列为插件技能 `compose`（只读、默认启用）；模型读到技能描述后，用 `svs` 的 `guide compose` 即可取到同一份正文，不依赖 Computer Use 或文件读取工具。用户在曲库数据目录 `/skills` 下通过 `guide install` 添加的自定义技能由 core 技能库统一管理，通过 `svs guide list` / `guide <name>` 读取；`guide install` 与 `guide remove` 属于写操作，受 `allow_writes` 限制。
@@ -160,7 +160,7 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 
 唱《晚风》的主歌
 → svs song brief sq_1a2b3c
-→ svs_sing songId=sq_1a2b3c range=p1..p8 lines=[{"line":1,"syllables":"wan feng qing qing chui guo …"}]
+→ svs_sing songId=sq_1a2b3c range=p1..p8 language=zh lines=[{"line":1,"syllables":"wan feng qing qing chui guo …"}]
 
 把《晚风》第二行歌词改成「晚风轻轻吹过」
 → svs lyrics show sq_1a2b3c --lines 2
@@ -168,15 +168,17 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 
 把副歌降两个半音再唱一遍
 → svs_edit songId=sq_1a2b3c ops=[{"kind":"transpose","range":"p5..p8","semitones":-2}]
-→ svs_sing songId=sq_1a2b3c variantId=v1 range=p5..p8 lines=[{"line":5,"syllables":"wan feng qing qing chui guo …"}]
+→ svs_sing songId=sq_1a2b3c variantId=v1 range=p5..p8 language=zh lines=[{"line":5,"syllables":"wan feng qing qing chui guo …"}]
 ```
 
-`svs_sing` 按行提交歌词：`lines` 每项对应一行，`syllables` 里每个音符一个无声调拼音音节、空格分隔，休止写
-`SP`、呼吸写 `AP`。先 `svs song brief sq_xxx` 一屏拿到每行的行号、音符数，以及可直接照抄的 `range`、每行
+`svs_sing` 按行提交歌词：`lines` 每项对应一行，`syllables` 里每个音符一个发音音节、空格分隔，休止写
+`SP`、呼吸写 `AP`；必须显式传 `language`（如 `zh`、`en`，须为所选声库支持的演唱语言）：zh 写无声调拼音
+（汉字被拒），其他语言按该语言书写，英文一音符一音节、多音节词拆开写（如 `hel lo`）。
+先 `svs song brief sq_xxx` 一屏拿到每行的行号、音符数，以及可直接照抄的 `range`、每行
 音节数与可换气的音符号（末行 `· breathe 21, 33, …`：行内静音 ≥0.15 秒即可换气，行末要先让 0.3 秒给下一句，
 故需 ≥0.45 秒；brief 只列真正可用的位置，别的位置在送唱前就会被拒绝）；唱变体时 brief 加 `--variant v1`，因为变体的编辑
 可能重新分行，行号与音符数会和原曲不同。合成服务只按这串音节发音，不会自己把汉字转成读音，所以多音字要在
-这里写对。音节数量不符、或序列里出现汉字，都会被直接拒绝。可选的 `breatheAfter` 用一个音符编号列表指定
+这里写对。音节数量不符会被直接拒绝；zh 下序列里出现汉字也会被拒绝。可选的 `breatheAfter` 用一个音符编号列表指定
 换气位置，取 brief 末行那份即可。
 
 ## 发送行为

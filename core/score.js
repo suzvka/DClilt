@@ -346,7 +346,10 @@ const HANZI = /[\u3400-\u9fff\uf900-\ufaff]/
  * @param {object} song
  * @param {SongNote[]} notes
  * @param {object[]} lines Line summaries derived from `score` + `breaks`.
- * @param {{ range?: string, lyrics?: { line: number, syllables: string }[], syllables?: string, breatheAfter?: number[], voice?: string }} options
+ * @param {{ range?: string, lyrics?: { line: number, syllables: string }[], syllables?: string, breatheAfter?: number[], voice?: string, language?: string }} options
+ *   `language` is the short code of the lyrics (e.g. "zh", "en"); omitted keeps the
+ *   legacy zh rules. Only the zh rules (hanzi refusal, pinyin wording) depend on
+ *   it — other languages pass tokens through untouched and carry the code out.
  * @returns {import('./contracts.js').SynthesisRequest}
  * @throws {Error} When the lyrics are missing or do not fit the range, a breath
  *   has no silence to go in, or two notes of the range start at the same beat.
@@ -356,9 +359,11 @@ export function singPayload(song, notes, lines, options) {
   const range = resolveRange(options.range, lines)
   const slice = notes.slice(range.first, range.last + 1)
   const where = options.range === undefined || options.range === '' ? 'the whole song' : `range ${options.range}`
+  const rawLanguage = typeof options.language === 'string' ? options.language.trim() : ''
+  const zhRules = rawLanguage === '' || rawLanguage.toLowerCase() === 'zh'
   const syllables = options.lyrics === undefined
-    ? flatSyllables(options.syllables, slice.length, where)
-    : lineSyllables(options.lyrics, lines, range, where)
+    ? flatSyllables(options.syllables, slice.length, where, zhRules)
+    : lineSyllables(options.lyrics, lines, range, where, zhRules)
   const firstStart = slice[0].start
   // Each line goes to the service as a phrase of its own, so the silence before
   // a line is written here and never has to be sung. A cut only falls where the
@@ -381,6 +386,7 @@ export function singPayload(song, notes, lines, options) {
     bpm,
     meter: song.meter,
     ...(options.voice === undefined || options.voice === '' ? {} : { voice: options.voice }),
+    ...(rawLanguage === '' ? {} : { language: rawLanguage.toLowerCase() }),
     timing: compiled.timing,
     ...(compiled.warnings.length === 0 ? {} : { warnings: compiled.warnings }),
   }
@@ -393,11 +399,12 @@ export function singPayload(song, notes, lines, options) {
  * @param {object[]} lines Line summaries derived from `score` + `breaks`.
  * @param {{ first: number, last: number, from: number, to: number }} range
  * @param {string} where
+ * @param {boolean} [zhRules] Refuse hanzi tokens (zh is pronunciation-as-input).
  * @returns {string[]}
  * @throws {Error} Naming the line that is missing, repeated, outside the range
  *   or of the wrong length.
  */
-function lineSyllables(entries, lines, range, where) {
+function lineSyllables(entries, lines, range, where, zhRules = true) {
   if (!Array.isArray(entries)) throw new Error(`"lines" must be an array of { line, syllables }, one entry per line of ${where}`)
   /** @type {Map<number, string>} */
   const given = new Map()
@@ -427,7 +434,7 @@ function lineSyllables(entries, lines, range, where) {
       throw new Error(`line ${line} has ${count} note(s) but its "syllables" has ${tokens.length} syllable(s); give exactly ${count}, one per note`)
     }
     for (const [index, token] of tokens.entries()) {
-      if (HANZI.test(token)) {
+      if (zhRules && HANZI.test(token)) {
         throw new Error(`line ${line} syllable ${index + 1} is ${JSON.stringify(token)}; the synth request carries these tokens verbatim, so write it as pinyin (for example "hang" for 行)`)
       }
     }
@@ -442,18 +449,19 @@ function lineSyllables(entries, lines, range, where) {
  * @param {unknown} text Space-separated syllables, one per note.
  * @param {number} count How many notes the range has.
  * @param {string} where
+ * @param {boolean} [zhRules] Refuse hanzi tokens (zh is pronunciation-as-input).
  * @returns {string[]}
  * @throws {Error} When the sequence is missing, of the wrong length, or holds a hanzi.
  */
-function flatSyllables(text, count, where) {
+function flatSyllables(text, count, where, zhRules = true) {
   const tokens = parseSyllables(text)
   if (tokens.length === 0) {
-    throw new Error(`svs_sing needs "syllables" for ${where}: ${count} space-separated pinyin syllable(s), one per note (SP silences a note, AP makes it a breath)`)
+    throw new Error(`svs_sing needs "syllables" for ${where}: ${count} space-separated syllable(s), one per note (SP silences a note, AP makes it a breath)`)
   }
   if (tokens.length !== count) {
     throw new Error(`${where} has ${count} note(s) but the syllable sequence has ${tokens.length} syllable(s); give exactly ${count}`)
   }
-  const hanziIndex = tokens.findIndex((token) => HANZI.test(token))
+  const hanziIndex = zhRules ? tokens.findIndex((token) => HANZI.test(token)) : -1
   if (hanziIndex >= 0) {
     throw new Error(`syllable ${hanziIndex + 1} is ${JSON.stringify(tokens[hanziIndex])}; the synth request carries these tokens verbatim, so write that note as pinyin (for example "hang" for 行)`)
   }

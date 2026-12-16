@@ -36,13 +36,13 @@ async function execute(svs, [verb, ...args]) {
   if (verb === 'config') return config(args.filter(x => x !== '--json'))
   const { values: opt, positionals: [id, ...extra] } = parseArgs({ args, allowPositionals: true, options: {
     'read-only': { type: 'boolean' }, json: { type: 'boolean' },
-    ...Object.fromEntries('range voice variant wait ops name args syllables'.split(' ').map(k => [k, { type: 'string' }]))
+    ...Object.fromEntries('range voice variant wait ops name args syllables language'.split(' ').map(k => [k, { type: 'string' }]))
   } })
   if (!id || extra.length) throw Error('Expected one song id or tool name')
   const tool = verb === 'tool' ? id : 'svs_' + verb
   const input = verb === 'tool' ? JSON.parse(opt.args ?? await stdin()) : verb === 'edit'
     ? { songId: id, ops: JSON.parse(opt.ops ?? await stdin()), name: opt.name }
-    : { songId: id, variantId: opt.variant, range: opt.range, voice: opt.voice, syllables: opt.syllables }
+    : { songId: id, variantId: opt.variant, range: opt.range, voice: opt.voice, language: opt.language, syllables: opt.syllables }
   if (opt['read-only'] && tool !== 'svs_sing') {
     const [group, action] = parseTokens(tokenize(String(input.command ?? ''))).positional
     const readable = group === 'help' || group === 'caps' ||
@@ -78,7 +78,7 @@ try {
   } else {
     const input = argv[0] === 'compose' || argv.includes('update') ? await stdin() : undefined
     console.log((await runArgv(argv, input, { service: svs.service })).output)
-    if (!argv.length || argv[0] === 'help') console.log('Local only: [--data-dir DIR] config get/set/unset | compose < score.json | edit ID --ops JSON | sing ID --syllables "wan feng ..." [--wait MS] | tool NAME --args JSON')
+    if (!argv.length || argv[0] === 'help') console.log('Local only: [--data-dir DIR] config get/set/unset | compose < score.json | edit ID --ops JSON | sing ID --language zh --syllables "wan feng ..." [--wait MS] | tool NAME --args JSON')
   }
 } catch (error) {
   console.error('svs: ' + error.message)

@@ -204,11 +204,13 @@ class SingingPlugin(Star):
                 # Blocking mode has no job to collect: the call itself waits and
                 # delivers the audio, so a model must not retry or poll.
                 spec['parameters']['properties'].pop('jobId', None)
-                spec['parameters']['required'] = ['songId', 'lines']
+                spec['parameters']['required'] = ['songId', 'lines', 'language']
                 spec['parameters']['properties']['songId']['description'] = '歌曲 id 或歌名（精确或不歧义的前缀）'
                 spec['description'] = (
                     '演唱曲库中的歌曲或变体，按行提交歌词：lines 为每行一项 {"line": 2, "syllables": "wan feng chuan guo"}，'
-                    '每行一个无声调拼音音节对一个音符（休止写 SP、呼吸写 AP），数量必须与该行音符数一致，'
+                    '每行一个音符一个发音音节，数量必须与该行音符数一致；必须显式传 language（歌词语言短码，如 zh、en，须为所选声库支持的演唱语言）：'
+                    'zh 写无声调拼音（汉字被拒），en 写英文音节（一音符一音节、多音节词拆开填写，如 "hel lo"），其他语言同理；'
+                    '休止写 SP、呼吸写 AP。'
                     '行号、每行音符数与 range 取自 svs 的 "song brief <id 或歌名>"；不传 range 时按 lines 覆盖的行推断。'
                     '可选 breatheAfter 只取 brief 末行 breathe 列出的音符号（行末静音要先让 0.3 秒给下一句，不可用的位置会被拒绝）。'
                     '等待合成结束并自动把音频发送到当前会话，成功后不要重复调用。'

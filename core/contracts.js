@@ -137,6 +137,8 @@
  * @property {number} bpm
  * @property {[number, number]} meter
  * @property {string} [voice] Voicebank id for providers that use one (e.g. DCsynth singer).
+ * @property {string} [language] Lyric language (short code, e.g. "zh", "en"); omitted lets
+ *   the provider pick the voicebank's default language.
  * @property {{ rests: number, breaths: number, shortened: number }} [timing] What the compiler inserted or cut short.
  * @property {{ first: number, last: number }[]} [segments] Where the request may be cut, as inclusive
  *   ranges of `notes`. The rest between two ranges is not sent to the service: the

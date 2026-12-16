@@ -16,9 +16,10 @@
  * 200 { url } | { audioBase64, format? } | <audio bytes>
  * ```
  *
- * `notes[].syllable` is one pinyin syllable supplied by the caller and
- * `lyrics` is the same sequence, space-separated: this provider must not
- * assume the service will convert characters to phonemes.
+ * `notes[].syllable` is one syllable supplied by the caller (toneless pinyin
+ * for the default zh; other languages follow the voicebank) and `lyrics` is
+ * the same sequence, space-separated: this provider must not assume the
+ * service will convert characters to phonemes.
  *
  * @module svs/core/synth/http
  */

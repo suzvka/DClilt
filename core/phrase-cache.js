@@ -6,7 +6,7 @@
  * and only the missing ones are sent.
  *
  * A phrase is identified by the request that produced it: provider, words,
- * notes, tempo and voice. Two phrases with the same signature would be the
+ * notes, tempo, voice and language. Two phrases with the same signature would be the
  * same audio, so reusing it cannot change the song.
  *
  * @module svs/core/phrase-cache
@@ -16,13 +16,21 @@ import { createHash } from 'node:crypto'
 
 /**
  * @param {string} providerId
- * @param {{ notes: object[], lyrics: string, bpm: number, meter?: number[], voice?: string }} phrase
+ * @param {{ notes: object[], lyrics: string, bpm: number, meter?: number[], voice?: string, language?: string }} phrase
  * @returns {string} Stable identity of this phrase request.
  */
 export function phraseSignature(providerId, phrase) {
   const notes = phrase.notes.map((note) => [note.midi, note.start, note.dur, note.syllable, note.role ?? 'sing'])
   return createHash('sha256')
-    .update(JSON.stringify({ providerId, notes, lyrics: phrase.lyrics, bpm: phrase.bpm, meter: phrase.meter ?? null, voice: phrase.voice ?? null }))
+    .update(JSON.stringify({
+      providerId,
+      notes,
+      lyrics: phrase.lyrics,
+      bpm: phrase.bpm,
+      meter: phrase.meter ?? null,
+      voice: phrase.voice ?? null,
+      language: phrase.language ?? null,
+    }))
     .digest('hex')
 }
 

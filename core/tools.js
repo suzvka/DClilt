@@ -133,8 +133,9 @@ function editTool(service) {
 function singTool({ service, jobs, mediaUrl, phrases }) {
   return {
     name: 'svs_sing',
-    description: `逐行演唱歌曲或变体。行号、每行音符数与 range 见 "svs song brief <songId>"（变体加 --variant <variantId>）；
-音节自行转写，合成 API 原样接收、不转汉字。
+    description: `逐行演唱歌曲或变体。必须显式传 language（歌词语言短码，如 zh、en；须为所选声库支持的演唱语言）：
+zh 写无声调拼音（如 "wan feng chuan guo"，汉字被拒），en 写英文音节（一音符一音节，多音节词拆开填写，如 "hel lo"），其他语言同理。syllables 由调用方转写，合成 API 原样接收、不转汉字。
+行号、每行音符数与 range 见 "svs song brief <songId>"（变体加 --variant <variantId>）。
 标注仅供参考（拼音/气口/音域），不发给合成服务；变体无自有标注，演唱前不带 --variant 读原曲标注。
 渲染超时返回 pending+jobId：稍后以同一 jobId 收取，勿循环轮询，宿主可能主动通知。`,
     parameters: {
@@ -150,7 +151,7 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
             type: 'object', additionalProperties: false, required: ['line', 'syllables'],
             properties: {
               line: { type: 'integer', description: '1-based 行号，同 "svs song brief" 编号。' },
-              syllables: { type: 'string', description: '空格分隔，每音符一个无声调拼音（汉字被拒）；SP=休止一音符，AP=一音符作气口；音符间静默已含，勿加 token。' },
+              syllables: { type: 'string', description: '空格分隔，每音符一个发音音节；按 language 书写：zh 为无声调拼音（汉字被拒），en 为英文音节（一音符一音节，多音节词拆开填写）；SP=休止一音符，AP=一音符作气口；音符间静默已含，勿加 token。' },
             },
           },
         },
@@ -160,6 +161,7 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
           items: { type: 'integer' },
         },
         voice: { type: 'string', description: '音源 id；默认用配置音源。' },
+        language: { type: 'string', description: '必填。歌词语言短码（如 zh、en），须为所选声库支持的演唱语言；zh 写无声调拼音，en 写英文音节。' },
         jobId: { type: 'string', description: '收取此前 pending 的渲染。' },
       },
     },
@@ -206,7 +208,7 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
       const hasLines = Array.isArray(args.lines) && args.lines.length > 0
       const flat = typeof args.syllables === 'string' && args.syllables.trim() !== ''
       if (!hasLines && !flat) {
-        throw new Error('svs_sing 需要 "lines"：range 内每行一项，每音符一个拼音音节（SP=休止，AP=气口）；'
+        throw new Error('svs_sing 需要 "lines"：range 内每行一项，每音符一个音节（按 language 书写：zh 无声调拼音，其他语言按声库支持语言；SP=休止，AP=气口）；'
           + '行号、音符数与 range 见 "svs song brief <songId>"')
       }
 
@@ -216,6 +218,10 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
       // it wants: without this, `lines: 1..11` of a 17-line song is refused for
       // not covering line 12, which is a round trip bought with nothing.
       const range = spokenRange(args.range, args.lines)
+      if (typeof args.language !== 'string' || args.language.trim() === '') {
+        throw new Error('svs_sing 需要显式传 language（歌词语言短码，如 "zh"、"en"；须为所选声库支持的演唱语言：zh 写无声调拼音，en 写英文音节）')
+      }
+      const language = args.language.trim().toLowerCase()
       const provider = service.resolveSynth(config.synthProvider)
       const voice = args.voice ?? (config.defaultVoice === '' ? undefined : config.defaultVoice)
       const singer = config.dcsynthSinger || ''
@@ -223,9 +229,10 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
         range,
         ...(hasLines ? { lyrics: args.lines } : { syllables: args.syllables }),
         ...(args.breatheAfter === undefined ? {} : { breatheAfter: args.breatheAfter }),
+        language,
         ...(provider.id === 'dcsynth' && singer !== '' ? { voice: singer } : voice === undefined ? {} : { voice }),
       })
-      const key = [song.id, args.variantId ?? '', range ?? 'all', voice ?? '', provider.id, request.notes.length, request.bpm, request.lyrics].join('|')
+      const key = [song.id, args.variantId ?? '', range ?? 'all', voice ?? '', language, provider.id, request.notes.length, request.bpm, request.lyrics].join('|')
       // The compiler's rests and breaths are part of the request but not of the
       // song the caller wrote lyrics for, so they are counted and reported apart.
       const sung = request.notes.filter((note) => note.role === 'sing').length
@@ -396,7 +403,7 @@ function composeTool() {
 把每行的音符直接写成一首可唱的曲目存入曲库，返回 songId（之后照常 song brief + svs_sing 演唱，改词/断行/注释用 svs 命令，变体用 svs_edit）。
 输入：title + lines，每行一项，行界就是曲目的分行。lines[].notes 为空格分隔的 token：音高:拍数，如 "E4:0.5 G4:0.5 A4:1 G4:0.5 E4:0.5 C4:2 R:0.5" —— 音高用科学音名（C4、F#4、Bb3）或 MIDI 数字（60），R=休止（推进时间不发声），拍数可写小数或分数（0.25、0.5、1/2），省略=1 拍。音符按书写顺序连续排布（天然单声部，不写 start）；第 1 行开头与最后一行末尾不能有 R。
 lines[].lyrics 可选，音节数须等于该行音符数（CJK 每字一音节，其他按空格分；省略则该行每个音符默认填“呐”）；lines[].annotation 可选，一行演唱提示（存为 sing 标注）。
-相同谱面（title/bpm/meter/lines）重复提交返回既有曲目（created=false），改已有歌曲不要重复写谱。歌词拼音不在写谱时给：svs_sing 时每个音符一个拼音音节。`,
+相同谱面（title/bpm/meter/lines）重复提交返回既有曲目（created=false），改已有歌曲不要重复写谱。歌词发音不在写谱时给：svs_sing 时每个音符给一个发音音节并显式传 language（zh 无声调拼音，其他语言按声库支持语言）。`,
     parameters: {
       type: 'object', additionalProperties: false, required: ['title', 'lines'],
       properties: {

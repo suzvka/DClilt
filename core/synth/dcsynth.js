@@ -55,10 +55,21 @@ export function createDcsynthSynth(readConfig) {
       const config = readConfig()
       const singer = config.dcsynthSinger || request.voice || ''
       if (!singer) throw new Error('请先在「合成服务设置」选择 DCsynth 声库。')
+      // The caller names the language explicitly; empty stays legacy zh rules
+      // (hanzi refusal, pinyin wording) and leaves the field out of the payload.
+      const language = typeof request.language === 'string' ? request.language.trim().toLowerCase() : ''
+      const zhRules = language === '' || language === 'zh'
       const missing = request.notes.flatMap((note, index) => typeof note.syllable !== 'string' || note.syllable.trim() === '' ? [index + 1] : [])
-      if (missing.length) throw new Error(`曲目尚有 ${missing.length} 个音符没有音节（第 ${missing.slice(0, 12).join('、')}${missing.length > 12 ? '…' : ''} 个音符）；每个音符都要有一个拼音音节，休止写 SP、呼吸写 AP。`)
-      const hanzi = request.notes.findIndex((note) => /[\u3400-\u9fff\uf900-\ufaff]/.test(note.syllable))
-      if (hanzi >= 0) throw new Error(`第 ${hanzi + 1} 个音符的音节是汉字 ${JSON.stringify(request.notes[hanzi].syllable.trim())}；SVS API 只接收拼音音节，请改用无声调拼音（例如「行」写 hang）。`)
+      if (missing.length) {
+        const list = `第 ${missing.slice(0, 12).join('、')}${missing.length > 12 ? '…' : ''} 个音符`
+        throw new Error(zhRules
+          ? `曲目尚有 ${missing.length} 个音符没有音节（${list}）；每个音符都要有一个拼音音节，休止写 SP、呼吸写 AP。`
+          : `曲目尚有 ${missing.length} 个音符没有音节（${list}）；每个音符都要有一个发音音节，休止写 SP、呼吸写 AP。`)
+      }
+      if (zhRules) {
+        const hanzi = request.notes.findIndex((note) => /[\u3400-\u9fff\uf900-\ufaff]/.test(note.syllable))
+        if (hanzi >= 0) throw new Error(`第 ${hanzi + 1} 个音符的音节是汉字 ${JSON.stringify(request.notes[hanzi].syllable.trim())}；SVS API 只接收拼音音节，请改用无声调拼音（例如「行」写 hang）。`)
+      }
 
       const base = String(config.dcsynthBaseUrl || DEFAULT_DCSYNTH_BASE_URL).replace(/\/+$/, '')
       let root
@@ -76,7 +87,7 @@ export function createDcsynthSynth(readConfig) {
         version: 1,
         singer,
         ...(config.dcsynthSpeaker ? { speaker: config.dcsynthSpeaker } : {}),
-        language: 'zh',
+        ...(language === '' ? {} : { language }),
         notes: request.notes.map((note) => ({
           lyric: note.syllable.trim(),
           midi: note.midi,

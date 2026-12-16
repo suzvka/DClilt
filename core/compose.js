@@ -361,7 +361,7 @@ export function renderComposed(value) {
     ? `Wrote ${value.songId} "${value.title}" — ${size}.`
     : `${value.songId} "${value.title}" already holds this score (${size}); nothing new was stored — edit it instead of composing it again.`
   const warning = value.warning === undefined ? '' : `\nWarning: ${value.warning}`
-  return `${head}${warning}\nNext: svs song brief ${value.songId} for the range and syllable counts, then svs_sing with pinyin syllables.`
+  return `${head}${warning}\nNext: svs song brief ${value.songId} for the range and syllable counts, then svs_sing with an explicit language and one syllable per note.`
 }
 
 /**

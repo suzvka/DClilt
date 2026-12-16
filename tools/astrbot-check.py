@@ -197,7 +197,7 @@ async def check(folder, port):
     assert set(tools) == {'svs', 'svs_sing'}, tools
     assert 'jobId' not in sing.parameters['properties']
     assert 'lines' in sing.parameters['properties'], sing.parameters
-    assert sing.parameters['required'] == ['songId', 'lines']
+    assert sing.parameters['required'] == ['songId', 'lines', 'language']
     assert sing.execution_timeout >= 5 and tools['svs'].execution_timeout == 60
     assert song in await tools['svs'].call(ctx, command='song list')
     assert 'sing: range' in await tools['svs'].call(ctx, command=f'song brief {song}')
@@ -219,7 +219,7 @@ async def check(folder, port):
     assert not is_read('lyrics update sq_1')
     assert not is_read(f'song delete {song} --yes')
 
-    result = await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}])
+    result = await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh')
     assert '已发送' in result, result
     # The receipt carries what was actually rendered, so the model can confirm it.
     assert '第 1 行' in result and '个音符' in result and 's 音频' in result, result
@@ -230,23 +230,23 @@ async def check(folder, port):
 
     # Delivery permission and platform refusal are reported without raising.
     ctx.context.send_to_user = False
-    assert '禁止发送语音' in await sing.call(ctx, songId=song, syllables='la la')
+    assert '禁止发送语音' in await sing.call(ctx, songId=song, syllables='la la', language='zh')
     ctx.context.send_to_user = True
     service.send_message = AsyncMock(return_value=False)
-    assert '未接受发送' in await sing.call(ctx, songId=song, syllables='la la')
+    assert '未接受发送' in await sing.call(ctx, songId=song, syllables='la la', language='zh')
 
     # Files outside <data_dir>/media are refused even if the router reports them.
     outside = folder / 'outside.wav'
     outside.write_bytes(b'RIFF0000WAVE')
     guarded = load(folder)(host({}), {'data_dir': str(home), 'wait_ms': 5000})
     guarded.run = AsyncMock(return_value={'status': 'ready', 'title': 'x', 'file': str(outside)})
-    assert '无效的音频路径' in await guarded.invoke('svs_sing', {'songId': song, 'syllables': 'la la'}, ctx.context)
+    assert '无效的音频路径' in await guarded.invoke('svs_sing', {'songId': song, 'syllables': 'la la', 'language': 'zh'}, ctx.context)
     await guarded.terminate()
 
     # A render that misses the deadline is a failed result, and the child is gone.
     attempts = service.send_message.await_count
     bot.wait = 30
-    result = await sing.call(ctx, songId=song, syllables='la la')
+    result = await sing.call(ctx, songId=song, syllables='la la', language='zh')
     assert 'timed out' in result, result
     assert service.send_message.await_count == attempts and not bot.active
     await bot.terminate()

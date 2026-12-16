@@ -60,7 +60,7 @@
       const store = {
         config: {
           synthProvider: 'mock', synthUrl: '', synthKeyEnv: 'DCSYNTH_API_TOKEN',
-          defaultVoice: '', dcsynthBaseUrl: 'https://dcsynth.coze.site', dcsynthSinger: '',
+          defaultVoice: '', dcsynthBaseUrl: 'https://dcsynth.coze.site', dcsynthSinger: 'demo-bank',
           dcsynthEngine: 'diffsinger', dcsynthSpeaker: '', phraseGapBeats: 1.5,
           dcsynthTokenConfigured: false,
         },
@@ -176,7 +176,7 @@
           return clone(store.config)
         },
         async listVoicebanks() {
-          return { voicebanks: [{ id: 'demo-bank', name: '示例声库', arch: 'diffsinger', speakers: ['默认', 'soft'] }] }
+          return { voicebanks: [{ id: 'demo-bank', name: '示例声库', arch: 'diffsinger', speakers: ['默认', 'soft'], languages: ['zh'], singingLanguages: ['zh'] }] }
         },
       }
 

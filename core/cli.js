@@ -1325,6 +1325,7 @@ export function helpText() {
     '- 新建曲目（MIDI 导入与 compose 写谱）中未提供歌词的音符默认填“呐”；之后仍可 lyrics update 修改',
     '- --variant v2 按变体读谱；编辑可移动音符，其行/音符号可能异于原曲',
     '- 引号保留空格：song rename sq_1 "晚风 轻"',
+    '- 演唱语言：svs_sing 必须显式传 language（如 zh、en），须为声库支持的演唱语言；zh 写无声调拼音音节，其他语言按该语言写发音音节（英文一音符一音节、多音节词拆开写）',
     '',
     '## compose（写谱，写前先读 svs guide compose）',
     'lines[].notes 是空格分隔的 token：音高:拍数（C4:1、F#4:0.5、C4:0.25、R:1 休止；拍数省略=1，可写 n/d 分数）；',

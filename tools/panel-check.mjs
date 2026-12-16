@@ -78,10 +78,10 @@ let song = {
 }
 let config = {
   synthProvider: 'mock', synthUrl: '', synthKeyEnv: 'DCSYNTH_API_TOKEN', defaultVoice: '',
-  dcsynthBaseUrl: 'https://dcsynth.coze.site', dcsynthSinger: '', dcsynthEngine: 'diffsinger',
+  dcsynthBaseUrl: 'https://dcsynth.coze.site', dcsynthSinger: 'bank', dcsynthEngine: 'diffsinger',
   dcsynthSpeaker: '', phraseGapBeats: 1.5, dcsynthTokenConfigured: false,
 }
-const voicebanks = [{ id: 'bank', name: '测试声库', arch: 'diffsinger', speakers: ['默认', 'soft'] }]
+const voicebanks = [{ id: 'bank', name: '测试声库', arch: 'diffsinger', speakers: ['默认', 'soft'], languages: ['zh', 'en'], singingLanguages: ['zh', 'en'] }]
 
 const summary = (entry) => ({
   id: entry.id, title: entry.title, intro: entry.intro, line: '旋律', format: 'midi',

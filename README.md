@@ -52,7 +52,7 @@ the model discovers operations instead of matching schemas.
 | `svs` | the song library: import (learn a score), list / show / rename / intro / copy / breaks / delete, lyrics and notes by line, line annotations, `guide` (read bundled core skills) |
 | `svs_compose` | write a new song directly from `pitch:beats` tokens per line (optionally with lyrics and per-line hints) |
 | `svs_edit` | build a variant from operations over line ranges |
-| `svs_sing` | render a song or variant from pinyin syllables, one entry per line — **waits for a real singing protocol** |
+| `svs_sing` | render a song or variant from per-note syllables and an explicit language (zh pinyin; other languages follow the voicebank), one entry per line — **waits for a real singing protocol** |
 
 ```
 svs caps
@@ -167,12 +167,15 @@ waits a bounded time, and reports one of three states:
 ```
 
 **Pronunciation is an input, never a guess.** `svs_sing` takes `lines`: one entry per line of the sung range,
-`{ line: 3, syllables: "wan feng chuan guo" }`, with one pinyin syllable per note of that line. Those tokens go out
-verbatim as `notes[].lyric`; a hanzi anywhere in them is refused, because the service's own dictionary would decide
-the reading. `svs song brief` prints each line's note count and the `range` to sing (`--variant` reads a variant's
-lines); translate the text into pinyin yourself — the stored lyric lines stay display text. The whole sequence in one string
-is still accepted when a caller already has it. `range` may be left out: the lines a caller names *are* the range it
-wants, so `lines: 1…11` sings the verse of a seventeen-line song instead of being refused for the lines it left out.
+`{ line: 3, syllables: "wan feng chuan guo" }`, with one syllable per note of that line, plus an explicit
+`language` argument (required, e.g. `zh`, `en`; must be one the selected voicebank can sing). `zh` takes toneless
+pinyin and refuses a hanzi anywhere in the tokens, because the service's own dictionary would decide the reading;
+other languages write one syllable per note in that language — English is one note per syllable, so split
+multi-syllable words (`hel lo`). Those tokens go out verbatim as `notes[].lyric`. `svs song brief` prints each
+line's note count and the `range` to sing (`--variant` reads a variant's lines); translate the text into the
+singing language yourself — the stored lyric lines stay display text. The whole sequence in one string is still
+accepted when a caller already has it. `range` may be left out: the lines a caller names *are* the range it wants,
+so `lines: 1…11` sings the verse of a seventeen-line song instead of being refused for the lines it left out.
 
 **Silence is kept, and lines are sung one at a time.** The silence between two notes is nothing to write. Before
 a request leaves, it is compiled ([core/compile.js](core/compile.js)): silence inside a line becomes an explicit
@@ -296,12 +299,12 @@ Annotations are hints the model reads before singing:
 → svs lyrics show sq_1a2b3c
 ```
 
-Singing and variants use the DCsynth v1 score synthesis API. Configure a voicebank and paste the Bearer credential in **合成服务设置**. The credential is a core setting (`core/settings.js`): the panel is one editor, `svs config set dcsynthToken --stdin` is another, and both validate and write the same file. It is saved only in the local dclilt config file; public config responses report `dcsynthTokenConfigured` and never return the value. Every note must have a lyric, and every `svs_sing` call must carry one pinyin syllable per note in `syllables`; use `SP` for rests and `AP` for breaths. An environment variable named by `synthKeyEnv` (default `DCSYNTH_API_TOKEN`) remains available as a server-side fallback.
+Singing and variants use the DCsynth v1 score synthesis API. Configure a voicebank and paste the Bearer credential in **合成服务设置**. The credential is a core setting (`core/settings.js`): the panel is one editor, `svs config set dcsynthToken --stdin` is another, and both validate and write the same file. It is saved only in the local dclilt config file; public config responses report `dcsynthTokenConfigured` and never return the value. Every note must have a lyric, and every `svs_sing` call must carry an explicit `language` plus one syllable per note in `syllables` (zh: toneless pinyin; other languages follow the voicebank's supported `singingLanguages`); use `SP` for rests and `AP` for breaths. The call must name the language itself — there is no saved language setting and no server-side guess. An environment variable named by `synthKeyEnv` (default `DCSYNTH_API_TOKEN`) remains available as a server-side fallback.
 
 ```
 把第二段副歌降两个半音再唱一遍
 → svs_edit  [{ kind: 'transpose', range: 'p5..p8', semitones: -2 }] → v3
-→ svs_sing  { songId: 'sq_1a2b3c', variantId: 'v3', range: 'p5..p8', lines: [{ line: 5, syllables: 'wan feng …' }] } → audio URL, or a jobId to collect
+→ svs_sing  { songId: 'sq_1a2b3c', variantId: 'v3', range: 'p5..p8', language: 'zh', lines: [{ line: 5, syllables: 'wan feng …' }] } → audio URL, or a jobId to collect
 ```
 
 ## AstrBot (blocking)
@@ -337,7 +340,7 @@ node vendor/bin/svs.mjs --data-dir /AstrBot/data/svs song list --json
 
 Every note needs a lyric; a new score fills missing notes with `呐` by default, and `lyrics update` rewrites lines
 on stdin, `song breaks <id> 5,9` moves line breaks, or do both in the DSH panel. `svs_sing` additionally takes
-`lines` (one pinyin token per note, one entry per line) because the service never converts characters — see the
+`lines` (one syllable token per note, one entry per line) and an explicit `language` because the service never converts characters — see the
 pronunciation rule above.
 Blocking calls never return pending: `--wait` is a total deadline in milliseconds, and a miss is a failed result,
 not a `jobId`. See [installation, configuration and caveats](adapters/astrbot/README.md).
@@ -393,9 +396,10 @@ summary with `breaks` (recovered from the old lines). The next write stores vers
   break part from any base; the DSH page is the renderer, not the owner of the rule.
 - **MIDI is the only importer.** MusicXML/USTX/SVP are the next registrations, not core changes.
 - **Lyrics are display text; singing takes a pronunciation.** Lyric editing keeps one token per note and refuses
-  a count mismatch, but `svs_sing` never reuses those characters as pronunciation: it requires an explicit pinyin
-  syllable per note. There is no automatic G2P anywhere, by design — a polyphonic character is resolved by whoever
-  writes the sequence, not by the service dictionary.
+  a count mismatch, but `svs_sing` never reuses those characters as pronunciation: it requires an explicit language
+  and an explicit syllable per note (toneless pinyin for zh; other languages follow the voicebank's singing
+  languages). There is no automatic G2P anywhere, by design — a polyphonic character is resolved by whoever writes
+  the sequence, not by the service dictionary.
 - **DCsynth is the production synth provider.** It requires a valid `DCSYNTH_API_TOKEN`, an authorized voicebank,
   and a reachable inference backend. Every note needs a lyric, and every silence between notes is sent as an
   explicit `SP` rest.
