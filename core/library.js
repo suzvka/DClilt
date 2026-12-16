@@ -6,15 +6,16 @@
  * ```
  * config.json          synth endpoint + ingest defaults
  * library.json         song manifest (atomic rewrite); each record holds a
- *                      canonical ScoreDoc in `score` (library version 5)
+ *                      canonical ScoreDoc in `score` plus its line breaks
+ *                      (`breaks`) (library version 6)
  * sources/<sha>.mid    immutable uploaded score bytes, content-addressed
  * media/<sha>.<ext>    rendered audio handed back by the synth service
  * ```
  *
  * Storing the original bytes content-addressed is what makes `pipelineVersion`
- * meaningful: a normalization change can re-derive every song without asking
- * anyone to upload again. The stored document itself is now format-neutral
- * (`score`), so the beat-note view of older versions is derived on read.
+ * meaningful. The stored document itself is format-neutral (`score` + line
+ * breaks), so lines, beat notes and bpm are projections derived on read and
+ * never persisted.
  *
  * @module svs/core/library
  */
@@ -23,7 +24,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { createScoreDoc, ensureSongDocument, hydrateSong, persistedSong } from './document.js'
+import { breaksOfLines, createScoreDoc, ensureSongDocument, hydrateSong, persistedSong } from './document.js'
 
 /** Default synth settings written on first read. */
 export const DEFAULT_CONFIG = {
@@ -139,7 +140,7 @@ export const MAX_TITLE = 120
 export const MAX_INTRO = 2000
 
 /** The on-disk shape this build writes. Older records need `migrateSong`. */
-export const LIBRARY_VERSION = 5
+export const LIBRARY_VERSION = 6
 
 /**
  * Bring one stored record up to the current shape.
@@ -154,6 +155,8 @@ export const LIBRARY_VERSION = 5
  * - **4 → 5** replaced the importer-shaped `notes`/`bpm` fields with a
  *   canonical `score: ScoreDoc` (`@yungui/omni-score`). The beat-note view is
  *   derived on read through non-enumerable accessors.
+ * - **5 → 6** replaced the materialized `lines` summary with the break list
+ *   (`breaks`). Line summaries are derived from `score` + `breaks` on read.
  *
  * @param {any} song
  * @param {number} version The version the record was written with.
@@ -192,6 +195,10 @@ function migrateSong(song, version) {
     }
     delete next.notes
     delete next.bpm
+  }
+  if (version < 6) {
+    if (!Array.isArray(next.breaks)) next.breaks = breaksOfLines(next.lines)
+    delete next.lines
   }
   ensureSongDocument(next)
   return hydrateSong(next)

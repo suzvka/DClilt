@@ -5,10 +5,13 @@
  * notes in beats, line segmentation, and operation objects resolved through the
  * `svs` service.
  *
- * **Lines are stored, not derived.** Every song carries `lines: [{ first, last }]`
- * over its notes; a line is the unit lyrics, notes and ranges address. The gap
- * heuristic only proposes breaks once, at ingest, and never recomputes them for
- * a stored song — that is what keeps `p3` meaning the same notes tomorrow.
+ * **Line breaks are stored, not line summaries.** Every song carries `breaks:
+ * number[]` (the note indices that begin a line) over its canonical score; a
+ * line is the unit lyrics, notes and ranges address. The gap heuristic only
+ * proposes breaks once, at ingest, and never recomputes them for a stored song
+ * — that is what keeps `p3` meaning the same notes tomorrow. The summaries
+ * themselves (`first/last/start/beats/low/high/lyric/pitches`) are derived
+ * from the score on read (see `core/document.js`).
  *
  * @module svs/core/score
  */
@@ -16,6 +19,9 @@
 import { assertNotes } from './contracts.js'
 import { compileScore, MAX_RENDERED_REST_SECONDS } from './compile.js'
 import { beatNotesOfDoc, createScoreDoc, hydrateSong, scoreDurationSeconds } from './document.js'
+import { breakPositionsAtGaps, breaksOf, buildLines, segmentLines } from './lines.js'
+
+export { breakPositionsAtGaps, breaksOf, buildLines, segmentLines }
 
 /** Bumped whenever normalization output changes, so stored songs can be re-derived. */
 export const PIPELINE_VERSION = 2
@@ -69,8 +75,8 @@ export function buildSong({ id, title, source, imported, candidateId, transpose 
   // "manual" has to mean the breaks differ from what the gap would propose, or
   // every panel submission would claim a human moved something.
   const proposed = breakPositionsAtGaps(notes, phraseGapBeats)
-  const chosen = breaksOf(lines)
-  const asProposed = proposed.length === chosen.length && proposed.every((value, index) => value === chosen[index])
+  const breaks = breaksOf(lines)
+  const asProposed = proposed.length === breaks.length && proposed.every((value, index) => value === breaks[index])
   return {
     song: hydrateSong({
       id,
@@ -81,7 +87,7 @@ export function buildSong({ id, title, source, imported, candidateId, transpose 
       score,
       meter: imported.meta.meter,
       durationSec: scoreDurationSeconds(score),
-      lines,
+      breaks,
       annotations: [],
       segmentation: {
         mode: manual && !asProposed ? 'manual' : 'gap',
@@ -109,101 +115,6 @@ export function buildSong({ id, title, source, imported, candidateId, transpose 
 export function durationSeconds(notes, bpm) {
   const end = notes.reduce((max, note) => Math.max(max, note.start + note.dur), 0)
   return Math.round(((end * 60) / Math.max(1, bpm)) * 10) / 10
-}
-
-/**
- * Propose breaks at silence gaps: the default a human then confirms or moves.
- * @param {SongNote[]} notes
- * @param {number} gapBeats Silence that starts a new line.
- * @returns {number[]} Note indices that begin a new line (ascending, never 0).
- */
-export function breakPositionsAtGaps(notes, gapBeats) {
-  /** @type {number[]} */
-  const breaks = []
-  for (let index = 1; index < notes.length; index++) {
-    const previousEnd = notes[index - 1].start + notes[index - 1].dur
-    if (notes[index].start - previousEnd >= gapBeats) breaks.push(index)
-  }
-  return breaks
-}
-
-/**
- * Split a note list into lines at silence gaps.
- * @param {SongNote[]} notes
- * @param {number} gapBeats Silence that starts a new line.
- * @returns {object[]} Lines with `[first, last]` note index bounds.
- */
-export function segmentLines(notes, gapBeats) {
-  return buildLines(notes, breakPositionsAtGaps(notes, gapBeats))
-}
-
-/**
- * Build lines from explicit break positions.
- *
- * This is the only constructor for stored lines: the panel edits a break set,
- * the importer may suggest one, and both end up here, so "what you see" and
- * "what is stored" cannot diverge.
- *
- * @param {SongNote[]} notes
- * @param {number[]} breaks Note indices that begin a new line.
- * @returns {object[]}
- * @throws {Error} On a break that is out of range or repeated.
- */
-export function buildLines(notes, breaks) {
-  if (notes.length === 0) return []
-  /** @type {number[]} */
-  const starts = []
-  let previous = -1
-  for (const value of [...breaks].sort((a, b) => a - b)) {
-    const breakAt = Number(value)
-    if (!Number.isInteger(breakAt)) throw new Error(`line breaks must be whole note indices (got ${JSON.stringify(value)})`)
-    if (breakAt <= 0 || breakAt >= notes.length) {
-      throw new Error(`line break ${breakAt} is outside 1..${notes.length - 1}`)
-    }
-    if (breakAt === previous) continue
-    starts.push(breakAt)
-    previous = breakAt
-  }
-  const bounds = [0, ...starts, notes.length]
-  /** @type {object[]} */
-  const lines = []
-  for (let index = 0; index + 1 < bounds.length; index++) {
-    lines.push(makeLine(index + 1, notes, bounds[index], bounds[index + 1] - 1))
-  }
-  return lines
-}
-
-/**
- * The break positions a line list encodes.
- * @param {object[]} lines
- * @returns {number[]}
- */
-export function breaksOf(lines) {
-  return lines.slice(1).map((line) => line.first)
-}
-
-/**
- * @param {number} i 1-based line number.
- * @param {SongNote[]} notes
- * @param {number} first
- * @param {number} last
- */
-function makeLine(i, notes, first, last) {
-  const slice = notes.slice(first, last + 1)
-  const low = slice.reduce((min, note) => Math.min(min, note.midi), 127)
-  const high = slice.reduce((max, note) => Math.max(max, note.midi), 0)
-  return {
-    i,
-    first,
-    last,
-    start: slice[0].start,
-    beats: round(slice[slice.length - 1].start + slice[slice.length - 1].dur - slice[0].start),
-    notes: slice.length,
-    low: pitchNameOf(low),
-    high: pitchNameOf(high),
-    lyric: slice.map((note) => note.syllable ?? '').join(''),
-    pitches: slice.map((note) => note.midi),
-  }
 }
 
 /**
@@ -244,12 +155,6 @@ export function normalizeLines(lines) {
     if (line === null || typeof line !== 'object') throw new Error(`line ${index + 1} must be { first, last }`)
     return { first: Number(line.first), last: Number(line.last) }
   })
-}
-
-/** @param {number} midi @returns {string} */
-function pitchNameOf(midi) {
-  const names = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
-  return `${names[((midi % 12) + 12) % 12]}${Math.floor(midi / 12) - 1}`
 }
 
 /** @param {number} value */
@@ -417,7 +322,7 @@ const HANZI = /[\u3400-\u9fff\uf900-\ufaff]/
  *
  * @param {object} song
  * @param {SongNote[]} notes
- * @param {object[]} lines Stored line bounds.
+ * @param {object[]} lines Line summaries derived from `score` + `breaks`.
  * @param {{ range?: string, lyrics?: { line: number, syllables: string }[], syllables?: string, breatheAfter?: number[], voice?: string }} options
  * @returns {import('./contracts.js').SynthesisRequest}
  * @throws {Error} When the lyrics are missing or do not fit the range, a breath
@@ -462,7 +367,7 @@ export function singPayload(song, notes, lines, options) {
  * Turn per-line lyrics into one syllable per note of the range.
  *
  * @param {{ line: number, syllables: string }[]} entries
- * @param {object[]} lines Stored line bounds.
+ * @param {object[]} lines Line summaries derived from `score` + `breaks`.
  * @param {{ first: number, last: number, from: number, to: number }} range
  * @param {string} where
  * @returns {string[]}

@@ -32,7 +32,7 @@ for (const tool of svs.tools) myBase.registerTool(tool)   // name/description/JS
 await svs.invoke('svs_sing', { songId, lines: [{ line: 1, syllables: 'wan feng qing qing chui guo' }] }, { signal })  // or call the catalog directly
 
 // A panel (or a CLI) edits the document through the same function:
-editSong(id, { expectedUpdatedAt, breaks, syllableEdits, title, intro, annotations })
+editSong(id, { expectedUpdatedAt, breaks, syllableEdits, tempo, title, intro, annotations })
 ```
 
 Each catalog entry is plain data plus `execute(args, context)` and `render(value)`. Nothing in `core/` imports a
@@ -64,7 +64,7 @@ svs song rename <id> <new title>
 svs song intro <id> [<intro>]
 svs song copy <id> [--title <title>]
 svs song breaks <id> [<note>,...] [--gap <beats> | --none] [--dry-run] [--json]
-svs song retime <id>              # re-reads the tempo of the stored score
+svs song retime <id> [--from-source]   # reports the stored score's tempo; --from-source repairs a legacy import
 svs song delete <id> --yes
 svs lyrics show <id> [--lines 1,3-5] [--json]
 svs lyrics update <id>            # reads # START_UPDATE blocks on stdin
@@ -313,7 +313,7 @@ not a `jobId`. See [installation, configuration and caveats](adapters/astrbot/RE
 ```
 <dataDir>/                 default: $SVS_HOME, else $DSH_HOME/svs, else ~/.svs
 ├── config.json            synth selection + endpoint + ingest defaults
-├── library.json           song manifest, version 5 (atomic rewrite)
+├── library.json           song manifest, version 6 (atomic rewrite)
 ├── sources/<sha>.mid      uploaded bytes, content-addressed
 └── media/<sha>.<ext>      audio the service returned inline
 ```
@@ -321,25 +321,31 @@ not a `jobId`. See [installation, configuration and caveats](adapters/astrbot/RE
 A song is a document. Its musical content lives in a canonical `score` — a neutral `ScoreDoc` from
 [`@yungui/omni-score`](https://www.npmjs.com/package/@yungui/omni-score):
 `{ version: 1, name, tempo, ticksPerBeat, notes: [{ id, start, length, midi, lyric, pinyin, groupId, phonemes? }] }`.
-Positions are ticks at 1000 ticks per beat, so the importer's three-decimal beats round-trip exactly. Host
-metadata sits beside it: `title`, `intro`, `lines`, `annotations`, `segmentation`, `variants`, `source`, `meter`,
-`voice`, `createdAt`, `updatedAt` and a `manual` record of which fields a human or agent wrote. MIDI is an import
-format, not the stored representation. An annotation is `{ id, line, kind, text }`, where `line` is 1-based, `kind`
-is `sing`, `section` or `general`, and `text` is one line. Moving breaks remaps each hint to the new line containing
-the first note of its old line. API responses (the panel and `bin/svs-api.mjs`) still include the legacy beat-note
-`notes` and `bpm` views projected from `score` for existing clients.
+Positions are ticks at 1000 ticks per beat, so the importer's three-decimal beats round-trip exactly. The only
+other stored musical field is `breaks`, the 0-based note indices that begin a line. Host metadata sits beside
+them: `title`, `intro`, `breaks`, `annotations`, `segmentation`, `variants`, `source`, `meter`, `voice`,
+`durationSec`, `createdAt`, `updatedAt` and a `manual` record of which fields a human or agent wrote. MIDI is an
+import format, not the stored representation. An annotation is `{ id, line, kind, text }`, where `line` is
+1-based, `kind` is `sing`, `section` or `general`, and `text` is one line. Moving breaks remaps each hint to the
+new line containing the first note of its old line. API responses (the panel and `bin/svs-api.mjs`) add the
+projected beat-note `notes`, `bpm` and `lines` views for existing clients.
 
-- **`lines` are stored, not derived.** `[{ i, first, last, start, beats, notes, lyric }]` over the document's notes,
-  1-based. The gap heuristic proposes breaks once, at ingest; nothing recomputes them afterwards, so `p3` means the
-  same notes tomorrow. `segmentation` remembers whether the human confirmed the proposal or moved it.
+- **`lines`, `notes` and `bpm` are projections, not stored.** `score` is the single musical truth and `breaks`
+  the single line truth. On read, `lines` is rebuilt from `score` + `breaks`, and `notes` and `bpm` from `score`;
+  none of them is written to `library.json`, so an edit cannot leave a stale copy behind. `notes` and `bpm` are
+  read-only accessors, and `lines` is a derived accessor whose setter only records breaks (for spread copies).
+  Lines are `[{ i, first, last, start, beats, notes, low, high, lyric, pitches }]` over the document's notes,
+  1-based. The gap heuristic proposes breaks once, at ingest; nothing recomputes them afterwards, so `p3` means
+  the same notes tomorrow. `segmentation` remembers whether the human confirmed the proposal or moved it.
 - **Ids.** An imported song id derives from `sha256 + candidateId + transpose`, and re-importing it is refused (409)
   rather than silently overwriting: you edit the existing song. A copied song gets a fresh random id and a
   `copiedFrom` back-reference, because a copy is a new document.
 
 `pipelineVersion` is stored per song: when normalization changes, sources can be re-derived without asking anyone
 to upload again. Library records are migrated on read: version 1 (0-based lines, no intro) shifts indices, version 2
-(`phrases`) becomes `lines` with a `segmentation` record, version 4 adds an empty `annotations` list, and version 5
-replaces the beat-note `notes`/`bpm` fields with `score: ScoreDoc`.
+(`phrases`) becomes `lines` with a `segmentation` record, version 4 adds an empty `annotations` list, version 5
+replaces the beat-note `notes`/`bpm` fields with `score: ScoreDoc`, and version 6 replaces the materialized `lines`
+summary with `breaks` (recovered from the old lines). The next write stores version 6.
 
 ## Known limitations
 
@@ -349,8 +355,8 @@ replaces the beat-note `notes`/`bpm` fields with `score: ScoreDoc`.
   decides how to sing. A variant is re-segmented by its own edits, so base-song hints are not shown against a
   variant; read the base song's `lyrics show` before singing one.
 - **Per-note lyric cells and the picker live in the panel.** The document edit behind them is core
-  (`core/editing.js`: breaks, `syllableEdits`, title, intro) and `song breaks` exposes the break part from any
-  base; the DSH page is the renderer, not the owner of the rule.
+  (`core/editing.js`: breaks, `syllableEdits`, annotations, `tempo`, title, intro) and `song breaks` exposes the
+  break part from any base; the DSH page is the renderer, not the owner of the rule.
 - **MIDI is the only importer.** MusicXML/USTX/SVP are the next registrations, not core changes.
 - **Lyrics are display text; singing takes a pronunciation.** Lyric editing keeps one token per note and refuses
   a count mismatch, but `svs_sing` never reuses those characters as pronunciation: it requires an explicit pinyin
@@ -370,8 +376,10 @@ replaces the beat-note `notes`/`bpm` fields with `score: ScoreDoc`.
   paying for the rest of the song. Retrying the whole render reuses the phrases that already came back, so only the
   missing phrase is sent. Both numbers are editable in the panel's synth settings.
 - **One tempo per song.** A file that changes tempo mid-song is imported at its opening tempo and reports a
-  diagnostic; later sections will not be in time. Songs imported before tempo parsing was fixed can be repaired with
-  `svs song retime <id>`, which re-reads the stored score instead of asking for another upload.
+  diagnostic; later sections will not be in time. `svs song retime <id>` reports what the stored score says;
+  `svs song retime <id> --from-source` repairs a legacy import once from its original score file. A tempo set by
+  an edit (`editSong` with `tempo`, or a repair) is marked `manual.tempo`, and source repair then refuses to
+  overwrite it.
 - **One library per process.** Use one instance per isolation boundary; there is no per-group ownership.
 - **The library is reached through `svs`.** A base either registers the one tool or shells out to `bin/svs.mjs`;
   there is no separate command layer to maintain.

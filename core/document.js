@@ -3,20 +3,26 @@
  *
  * A stored song keeps its musical content in a neutral `ScoreDoc` from
  * `@yungui/omni-score` (tick positions, per-note lyric/pinyin/groupId/phonemes)
- * instead of an importer-shaped beat note list. Everything else on the record
- * — title, intro, lines, annotations, variants, source, voice, segmentation —
- * stays DClilt host metadata.
+ * and its line breaks as a plain list of note indices (`breaks`, 0-based).
+ * Everything else on the record — title, intro, annotations, variants, source,
+ * voice, segmentation — stays DClilt host metadata.
  *
- * The rest of the core (compile, timeline, CLI text, panel API) still talks in
- * beat notes: `hydrateSong()` installs non-enumerable `notes` and `bpm`
- * accessors on an in-memory record, so those readers keep working without the
- * legacy fields reaching `library.json`.
+ * Every other representation is a read-only projection computed here:
+ *
+ * - `lines` rebuilds the line summaries from `score` + `breaks` on access;
+ * - `notes` projects beat positions from `score`;
+ * - `bpm` reads `score.tempo`;
+ *
+ * so none of them is persisted or can go stale when the document changes.
+ * `persistedSong()` and `songView()` are the two explicit output shapes: the
+ * on-disk record (no derived fields) and the API view (derived fields added).
  *
  * @module svs/core/document
  */
 
 import { emptyDoc, noteId, tickToSec } from '@yungui/omni-score'
 import { pitchName } from './midi.js'
+import { buildLines } from './lines.js'
 
 /**
  * Ticks per quarter used for stored documents. The importer stores beat
@@ -33,6 +39,20 @@ function round3(value) {
 function positive(value, fallback) {
   const number = Number(value)
   return Number.isFinite(number) && number > 0 ? number : fallback
+}
+
+/**
+ * The value of an own data property, or undefined for an accessor or a
+ * missing property. Used to tell a raw/legacy record from a hydrated one.
+ * @param {object} object
+ * @param {string} key
+ * @returns {{ present: boolean, value: unknown }}
+ */
+function ownData(object, key) {
+  const descriptor = Object.getOwnPropertyDescriptor(object, key)
+  return descriptor !== undefined && 'value' in descriptor
+    ? { present: true, value: descriptor.value }
+    : { present: false, value: undefined }
 }
 
 /**
@@ -83,41 +103,37 @@ export function beatNotesOfDoc(doc) {
 }
 
 /**
- * Rebuild an existing document from a replaced beat-note view, preserving each
- * note's id (and pinyin/groupId/phoneme plan) by position where possible.
- *
- * @param {import('@yungui/omni-score').ScoreDoc} source
- * @param {object[]} notes
- * @returns {import('@yungui/omni-score').ScoreDoc}
+ * The break positions a line list encodes (legacy records and projections).
+ * @param {unknown} lines
+ * @returns {number[]}
  */
-export function docOfBeatNotes(source, notes) {
-  const base = source?.version === 1 ? source : createScoreDoc()
-  const ppq = positive(base.ticksPerBeat, DOC_TICKS_PER_BEAT)
-  const previous = Array.isArray(base.notes) ? base.notes : []
-  const used = new Set(previous.map((note) => note.id))
-  const freshId = () => {
-    let id = noteId()
-    while (used.has(id)) id = noteId()
-    used.add(id)
-    return id
+export function breaksOfLines(lines) {
+  if (!Array.isArray(lines) || lines.length <= 1) return []
+  /** @type {number[]} */
+  const out = []
+  for (const line of lines.slice(1)) {
+    const value = Number(line?.first)
+    if (Number.isInteger(value) && value > 0) out.push(value)
   }
-  const docNotes = notes.map((note, index) => {
-    const prev = previous[index]
-    const id = prev?.id ?? freshId()
-    const lyric = typeof note.syllable === 'string' ? note.syllable : ''
-    const rebuilt = {
-      id,
-      start: Math.max(0, Math.round(Number(note.start ?? 0) * ppq)),
-      length: Math.max(1, Math.round(Number(note.dur ?? 0) * ppq)),
-      midi: Math.round(Number(note.midi ?? 0)),
-      lyric,
-      pinyin: prev?.pinyin ?? '',
-      groupId: prev?.groupId ?? id,
+  return out
+}
+
+/**
+ * Keep whole-note break indices that can start a line on a document of
+ * `noteCount` notes: within `1..noteCount-1`, sorted and de-duplicated.
+ * @param {unknown} breaks
+ * @param {number} noteCount
+ * @returns {number[]}
+ */
+export function normalizeBreaks(breaks, noteCount) {
+  const unique = new Set()
+  if (Array.isArray(breaks)) {
+    for (const raw of breaks) {
+      const value = Number(raw)
+      if (Number.isInteger(value) && value > 0 && value < noteCount) unique.add(value)
     }
-    if (prev?.phonemes !== undefined && prev.lyric === lyric) rebuilt.phonemes = prev.phonemes
-    return rebuilt
-  })
-  return { ...base, notes: docNotes }
+  }
+  return [...unique].sort((a, b) => a - b)
 }
 
 /**
@@ -134,24 +150,27 @@ export function scoreDurationSeconds(doc) {
 }
 
 /**
- * Normalize a song record in place for version 5 storage: make sure it has a
- * well-formed `score`, drop legacy persisted `notes`/`bpm`, and sync the
- * derived fields.
+ * Normalize a song record in place for version 6 storage: make sure it has a
+ * well-formed `score` and `breaks`, drop legacy persisted `notes`/`bpm`/`lines`
+ * fields, and sync the derived duration.
  *
  * @template {object} T
  * @param {T} song
  * @returns {T}
  */
 export function ensureSongDocument(song) {
-  const notesDescriptor = Object.getOwnPropertyDescriptor(song, 'notes')
-  const bpmDescriptor = Object.getOwnPropertyDescriptor(song, 'bpm')
+  const notesProp = ownData(song, 'notes')
+  const bpmProp = ownData(song, 'bpm')
+  const linesProp = ownData(song, 'lines')
   if (song.score === undefined || song.score === null) {
-    const tempo = bpmDescriptor !== undefined && 'value' in bpmDescriptor ? song.bpm : 120
-    const notes = notesDescriptor !== undefined && 'value' in notesDescriptor ? song.notes : []
-    song.score = createScoreDoc({ name: song.title ?? 'Untitled', tempo, notes: Array.isArray(notes) ? notes : [] })
+    song.score = createScoreDoc({
+      name: song.title ?? 'Untitled',
+      tempo: bpmProp.present ? bpmProp.value : 120,
+      notes: notesProp.present && Array.isArray(notesProp.value) ? notesProp.value : [],
+    })
   }
-  if (notesDescriptor !== undefined && 'value' in notesDescriptor) delete song.notes
-  if (bpmDescriptor !== undefined && 'value' in bpmDescriptor) delete song.bpm
+  if (notesProp.present) delete song.notes
+  if (bpmProp.present) delete song.bpm
 
   const current = song.score ?? {}
   const ppq = positive(current.ticksPerBeat, DOC_TICKS_PER_BEAT)
@@ -177,12 +196,21 @@ export function ensureSongDocument(song) {
     ticksPerBeat: ppq,
     notes,
   }
+  const rawBreaks = Array.isArray(song.breaks)
+    ? song.breaks
+    : (linesProp.present ? breaksOfLines(linesProp.value) : [])
+  song.breaks = normalizeBreaks(rawBreaks, notes.length)
+  if (linesProp.present) delete song.lines
   song.durationSec = scoreDurationSeconds(song.score)
   return song
 }
 
 /**
- * Attach the compatibility `notes`/`bpm` views without persisting them.
+ * Attach the read-only `lines`, `notes` and `bpm` projections.
+ *
+ * `lines` replaces any data property named `lines` so a stale materialized
+ * copy can never shadow the projection; `breaks` stays the only stored line
+ * truth.
  *
  * @template {object} T
  * @param {T} song
@@ -197,9 +225,6 @@ export function hydrateSong(song) {
       get() {
         return beatNotesOfDoc(song.score)
       },
-      set(notes) {
-        song.score = docOfBeatNotes(song.score, notes)
-      },
     })
   }
   if (Object.getOwnPropertyDescriptor(song, 'bpm') === undefined) {
@@ -207,10 +232,24 @@ export function hydrateSong(song) {
       enumerable: false,
       configurable: true,
       get() {
-        return song.score.tempo
+        return positive(song.score?.tempo, 120)
       },
-      set(tempo) {
-        song.score = { ...song.score, tempo: positive(tempo, 120) }
+    })
+  }
+  const linesDescriptor = Object.getOwnPropertyDescriptor(song, 'lines')
+  if (linesDescriptor === undefined || !('get' in linesDescriptor)) {
+    if (linesDescriptor !== undefined) delete song.lines
+    Object.defineProperty(song, 'lines', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        const notes = beatNotesOfDoc(song.score)
+        const raw = Array.isArray(song.breaks) ? song.breaks : []
+        return buildLines(notes, normalizeBreaks(raw, notes.length))
+      },
+      set(lines) {
+        const noteCount = (song.score?.notes ?? []).length
+        song.breaks = normalizeBreaks(breaksOfLines(lines), noteCount)
       },
     })
   }
@@ -218,8 +257,20 @@ export function hydrateSong(song) {
 }
 
 /**
- * A record that can be serialized to disk: canonical fields only, no legacy
- * `notes`/`bpm` duplicates.
+ * The line summaries for a record, derived even when a caller holds a plain
+ * spread copy that no longer carries the accessor.
+ * @param {any} song
+ * @returns {object[]}
+ */
+export function linesOfSong(song) {
+  const notes = beatNotesOfDoc(song.score)
+  const raw = Array.isArray(song.breaks) ? song.breaks : []
+  return buildLines(notes, normalizeBreaks(raw, notes.length))
+}
+
+/**
+ * A record that can be serialized to disk: canonical fields only, no derived
+ * `lines`/`notes`/`bpm`, and line truth as `breaks`.
  *
  * @param {object} song
  * @returns {object}
@@ -228,12 +279,18 @@ export function persistedSong(song) {
   const copy = { ...song }
   delete copy.notes
   delete copy.bpm
+  delete copy.lines
+  const noteCount = (song.score?.notes ?? []).length
+  copy.breaks = Array.isArray(song.breaks)
+    ? normalizeBreaks(song.breaks, noteCount)
+    : normalizeBreaks(breaksOfLines(song.lines), noteCount)
   return copy
 }
 
 /**
- * A plain JSON-safe song document for API responses: canonical `score` plus
- * the beat-note and bpm views the panel and existing clients read.
+ * A plain JSON-safe song document for API responses: canonical `score` and
+ * host metadata, plus the derived `lines`, `notes` and `bpm` projections the
+ * panel and existing clients read.
  *
  * @param {object} song
  * @returns {object}
@@ -241,7 +298,8 @@ export function persistedSong(song) {
 export function songView(song) {
   return {
     ...persistedSong(song),
-    bpm: song.score.tempo,
+    bpm: positive(song.score?.tempo, 120),
     notes: beatNotesOfDoc(song.score),
+    lines: linesOfSong(song),
   }
 }

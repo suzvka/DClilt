@@ -998,12 +998,14 @@ try {
     assert.equal(library.getSong(song.id).title, 'Test Song')
     assert.equal(library.listSongs().length, 1)
   })
-  await check('stores the score as a ScoreDoc without legacy note fields', () => {
+  await check('stores the score as a ScoreDoc with breaks only', () => {
     const raw = JSON.parse(readFileSync(join(tempHome, 'svs', 'library.json'), 'utf8'))
-    assert.equal(raw.version, 5)
+    assert.equal(raw.version, 6)
     const record = raw.songs.find((entry) => entry.id === song.id)
     assert.equal(record.notes, undefined)
     assert.equal(record.bpm, undefined)
+    assert.equal(record.lines, undefined)
+    assert.deepEqual(record.breaks, [8])
     assert.equal(record.score.version, 1)
     assert.equal(record.score.name, 'Test Song')
     assert.equal(record.score.tempo, 120)
@@ -1018,6 +1020,8 @@ try {
     const stored = library.getSong(song.id)
     assert.equal(stored.bpm, 120)
     assert.deepEqual(stored.notes, song.notes)
+    assert.deepEqual(stored.breaks, [8])
+    assert.deepEqual(stored.lines, song.lines)
   })
   await check('appends and finds a variant', () => {
     library.addVariant(song.id, { id: 'v1', name: 'low', ops: [{ kind: 'transpose', range: 'p1', semitones: -2 }] })
@@ -1038,6 +1042,7 @@ try {
       }],
     }
     delete legacy.songs[0].lines
+    delete legacy.songs[0].breaks
     delete legacy.songs[0].segmentation
     delete legacy.songs[0].intro
     delete legacy.songs[0].createdAt
@@ -1071,6 +1076,7 @@ try {
       }],
     }
     delete legacy.songs[0].lines
+    delete legacy.songs[0].breaks
     delete legacy.songs[0].segmentation
     try {
       writeFileSync(path, JSON.stringify(legacy), 'utf8')
@@ -1090,6 +1096,7 @@ try {
     const current = library.getSong(song.id)
     const legacySong = { ...current, notes: current.notes, bpm: current.bpm }
     delete legacySong.score
+    delete legacySong.breaks
     try {
       writeFileSync(path, JSON.stringify({ version: 4, songs: [legacySong] }), 'utf8')
       const migrated = library.getSong(song.id)
@@ -1101,14 +1108,72 @@ try {
       assert.equal(migrated.score.notes[0].lyric, '晚')
       assert.equal(migrated.bpm, 120)
       assert.deepEqual(migrated.notes, legacySong.notes)
+      assert.deepEqual(migrated.breaks, [8])
       assert.deepEqual(migrated.lines.map((line) => [line.first, line.last]), current.lines.map((line) => [line.first, line.last]))
       library.writeLibrary(library.readLibrary())
       const raw = JSON.parse(readFileSync(path, 'utf8'))
-      assert.equal(raw.version, 5)
+      assert.equal(raw.version, 6)
       assert.equal(raw.songs[0].score.version, 1)
       assert.equal(raw.songs[0].notes, undefined)
       assert.equal(raw.songs[0].bpm, undefined)
+      assert.equal(raw.songs[0].lines, undefined)
+      assert.deepEqual(raw.songs[0].breaks, [8])
     } finally {
+      writeFileSync(path, original, 'utf8')
+    }
+  })
+  await check('migrates a version-5 library from materialized lines to breaks', () => {
+    const path = join(tempHome, 'svs', 'library.json')
+    const original = readFileSync(path, 'utf8')
+    const current = library.getSong(song.id)
+    const legacy = JSON.parse(JSON.stringify(current))
+    delete legacy.breaks
+    try {
+      writeFileSync(path, JSON.stringify({ version: 5, songs: [legacy] }), 'utf8')
+      const migrated = library.getSong(song.id)
+      assert.deepEqual(migrated.breaks, [8])
+      assert.deepEqual(migrated.lines.map((line) => [line.first, line.last]), current.lines.map((line) => [line.first, line.last]))
+      library.writeLibrary(library.readLibrary())
+      const raw = JSON.parse(readFileSync(path, 'utf8'))
+      assert.equal(raw.version, 6)
+      assert.equal(raw.songs[0].lines, undefined)
+      assert.deepEqual(raw.songs[0].breaks, [8])
+    } finally {
+      writeFileSync(path, original, 'utf8')
+    }
+  })
+  await check('projects lines, notes and bpm from the canonical score with no write-back', () => {
+    const path = join(tempHome, 'svs', 'library.json')
+    const original = readFileSync(path, 'utf8')
+    const copy = library.copySong(song.id, { title: 'Projection' })
+    try {
+      const record = library.getSong(copy.id)
+      assert.deepEqual(record.breaks, [8])
+      assert.equal(record.lines.length, 2)
+      record.score = {
+        ...record.score,
+        tempo: 90,
+        notes: record.score.notes.map((note, index) => (index === 0 ? { ...note, midi: 72, lyric: '啦' } : note)),
+      }
+      assert.equal(record.bpm, 90)
+      assert.equal(record.notes[0].pitch, 'C5')
+      assert.equal(record.lines[0].pitches[0], 72)
+      assert.equal(record.lines[0].lyric[0], '啦')
+      assert.equal(record.lines[1].lyric[0], song.lines[1].lyric[0])
+      assert.throws(() => { record.notes = [] }, TypeError)
+      assert.throws(() => { record.bpm = 100 }, TypeError)
+      library.putSong(record)
+      const raw = JSON.parse(readFileSync(join(tempHome, 'svs', 'library.json'), 'utf8'))
+      const stored = raw.songs.find((entry) => entry.id === copy.id)
+      assert.equal(stored.lines, undefined)
+      assert.equal(stored.notes, undefined)
+      assert.equal(stored.bpm, undefined)
+      assert.deepEqual(stored.breaks, [8])
+      assert.equal(stored.score.tempo, 90)
+      assert.equal(stored.score.notes[0].midi, 72)
+      assert.equal(stored.durationSec, 9.3)
+    } finally {
+      library.removeSong(copy.id)
       writeFileSync(path, original, 'utf8')
     }
   })
@@ -1484,17 +1549,20 @@ try {
     assert.match(output, /Deleted/)
     assert.equal(library.getSong(copyId), undefined)
   })
-  await check('svs song retime re-derives a wrong stored bpm from the source', async () => {
+  await check('svs song retime reports the canonical bpm and only repairs with --from-source', async () => {
     const sha = library.putSource(SLOW_MIDI)
     const slow = service.import(SLOW_MIDI, { name: 'slow.mid' }).imported
     const wrong = score.buildSong({
       id: 'sq_retime', title: 'Slow', source: { sha256: sha, name: 'slow.mid', bytes: SLOW_MIDI.byteLength, importer: 'midi' },
       imported: slow, candidateId: 't1c0', phraseGapBeats: 1.5,
     }).song
-    wrong.bpm = 120
-    wrong.durationSec = 12
+    wrong.score = { ...wrong.score, tempo: 120 }
     library.putSong(wrong)
-    const output = await run('song retime sq_retime')
+    const report = await run('song retime sq_retime')
+    assert.match(report, /uses 120 BPM/)
+    assert.match(report, /--from-source/)
+    assert.equal(library.getSong('sq_retime').bpm, 120, 'reporting does not rewrite the score')
+    const output = await run('song retime sq_retime --from-source')
     assert.match(output, /120 → 54 BPM/)
     const fixed = library.getSong('sq_retime')
     assert.equal(fixed.bpm, 54)
@@ -1502,7 +1570,9 @@ try {
     // 14 beats at 54 BPM; the wrong 120 would have said 7s.
     assert.equal(fixed.durationSec, 15.6)
     assert.equal(fixed.tempo.toBpm, 54)
-    assert.match(await run('song retime sq_retime'), /already uses 54 BPM/)
+    assert.equal(fixed.manual.tempo, true)
+    assert.match(await run('song retime sq_retime'), /uses 54 BPM/)
+    await assert.rejects(() => run('song retime sq_retime --from-source'), /tempo was set by an edit/)
     library.removeSong('sq_retime')
   })
 
@@ -2036,6 +2106,23 @@ try {
         (error) => error.code === 'invalid',
       )
       assert.equal(JSON.stringify(library.getSong(copy.id)), before)
+    } finally {
+      library.removeSong(copy.id)
+    }
+  })
+  await check('editSong writes tempo to the canonical score and marks it manual', () => {
+    const copy = library.copySong(song.id, { title: 'Tempo Edit' })
+    try {
+      assert.equal(copy.bpm, 120)
+      editSong(copy.id, { tempo: 90 })
+      const stored = library.getSong(copy.id)
+      assert.equal(stored.score.tempo, 90)
+      assert.equal(stored.bpm, 90)
+      assert.equal(stored.manual.tempo, true)
+      assert.equal(stored.durationSec, 9.3)
+      assert.throws(() => editSong(copy.id, { tempo: 0 }), (error) => error.code === 'invalid')
+      assert.throws(() => editSong(copy.id, { tempo: 'fast' }), (error) => error.code === 'invalid')
+      assert.equal(library.getSong(copy.id).bpm, 90)
     } finally {
       library.removeSong(copy.id)
     }

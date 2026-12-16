@@ -12,6 +12,7 @@
  * - `breaks` note indices (0-based) that begin a new line.
  * - `lines` `{ first, last }` bounds, converted to breaks.
  * - `syllableEdits` sparse per-note lyrics, `{ index, syllable }`.
+ * - `tempo` the song's BPM, written into `score.tempo` and marked `manual.tempo`.
  * - `title`, `intro`.
  * - `annotations` the complete line-level hint list, `{ id?, line, kind?, text }`.
  *
@@ -50,7 +51,7 @@ export function applyEdit(record, patch = {}) {
 
 /** @param {any} record @param {object} patch */
 function applyPatch(record, patch) {
-  const currentLines = record.lines
+  const currentLines = Array.isArray(record.lines) ? record.lines : []
   const noteView = record.score ? beatNotesOfDoc(record.score) : record.notes
   /** @type {object[]} */
   let nextLines = currentLines
@@ -71,6 +72,9 @@ function applyPatch(record, patch) {
     : normalizeAnnotations(patch.annotations, nextLines.length)
 
   if (nextLines !== currentLines) {
+    // `breaks` is the stored line truth; assigning `lines` too keeps plain
+    // spread copies (no accessor) readable for callers of `applyEdit`.
+    record.breaks = breaksOf(nextLines)
     record.lines = nextLines
     markManualLines(record)
   }
@@ -78,6 +82,13 @@ function applyPatch(record, patch) {
 
   applySyllableEdits(record, patch.syllableEdits)
 
+  if (patch.tempo !== undefined) {
+    if (typeof patch.tempo !== 'number' || !Number.isFinite(patch.tempo) || patch.tempo <= 0) {
+      throw new Error('tempo must be a positive number')
+    }
+    record.score = { ...record.score, tempo: patch.tempo }
+    record.manual = { ...(record.manual ?? {}), tempo: true }
+  }
   if (typeof patch.title === 'string' && patch.title.trim() !== '') {
     record.title = patch.title.trim().slice(0, MAX_TITLE)
     if (record.score !== undefined) record.score = { ...record.score, name: record.title }

@@ -123,8 +123,14 @@ export function applySyllableEdits(song, edits) {
     const { phonemes: _stale, ...rest } = note
     return { ...rest, lyric, pinyin: '' }
   })
+  const breaks = Array.isArray(song.breaks)
+    ? song.breaks
+    : (Array.isArray(song.lines) ? breaksOf(song.lines) : [])
   song.score = { ...doc, notes }
-  song.lines = buildLines(beatNotesOfDoc(song.score), breaksOf(song.lines))
+  song.breaks = [...breaks]
+  // Hydrated records expose `lines` as a derived accessor; plain copies get the
+  // projected list so a caller can read the result of this call.
+  song.lines = buildLines(beatNotesOfDoc(song.score), song.breaks)
   song.manual = { ...song.manual, lyrics: true }
 }
 
