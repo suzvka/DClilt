@@ -17,6 +17,18 @@ FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 PLUGIN_FILES = ['main.py', 'metadata.yaml', '_conf_schema.json', 'README.md']
 TOOL_NAMES = {'svs', 'svs_edit', 'svs_sing'}
 
+# Runtime dependencies of the shared core. The AstrBot ZIP is extracted
+# straight into the plugin directory without npm, so the packages the core
+# imports are copied under vendor/node_modules (only the files Node loads).
+VENDORED_PACKAGES = (
+    ('@yungui/omni-score', lambda rel: rel == 'package.json' or (
+        rel.startswith('dist/') and rel.endswith('.mjs') and not rel.startswith('dist/react/')
+    )),
+    ('midi-file', lambda rel: rel in ('package.json', 'index.js') or (
+        rel.startswith('lib/') and rel.endswith('.js')
+    )),
+)
+
 
 def entry(name, data):
     info = zipfile.ZipInfo(name, date_time=FIXED_TIME)
@@ -41,6 +53,25 @@ def catalog(node='node'):
     return json.dumps(tools, ensure_ascii=False)
 
 
+def dependency_entries():
+    """The bare packages `core/` imports, vendored under vendor/node_modules."""
+    built = []
+    for package, wanted in VENDORED_PACKAGES:
+        root = ROOT / 'node_modules' / package
+        if not root.is_dir():
+            raise SystemExit(
+                f'missing runtime dependency {package}; run "npm install" before packaging the AstrBot plugin'
+            )
+        files = sorted(
+            path for path in root.rglob('*')
+            if path.is_file() and wanted(path.relative_to(root).as_posix())
+        )
+        for path in files:
+            rel = path.relative_to(root).as_posix()
+            built.append(entry(f'vendor/node_modules/{package}/{rel}', path.read_bytes()))
+    return built
+
+
 def entries(node='node'):
     """Every package member, in the order the zip stores them."""
     built = [entry(name, (PLUGIN / name).read_bytes()) for name in PLUGIN_FILES]
@@ -50,6 +81,7 @@ def entries(node='node'):
     for path in [*sorted((ROOT / 'bin').glob('*.mjs')), *sorted((ROOT / 'core').rglob('*.js'))]:
         built.append(entry('vendor/' + path.relative_to(ROOT).as_posix(), path.read_bytes()))
     built.append(entry('vendor/package.json', b'{"type":"module","license":"MIT"}'))
+    built.extend(dependency_entries())
     for path in sorted((PLUGIN / 'views').rglob('*')):
         if path.is_file():
             built.append(entry(path.relative_to(PLUGIN).as_posix(), path.read_bytes()))

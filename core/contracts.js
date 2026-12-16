@@ -26,6 +26,10 @@
  * @property {number} start Start in beats from the first sounded note.
  * @property {number} dur Duration in beats.
  * @property {string} [syllable] Lyric syllable carried by this note.
+ *
+ * This is the beat-note view used by importers, operations, compilation and
+ * the panel. The stored song document is a neutral `ScoreDoc` (`score`), and
+ * `core/document.js` projects between the two shapes.
  */
 
 /**

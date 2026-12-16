@@ -33,6 +33,9 @@ REQUIRED = [
     'main.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'INSTALL.md',
     'catalog.json',
     'vendor/bin/svs.mjs', 'vendor/bin/svs-api.mjs', 'vendor/core/index.js',
+    'vendor/node_modules/@yungui/omni-score/package.json',
+    'vendor/node_modules/@yungui/omni-score/dist/index.mjs',
+    'vendor/node_modules/midi-file/package.json',
     'views/library/index.html', 'views/library/app.js', 'views/library/svs-panel.js',
     '.astrbot-plugin/i18n/zh-CN.json',
 ]

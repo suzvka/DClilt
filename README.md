@@ -286,7 +286,8 @@ Two ways in: run `python tools/install-astrbot.py` (add `--astrbot-root <dir>` w
 described in [INSTALL.md](INSTALL.md). To build the ZIP by hand:
 
 ```sh
-python tools/package-astrbot.py     # -> astrbot_plugin_svs.zip
+npm install                         # runtime dependency: @yungui/omni-score
+python tools/package-astrbot.py     # -> astrbot_plugin_svs.zip (vendors the runtime deps)
 python tools/astrbot-check.py       # unpacks the ZIP and checks tools, page API and packaging
 ```
 
@@ -312,26 +313,33 @@ not a `jobId`. See [installation, configuration and caveats](adapters/astrbot/RE
 ```
 <dataDir>/                 default: $SVS_HOME, else $DSH_HOME/svs, else ~/.svs
 ├── config.json            synth selection + endpoint + ingest defaults
-├── library.json           song manifest, version 4 (atomic rewrite)
+├── library.json           song manifest, version 5 (atomic rewrite)
 ├── sources/<sha>.mid      uploaded bytes, content-addressed
 └── media/<sha>.<ext>      audio the service returned inline
 ```
 
-A song is a document: `title`, `intro`, `notes`, `lines`, `annotations`, `segmentation`, `createdAt`, `updatedAt`
-and a `manual` record of which fields a human or agent wrote. An annotation is `{ id, line, kind, text }`, where
-`line` is 1-based, `kind` is `sing`, `section` or `general`, and `text` is one line. Moving breaks remaps each hint
-to the new line containing the first note of its old line.
+A song is a document. Its musical content lives in a canonical `score` — a neutral `ScoreDoc` from
+[`@yungui/omni-score`](https://www.npmjs.com/package/@yungui/omni-score):
+`{ version: 1, name, tempo, ticksPerBeat, notes: [{ id, start, length, midi, lyric, pinyin, groupId, phonemes? }] }`.
+Positions are ticks at 1000 ticks per beat, so the importer's three-decimal beats round-trip exactly. Host
+metadata sits beside it: `title`, `intro`, `lines`, `annotations`, `segmentation`, `variants`, `source`, `meter`,
+`voice`, `createdAt`, `updatedAt` and a `manual` record of which fields a human or agent wrote. MIDI is an import
+format, not the stored representation. An annotation is `{ id, line, kind, text }`, where `line` is 1-based, `kind`
+is `sing`, `section` or `general`, and `text` is one line. Moving breaks remaps each hint to the new line containing
+the first note of its old line. API responses (the panel and `bin/svs-api.mjs`) still include the legacy beat-note
+`notes` and `bpm` views projected from `score` for existing clients.
 
-- **`lines` are stored, not derived.** `[{ i, first, last, start, beats, notes, lyric }]` over the note list, 1-based.
-  The gap heuristic proposes breaks once, at ingest; nothing recomputes them afterwards, so `p3` means the same notes
-  tomorrow. `segmentation` remembers whether the human confirmed the proposal or moved it.
+- **`lines` are stored, not derived.** `[{ i, first, last, start, beats, notes, lyric }]` over the document's notes,
+  1-based. The gap heuristic proposes breaks once, at ingest; nothing recomputes them afterwards, so `p3` means the
+  same notes tomorrow. `segmentation` remembers whether the human confirmed the proposal or moved it.
 - **Ids.** An imported song id derives from `sha256 + candidateId + transpose`, and re-importing it is refused (409)
   rather than silently overwriting: you edit the existing song. A copied song gets a fresh random id and a
   `copiedFrom` back-reference, because a copy is a new document.
 
 `pipelineVersion` is stored per song: when normalization changes, sources can be re-derived without asking anyone
 to upload again. Library records are migrated on read: version 1 (0-based lines, no intro) shifts indices, version 2
-(`phrases`) becomes `lines` with a `segmentation` record, and version 4 adds an empty `annotations` list.
+(`phrases`) becomes `lines` with a `segmentation` record, version 4 adds an empty `annotations` list, and version 5
+replaces the beat-note `notes`/`bpm` fields with `score: ScoreDoc`.
 
 ## Known limitations
 
@@ -372,6 +380,7 @@ to upload again. Library records are migrated on read: version 1 (0-based lines,
 ## Development
 
 ```sh
+npm install                    # runtime dependency used by the canonical score document
 node tools/selftest.mjs        # core, lines, CLI grammar, jobs, routes and provider adapters
 node tools/contract-check.mjs  # validates every tool output against the real defineTool schema
 node tools/panel-check.mjs     # drives web/svs-panel.js through a mock transport (needs happy-dom)

@@ -15,6 +15,7 @@
 
 import { assertNotes } from './contracts.js'
 import { compileScore, MAX_RENDERED_REST_SECONDS } from './compile.js'
+import { beatNotesOfDoc, createScoreDoc, hydrateSong, scoreDurationSeconds } from './document.js'
 
 /** Bumped whenever normalization output changes, so stored songs can be re-derived. */
 export const PIPELINE_VERSION = 2
@@ -63,6 +64,7 @@ export function buildSong({ id, title, source, imported, candidateId, transpose 
   if (lines.length === 0) throw new Error('the chosen line produced no lines')
 
   const bpm = Math.max(1, Math.round(imported.meta.bpm))
+  const score = createScoreDoc({ name: title, tempo: bpm, notes })
   const now = new Date().toISOString()
   // "manual" has to mean the breaks differ from what the gap would propose, or
   // every panel submission would claim a human moved something.
@@ -70,16 +72,15 @@ export function buildSong({ id, title, source, imported, candidateId, transpose 
   const chosen = breaksOf(lines)
   const asProposed = proposed.length === chosen.length && proposed.every((value, index) => value === chosen[index])
   return {
-    song: {
+    song: hydrateSong({
       id,
       title,
       intro,
       source: { ...source, format: imported.format },
       candidate: { id: candidate.id, label: candidate.label },
-      bpm,
+      score,
       meter: imported.meta.meter,
-      durationSec: durationSeconds(notes, bpm),
-      notes,
+      durationSec: scoreDurationSeconds(score),
       lines,
       annotations: [],
       segmentation: {
@@ -94,7 +95,7 @@ export function buildSong({ id, title, source, imported, candidateId, transpose 
       manual: {},
       diagnostics,
       variants: [],
-    },
+    }),
     diagnostics,
   }
 }
@@ -320,7 +321,7 @@ export function parseLines(spec, count) {
 export function notesOfLine(song, line) {
   const phrase = song.lines[line - 1]
   if (phrase === undefined) throw new Error(`line ${line} is outside this song (1..${song.lines.length})`)
-  return song.notes.slice(phrase.first, phrase.last + 1)
+  return beatNotesOfDoc(song.score).slice(phrase.first, phrase.last + 1)
 }
 
 /**
@@ -374,7 +375,7 @@ export function setLineLyrics(song, line, text) {
  */
 export function applyOps(service, song, ops) {
   /** @type {SongNote[]} */
-  let notes = song.notes.map((note) => ({ ...note }))
+  let notes = (song.score ? beatNotesOfDoc(song.score) : song.notes).map((note) => ({ ...note }))
   const gap = song.ingest?.phraseGapBeats ?? 1.5
   let lines = song.lines
 
@@ -423,6 +424,7 @@ const HANZI = /[\u3400-\u9fff\uf900-\ufaff]/
  *   has no silence to go in, or two notes of the range start at the same beat.
  */
 export function singPayload(song, notes, lines, options) {
+  const bpm = song.score?.tempo ?? song.bpm
   const range = resolveRange(options.range, lines)
   const slice = notes.slice(range.first, range.last + 1)
   const where = options.range === undefined || options.range === '' ? 'the whole song' : `range ${options.range}`
@@ -440,15 +442,15 @@ export function singPayload(song, notes, lines, options) {
   })), {
     first: range.first + 1,
     splitAfter: lines.slice(range.from, range.to).map((line) => line.first),
-    maxRestBeats: (MAX_RENDERED_REST_SECONDS * song.bpm) / 60,
+    maxRestBeats: (MAX_RENDERED_REST_SECONDS * bpm) / 60,
     breatheAfter: breathNumbers(options.breatheAfter, range, where),
-    bpm: song.bpm,
+    bpm,
   })
   return {
     notes: compiled.notes,
     segments: compiled.segments,
     lyrics: compiled.notes.map((note) => note.syllable).join(' '),
-    bpm: song.bpm,
+    bpm,
     meter: song.meter,
     ...(options.voice === undefined || options.voice === '' ? {} : { voice: options.voice }),
     timing: compiled.timing,

@@ -5,14 +5,16 @@
  *
  * ```
  * config.json          synth endpoint + ingest defaults
- * library.json         song manifest (atomic rewrite)
+ * library.json         song manifest (atomic rewrite); each record holds a
+ *                      canonical ScoreDoc in `score` (library version 5)
  * sources/<sha>.mid    immutable uploaded score bytes, content-addressed
  * media/<sha>.<ext>    rendered audio handed back by the synth service
  * ```
  *
  * Storing the original bytes content-addressed is what makes `pipelineVersion`
  * meaningful: a normalization change can re-derive every song without asking
- * anyone to upload again.
+ * anyone to upload again. The stored document itself is now format-neutral
+ * (`score`), so the beat-note view of older versions is derived on read.
  *
  * @module svs/core/library
  */
@@ -21,6 +23,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { createScoreDoc, ensureSongDocument, hydrateSong, persistedSong } from './document.js'
 
 /** Default synth settings written on first read. */
 export const DEFAULT_CONFIG = {
@@ -136,7 +139,7 @@ export const MAX_TITLE = 120
 export const MAX_INTRO = 2000
 
 /** The on-disk shape this build writes. Older records need `migrateSong`. */
-export const LIBRARY_VERSION = 4
+export const LIBRARY_VERSION = 5
 
 /**
  * Bring one stored record up to the current shape.
@@ -148,6 +151,9 @@ export const LIBRARY_VERSION = 4
  *   and ranges address) and recorded how those lines came to be.
  * - **3 → 4** added line-level `annotations`; older records get an empty list,
  *   which is also what every existing field keeps working with.
+ * - **4 → 5** replaced the importer-shaped `notes`/`bpm` fields with a
+ *   canonical `score: ScoreDoc` (`@yungui/omni-score`). The beat-note view is
+ *   derived on read through non-enumerable accessors.
  *
  * @param {any} song
  * @param {number} version The version the record was written with.
@@ -175,7 +181,20 @@ function migrateSong(song, version) {
     if (Array.isArray(next.lines)) next.lines = next.lines.map((line, index) => ({ ...line, i: index + 1 }))
     if (Array.isArray(next.variants)) next.variants = next.variants.map(shiftVariant)
   }
-  return next
+  if (version < 5) {
+    if (next.score === undefined || next.score === null) {
+      const tempo = Number(next.bpm) > 0 ? Number(next.bpm) : 120
+      next.score = createScoreDoc({
+        name: next.title ?? 'Untitled',
+        tempo,
+        notes: Array.isArray(next.notes) ? next.notes : [],
+      })
+    }
+    delete next.notes
+    delete next.bpm
+  }
+  ensureSongDocument(next)
+  return hydrateSong(next)
 }
 
 /** @param {any} variant */
@@ -216,7 +235,10 @@ export function readLibrary() {
 /** @param {{ version: number, songs: object[] }} library */
 export function writeLibrary(library) {
   ensureDir()
-  writeJson(join(svsHome(), 'library.json'), { version: LIBRARY_VERSION, songs: library.songs })
+  writeJson(join(svsHome(), 'library.json'), {
+    version: LIBRARY_VERSION,
+    songs: library.songs.map(persistedSong),
+  })
 }
 
 /**
@@ -307,6 +329,8 @@ export function requireSong(ref) {
  * @param {object} song
  */
 export function putSong(song) {
+  ensureSongDocument(song)
+  hydrateSong(song)
   const library = readLibrary()
   const index = library.songs.findIndex((entry) => entry.id === song.id)
   if (index === -1) library.songs.push(song)

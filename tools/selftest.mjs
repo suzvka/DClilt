@@ -998,6 +998,27 @@ try {
     assert.equal(library.getSong(song.id).title, 'Test Song')
     assert.equal(library.listSongs().length, 1)
   })
+  await check('stores the score as a ScoreDoc without legacy note fields', () => {
+    const raw = JSON.parse(readFileSync(join(tempHome, 'svs', 'library.json'), 'utf8'))
+    assert.equal(raw.version, 5)
+    const record = raw.songs.find((entry) => entry.id === song.id)
+    assert.equal(record.notes, undefined)
+    assert.equal(record.bpm, undefined)
+    assert.equal(record.score.version, 1)
+    assert.equal(record.score.name, 'Test Song')
+    assert.equal(record.score.tempo, 120)
+    assert.equal(record.score.ticksPerBeat, 1000)
+    assert.equal(record.score.notes.length, 12)
+    assert.equal(record.score.notes[0].id, 'n1')
+    assert.equal(record.score.notes[0].start, 0)
+    assert.equal(record.score.notes[0].length, 1000)
+    assert.equal(record.score.notes[0].lyric, '晚')
+    assert.equal(record.score.notes[0].pinyin, '')
+    assert.equal(record.score.notes[0].groupId, 'n1')
+    const stored = library.getSong(song.id)
+    assert.equal(stored.bpm, 120)
+    assert.deepEqual(stored.notes, song.notes)
+  })
   await check('appends and finds a variant', () => {
     library.addVariant(song.id, { id: 'v1', name: 'low', ops: [{ kind: 'transpose', range: 'p1', semitones: -2 }] })
     const stored = library.getSong(song.id)
@@ -1059,6 +1080,34 @@ try {
       assert.equal(migrated.phrases, undefined)
       assert.equal(migrated.segmentation.mode, 'gap')
       assert.equal(migrated.segmentation.gapBeats, 1.5)
+    } finally {
+      writeFileSync(path, original, 'utf8')
+    }
+  })
+  await check('migrates a version-4 library from beat notes to a ScoreDoc', () => {
+    const path = join(tempHome, 'svs', 'library.json')
+    const original = readFileSync(path, 'utf8')
+    const current = library.getSong(song.id)
+    const legacySong = { ...current, notes: current.notes, bpm: current.bpm }
+    delete legacySong.score
+    try {
+      writeFileSync(path, JSON.stringify({ version: 4, songs: [legacySong] }), 'utf8')
+      const migrated = library.getSong(song.id)
+      assert.equal(migrated.score.version, 1)
+      assert.equal(migrated.score.name, 'Test Song')
+      assert.equal(migrated.score.tempo, 120)
+      assert.equal(migrated.score.ticksPerBeat, 1000)
+      assert.equal(migrated.score.notes.length, 12)
+      assert.equal(migrated.score.notes[0].lyric, '晚')
+      assert.equal(migrated.bpm, 120)
+      assert.deepEqual(migrated.notes, legacySong.notes)
+      assert.deepEqual(migrated.lines.map((line) => [line.first, line.last]), current.lines.map((line) => [line.first, line.last]))
+      library.writeLibrary(library.readLibrary())
+      const raw = JSON.parse(readFileSync(path, 'utf8'))
+      assert.equal(raw.version, 5)
+      assert.equal(raw.songs[0].score.version, 1)
+      assert.equal(raw.songs[0].notes, undefined)
+      assert.equal(raw.songs[0].bpm, undefined)
     } finally {
       writeFileSync(path, original, 'utf8')
     }
@@ -1449,6 +1498,7 @@ try {
     assert.match(output, /120 → 54 BPM/)
     const fixed = library.getSong('sq_retime')
     assert.equal(fixed.bpm, 54)
+    assert.equal(fixed.score.tempo, 54)
     // 14 beats at 54 BPM; the wrong 120 would have said 7s.
     assert.equal(fixed.durationSec, 15.6)
     assert.equal(fixed.tempo.toBpm, 54)
@@ -1739,6 +1789,17 @@ try {
     assert.equal(json.song.notes, 12)
     assert.match(json.song.line, /Vocal/)
   })
+  await check('GET /svs/api/songs?id= returns the beat view and canonical score', async () => {
+    const target = library.listSongs().find((entry) => entry.title === 'Route Song')
+    const { status, json } = await call(undefined, `/svs/api/songs?id=${encodeURIComponent(target.id)}`, 'GET')
+    assert.equal(status, 200, JSON.stringify(json))
+    assert.equal(json.song.bpm, 120)
+    assert.equal(json.song.notes.length, 12)
+    assert.equal(json.song.notes[0].pitch, 'C4')
+    assert.equal(json.song.score.version, 1)
+    assert.equal(json.song.score.ticksPerBeat, 1000)
+    assert.equal(json.song.score.notes.length, 12)
+  })
   await check('a second import of the same line is refused', async () => {
     const analyzed = await call(midi, '/svs/api/analyze?name=test.mid')
     const before = (await call(undefined, '/svs/api/songs', 'GET')).json.songs.length
@@ -1788,6 +1849,8 @@ try {
     assert.equal(stored.notes[0].pitch, 'D4')
     assert.equal(stored.notes[1].syllable, '夜')
     assert.equal(stored.notes[3].syllable, undefined)
+    assert.equal(stored.score.notes[1].lyric, '夜')
+    assert.equal(stored.score.notes[3].lyric, '')
     assert.deepEqual(stored.lines.map((line) => line.first), [0, 2])
     assert.equal(stored.lines[0].lyric, '晚夜')
     assert.equal(stored.manual.lyrics, true)
@@ -1890,6 +1953,7 @@ try {
   const { saveSettings } = await import('../core/settings.js')
   await check('editSong applies one atomic, coded document edit', () => {
     const original = library.copySong(song.id, { title: 'Atomic Edit' })
+    const noteIds = original.score.notes.map((note) => note.id)
     try {
       const summary = editSong(original.id, {
         expectedUpdatedAt: original.updatedAt,
@@ -1902,6 +1966,10 @@ try {
       const stored = library.getSong(original.id)
       assert.deepEqual(stored.lines.map((line) => line.first), [0, 4, 8])
       assert.equal(stored.notes[4].syllable, '啦')
+      assert.equal(stored.score.notes[4].lyric, '啦')
+      assert.equal(stored.score.notes[4].pinyin, '')
+      assert.equal(stored.score.name, '已编辑')
+      assert.deepEqual(stored.score.notes.map((note) => note.id), noteIds)
       assert.equal(stored.segmentation.mode, 'manual')
       assert.equal(stored.manual.lines, true)
       assert.equal(stored.manual.title, true)

@@ -23,6 +23,7 @@ import { applySyllableEdits, publicSong } from './ingest.js'
 import { ERROR_CODES, svsError } from './errors.js'
 import { normalizeAnnotations, remapAnnotations } from './annotations.js'
 import { assertLines, breaksOf, buildLines, normalizeLines } from './score.js'
+import { beatNotesOfDoc } from './document.js'
 
 /**
  * Apply a patch to one in-memory song record.
@@ -50,14 +51,15 @@ export function applyEdit(record, patch = {}) {
 /** @param {any} record @param {object} patch */
 function applyPatch(record, patch) {
   const currentLines = record.lines
+  const noteView = record.score ? beatNotesOfDoc(record.score) : record.notes
   /** @type {object[]} */
   let nextLines = currentLines
   if (Array.isArray(patch.breaks)) {
-    nextLines = buildLines(record.notes, patch.breaks)
+    nextLines = buildLines(noteView, patch.breaks)
   } else if (Array.isArray(patch.lines)) {
     const bounds = normalizeLines(patch.lines)
-    assertLines(record.notes.length, bounds)
-    nextLines = buildLines(record.notes, breaksOf(bounds))
+    assertLines(noteView.length, bounds)
+    nextLines = buildLines(noteView, breaksOf(bounds))
   }
 
   // A line hint follows the first note of its old line into the new line set,
@@ -78,6 +80,7 @@ function applyPatch(record, patch) {
 
   if (typeof patch.title === 'string' && patch.title.trim() !== '') {
     record.title = patch.title.trim().slice(0, MAX_TITLE)
+    if (record.score !== undefined) record.score = { ...record.score, name: record.title }
     record.manual = { ...(record.manual ?? {}), title: true }
   }
   if (typeof patch.intro === 'string') {

@@ -19,6 +19,7 @@ import { readFileSync } from 'node:fs'
 import { analyze, learn, preview, publicSong } from '../core/ingest.js'
 import { createSvs } from '../core/index.js'
 import { editSong } from '../core/editing.js'
+import { songView } from '../core/document.js'
 import { ERROR_CODES, svsError } from '../core/errors.js'
 import { getSong, listSongs, readConfig, removeSong } from '../core/library.js'
 import { publicConfig, saveSettings } from '../core/settings.js'
@@ -50,7 +51,7 @@ async function dispatch(svs, request) {
     case 'song': {
       const song = getSong(requireString(request.id, 'id'))
       if (song === undefined) throw svsError(ERROR_CODES.NOT_FOUND, 'no such song')
-      return { song }
+      return { song: songView(song) }
     }
     case 'edit':
       return { song: editSong(requireString(request.id, 'id'), request.patch ?? {}) }

@@ -66,6 +66,9 @@
     "check:astrbot": "python tools/astrbot-check.py",
     "build:astrbot": "python tools/package-astrbot.py"
   },
+  "dependencies": {
+    "@yungui/omni-score": "^0.1.0"
+  },
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": "*"
   },

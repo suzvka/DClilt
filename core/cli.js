@@ -492,7 +492,7 @@ function songRetime(id, service) {
   const bpm = Math.max(1, Math.round(imported.meta.bpm))
   const before = song.bpm
   const updated = updateSong(target, (record) => {
-    record.bpm = bpm
+    record.score = { ...record.score, tempo: bpm }
     record.meter = imported.meta.meter
     record.durationSec = durationSeconds(record.notes, bpm)
     record.tempo = { at: new Date().toISOString(), fromBpm: before, toBpm: bpm }

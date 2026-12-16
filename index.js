@@ -23,6 +23,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createSvs, editSong } from './core/index.js'
+import { songView } from './core/document.js'
 import { getSong, listSongs, mediaPath, readConfig, removeSong } from './core/library.js'
 import { toDshParameters, toDshSchema } from './dsh-schema.js'
 
@@ -239,7 +240,7 @@ async function route(service, req, res) {
     if (req.method === 'GET') {
       const song = getSong(url.searchParams.get('id') ?? '')
       if (song === undefined) { sendJson(res, 404, { error: 'no such song' }); return }
-      sendJson(res, 200, { song })
+      sendJson(res, 200, { song: songView(song) })
       return
     }
     if (req.method === 'POST') {

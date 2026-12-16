@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { getSong, putSong, putSource, readSource, readConfig, MAX_TITLE, MAX_INTRO } from './library.js'
 import { buildLines, breaksOf, buildSong, segmentLines } from './score.js'
+import { beatNotesOfDoc } from './document.js'
 import { annotationCount, normalizeAnnotations } from './annotations.js'
 import { ERROR_CODES, svsError } from './errors.js'
 
@@ -97,27 +98,33 @@ export function learn(service, body) {
   return { song: publicSong(built.song), diagnostics: built.diagnostics }
 }
 
-/** Apply a sparse, note-indexed lyric patch and rebuild the derived line text. */
+/** Apply a sparse, note-indexed lyric patch to the canonical document and rebuild the derived line text. */
 export function applySyllableEdits(song, edits) {
   if (edits === undefined) return
-  if (!Array.isArray(edits) || edits.length > song.notes.length) throw new Error('歌词修改必须是有效的音符列表。')
+  const doc = song.score
+  if (!Array.isArray(edits) || edits.length > doc.notes.length) throw new Error('歌词修改必须是有效的音符列表。')
   if (edits.length === 0) return
   const seen = new Set()
-  const notes = song.notes.slice()
+  /** @type {Map<number, string>} */
+  const changes = new Map()
   for (const edit of edits) {
     const { index, syllable } = edit ?? {}
-    if (!Number.isInteger(index) || index < 0 || index >= notes.length || seen.has(index)) {
+    if (!Number.isInteger(index) || index < 0 || index >= doc.notes.length || seen.has(index)) {
       throw new Error('歌词修改的音符编号无效或重复。')
     }
     if (typeof syllable !== 'string' || /[\r\n]/.test(syllable)) throw new Error(`音符 ${index + 1} 的歌词必须是单行文本。`)
     seen.add(index)
-    const note = { ...notes[index] }
-    delete note.syllable
-    if (syllable.trim() !== '') note.syllable = syllable.trim()
-    notes[index] = note
+    changes.set(index, syllable.trim())
   }
-  song.notes = notes
-  song.lines = buildLines(notes, breaksOf(song.lines))
+  const notes = doc.notes.map((note, index) => {
+    if (!changes.has(index)) return note
+    const lyric = changes.get(index) ?? ''
+    if (lyric === note.lyric) return note
+    const { phonemes: _stale, ...rest } = note
+    return { ...rest, lyric, pinyin: '' }
+  })
+  song.score = { ...doc, notes }
+  song.lines = buildLines(beatNotesOfDoc(song.score), breaksOf(song.lines))
   song.manual = { ...song.manual, lyrics: true }
 }
 
@@ -132,7 +139,7 @@ export function publicSong(song) {
     intro: song.intro ?? '',
     line: song.candidate?.label ?? '',
     format: song.source?.format ?? '',
-    notes: song.notes.length,
+    notes: (song.score?.notes ?? song.notes).length,
     lines: song.lines.length,
     annotations: annotationCount(song),
     segmentation: song.segmentation?.mode ?? 'gap',
