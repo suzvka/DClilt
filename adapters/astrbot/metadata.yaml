@@ -1,4 +1,4 @@
-name: astrbot_plugin_svs
+name: astrbot_plugin_dclilt
 display_name: SVS 歌声合成
 author: suzvka
 version: "0.8.0"
@@ -12,7 +12,7 @@ desc: |
 
   需要 Node.js >= 22.19；合成使用 DCsynth，声库名与 Token 在曲库的「合成服务设置」里填写。
 short_desc: MIDI 曲库、变调与阻塞式歌声合成（SVS）
-repo: https://github.com/suzvka/astrbot_plugin_svs
+repo: https://github.com/suzvka/astrbot_plugin_dclilt
 category: media
 tags:
   - svs

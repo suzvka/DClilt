@@ -1,6 +1,6 @@
 """Build the AstrBot plugin package: plugin files plus the shared core.
 
-Shared by `tools/package-astrbot.py` (writes `astrbot_plugin_svs.zip`) and
+Shared by `tools/package-astrbot.py` (writes `astrbot_plugin_dclilt.zip`) and
 `tools/install-astrbot.py` (builds, then installs into an AstrBot root).
 """
 
@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / 'adapters' / 'astrbot'
-OUT = ROOT / 'astrbot_plugin_svs.zip'
+OUT = ROOT / 'astrbot_plugin_dclilt.zip'
 FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 PLUGIN_FILES = ['main.py', 'metadata.yaml', '_conf_schema.json', 'README.md']
 TOOL_NAMES = {'svs', 'svs_edit', 'svs_sing', 'svs_compose', 'svs_usage'}

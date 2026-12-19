@@ -1,4 +1,4 @@
-"""Build astrbot_plugin_svs.zip from adapters/astrbot plus the shared core."""
+"""Build astrbot_plugin_dclilt.zip from adapters/astrbot plus the shared core."""
 
 import sys
 from pathlib import Path

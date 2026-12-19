@@ -13,7 +13,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-PLUGIN_NAME = 'astrbot_plugin_svs'
+PLUGIN_NAME = 'astrbot_plugin_dclilt'
 
 
 @dataclass
@@ -419,7 +419,7 @@ async def check(folder, port):
 
 async def main():
     root = Path(__file__).resolve().parents[1]
-    with zipfile.ZipFile(root / 'astrbot_plugin_svs.zip') as archive:
+    with zipfile.ZipFile(root / 'astrbot_plugin_dclilt.zip') as archive:
         names = set(archive.namelist())
         required = {'main.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'INSTALL.md',
                     'catalog.json', 'skills/compose/SKILL.md', 'vendor/skills/compose/SKILL.md',
@@ -443,7 +443,7 @@ async def main():
         panel = archive.read('views/library/svs-panel.js').decode('utf-8')
         assert "customElements.define('svs-panel'" in panel
     with tempfile.TemporaryDirectory() as tmp:
-        with zipfile.ZipFile(root / 'astrbot_plugin_svs.zip') as archive:
+        with zipfile.ZipFile(root / 'astrbot_plugin_dclilt.zip') as archive:
             archive.extractall(tmp)
         server = await asyncio.start_server(respond, '127.0.0.1', 0)
         async with server:

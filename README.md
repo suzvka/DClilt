@@ -326,13 +326,13 @@ own persistent `data_dir` — do not point it at a library a running DSH instanc
 
 Two ways in: run `python tools/install-astrbot.py` (add `--astrbot-root <dir>` when AstrBot's
 `data/plugins` is not found automatically), or install the ready-made plugin
-`https://github.com/suzvka/astrbot_plugin_svs` from the AstrBot WebUI (the plugin market packages the
+`https://github.com/suzvka/astrbot_plugin_dclilt` from the AstrBot WebUI (the plugin market packages the
 same tree). Both are
 described in [INSTALL.md](INSTALL.md). To build the ZIP by hand:
 
 ```sh
 npm install                         # runtime dependency: @yungui/omni-score
-python tools/package-astrbot.py     # -> astrbot_plugin_svs.zip (vendors the runtime deps)
+python tools/package-astrbot.py     # -> astrbot_plugin_dclilt.zip (vendors the runtime deps)
 python tools/astrbot-check.py       # unpacks the ZIP and checks tools, page API and packaging
 ```
 
@@ -340,7 +340,7 @@ Upload the ZIP, enable the plugin, then open the plugin detail → **SVS 曲库*
 The model still has no import/config tools, by design. The CLI remains available for scripted setup:
 
 ```sh
-cd <AstrBot>/data/plugins/astrbot_plugin_svs
+cd <AstrBot>/data/plugins/astrbot_plugin_dclilt
 node vendor/bin/svs.mjs --data-dir /AstrBot/data/svs import song.mid --dry-run
 node vendor/bin/svs.mjs --data-dir /AstrBot/data/svs import song.mid --candidate t1c0 --title 晚风
 node vendor/bin/svs.mjs --data-dir /AstrBot/data/svs config set dcsynthSinger YOUR_VOICE

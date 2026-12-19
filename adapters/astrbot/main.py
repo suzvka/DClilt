@@ -35,7 +35,7 @@ except ImportError:  # 4.29: the documented Quart compatibility surface
     def error_response(message, status_code=400):
         return jsonify({'error': message}), status_code
 
-PLUGIN = 'astrbot_plugin_svs'
+PLUGIN = 'astrbot_plugin_dclilt'
 ROOT = Path(__file__).resolve().parent
 CLI = ROOT / 'vendor' / 'bin' / 'svs.mjs'
 API = ROOT / 'vendor' / 'bin' / 'svs-api.mjs'

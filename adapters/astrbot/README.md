@@ -19,11 +19,11 @@ python DClilt/tools/install-astrbot.py
 
 脚本会先自动寻找 AstrBot 根目录（`$ASTRBOT_ROOT`、当前目录及上级、常见安装位置），找不到或有多个候选时
 再加 `--astrbot-root <AstrBot 根目录>` 指定。脚本检查 Node 版本、打包插件、备份旧版并写入
-`<root>/data/plugins/astrbot_plugin_svs`，最后用临时曲库自检；`--json` 输出机器可读结果，
+`<root>/data/plugins/astrbot_plugin_dclilt`，最后用临时曲库自检；`--json` 输出机器可读结果，
 `--dry-run` 只打包自检不写入。成功输出 `[dclilt] OK`（只代表已写入且自检通过，不代表 AstrBot 已加载）。
 
 **链接直装 / 插件市场**：AstrBot WebUI → 插件 → 从链接安装，填
-`https://github.com/suzvka/astrbot_plugin_svs`（独立插件仓库，由 DClilt 的 CI 从 main 自动构建同步，
+`https://github.com/suzvka/astrbot_plugin_dclilt`（独立插件仓库，由 DClilt 的 CI 从 main 自动构建同步，
 目录根即插件根，含 `INSTALL.md` 与 `README.md`）；也可在 AstrBot 插件市场搜索 **SVS 歌声合成** 安装。
 
 完整的前置条件、验证与失败对照见 [INSTALL.md](https://github.com/suzvka/DClilt/blob/main/INSTALL.md)。
@@ -36,7 +36,7 @@ python DClilt/tools/install-astrbot.py
    python tools/package-astrbot.py
    ```
 
-   产物是 `astrbot_plugin_svs.zip`。
+   产物是 `astrbot_plugin_dclilt.zip`。
 
 2. 打开 AstrBot WebUI → **插件** → **安装插件** → 上传这个 ZIP，然后启用插件并重载。
 3. 在插件配置里按需填写 `node_path` 和 `data_dir`，保存后重载插件。
@@ -49,7 +49,7 @@ AstrBot 镜像默认没有 Node.js。确认容器内能执行 `node --version`�
 | 键 | 默认值 | 说明 |
 |---|---|---|
 | `node_path` | `node` | Node.js 可执行文件；用绝对路径可避免 PATH 问题 |
-| `data_dir` | 空 | 独立曲库的绝对路径，如 `/AstrBot/data/svs`；留空则用 `data/plugin_data/astrbot_plugin_svs/svs` |
+| `data_dir` | 空 | 独立曲库的绝对路径，如 `/AstrBot/data/svs`；留空则用 `data/plugin_data/astrbot_plugin_dclilt/svs` |
 | `wait_ms` | `90000` | 单次合成的等待上限（毫秒），超时返回失败；工具声明的执行超时会比它多 15 秒 |
 | `allow_writes` | `false` | 允许聊天工具用户修改曲库（学习新曲、写谱新建、改词、重命名、简介、删除、创建变体）；不影响 WebUI 的「SVS 曲库」页面 |
 
@@ -71,7 +71,7 @@ AstrBot 镜像默认没有 Node.js。确认容器内能执行 `node --version`�
 **管理员手动导入**：也可以在 WebUI 的「SVS 曲库」页面完成；或在插件安装目录用 CLI：
 
 ```sh
-cd /AstrBot/data/plugins/astrbot_plugin_svs
+cd /AstrBot/data/plugins/astrbot_plugin_dclilt
 export SVS_HOME=/AstrBot/data/svs          # 与 data_dir 保持一致
 
 node vendor/bin/svs.mjs import analyze song.mid
