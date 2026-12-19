@@ -55,8 +55,12 @@ const transport = {
   listVoicebanks: () => rpc('voicebanks'),
 }
 
+const darkQuery = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null
+let lastContext = {}
+
 function applyTheme(context) {
-  const colors = context?.themeColors ?? {}
+  lastContext = context ?? {}
+  const colors = lastContext.themeColors ?? {}
   const set = (name, value) => {
     if (typeof value === 'string' && value !== '') document.documentElement.style.setProperty(name, value)
   }
@@ -65,8 +69,11 @@ function applyTheme(context) {
   set('--svs-layer', colors.surface || colors.background)
   set('--svs-layer2', colors.background || colors.surface)
   set('--svs-border', colors.border)
-  document.documentElement.style.colorScheme = context?.isDark ? 'dark' : 'light'
+  const dark = typeof lastContext.isDark === 'boolean' ? lastContext.isDark : Boolean(darkQuery?.matches)
+  document.documentElement.style.colorScheme = dark ? 'dark' : 'light'
 }
+
+darkQuery?.addEventListener?.('change', () => applyTheme(lastContext))
 
 if (bridge === undefined) {
   status.textContent = 'AstrBot 没有注入插件页面 SDK，无法读取曲库。'

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="auto">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -7,6 +7,7 @@
     <style>
       :root{color-scheme:light;--page:#f5f6fa;--surface:#fff;--soft:#f4f5f9;--ink:#20212b;--muted:#616575;--edge:#dee0e9}
       :root[data-theme=dark]{color-scheme:dark;--page:#101115;--surface:#191a20;--soft:#24252d;--ink:#f3f4fa;--muted:#b3b6c6;--edge:#373945}
+      @media (prefers-color-scheme:dark){:root[data-theme=auto]{color-scheme:dark;--page:#101115;--surface:#191a20;--soft:#24252d;--ink:#f3f4fa;--muted:#b3b6c6;--edge:#373945}}
       body{margin:0;padding:clamp(8px,3vw,32px);background:var(--page);font:14px/1.5 system-ui,sans-serif;color:var(--ink)}
       header,details{max-width:920px;margin:0 auto;color:var(--muted);font-size:12px}
       header{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
@@ -22,7 +23,7 @@
   <body>
     <header>
       <span>本地演示 · 刷新后重置，请勿输入真实凭证</span>
-      <label>外观 <select id="theme"><option value="light">浅色</option><option value="dark">深色</option></select></label>
+      <label>外观 <select id="theme"><option value="auto">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
       <label>面板 <select id="width"><option value="870px">宽屏</option><option value="390px">窄屏 390</option><option value="320px">窄屏 320</option></select></label>
     </header>
     <main>
@@ -38,9 +39,16 @@
 
       const theme = document.getElementById('theme')
       const width = document.getElementById('width')
+      const THEME_KEY = 'dclilt-demo-theme'
+      const THEMES = new Set(['auto', 'light', 'dark'])
+      try {
+        const saved = localStorage.getItem(THEME_KEY)
+        if (THEMES.has(saved)) theme.value = saved
+      } catch {}
       function updatePreview() {
         document.documentElement.dataset.theme = theme.value
         document.querySelector('main').style.setProperty('--panel-width', width.value)
+        try { localStorage.setItem(THEME_KEY, theme.value) } catch {}
       }
       theme.onchange = width.onchange = updatePreview
       updatePreview()

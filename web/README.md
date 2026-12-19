@@ -69,8 +69,10 @@ The shadow root reads `--svs-*`, which default to the DSH design tokens:
 | `--svs-layer2` | `--dsw-alias-bg-layer-2`, then `#f6f7f9` |
 | `--svs-border` | `--dsw-alias-border-l1`, then `#d0d7de` |
 
-Set `--svs-*` on the element itself to override its `:host` defaults. The demo
-maps colors from the page onto the element and changes `color-scheme` for
+Set `--svs-*` on the element itself to override its `:host` defaults. When a
+host sets none of them, the `:host` defaults switch to dark values under
+`prefers-color-scheme: dark`, so the panel adapts without host variables. The
+demo maps colors from the page onto the element and changes `color-scheme` for
 native controls. Its width selector constrains the panel container while
 leaving the browser viewport unchanged.
 
@@ -99,7 +101,7 @@ without file names, request bodies or configuration values.
 
 | Check | Steps and expected result |
 |---|---|
-| Theme and width | Switch **外观** between light and dark. Under **面板**, try wide, 390 and 320 px. Widths are maximum content widths. Switching either control keeps the current draft open. Check the long title beginning with 末班列车 and its long first phrase. |
+| Theme and width | Switch **外观** between 跟随系统, light and dark. The choice is remembered across reloads. Under **面板**, try wide, 390 and 320 px. Widths are maximum content widths. Switching either control keeps the current draft open. Check the long title beginning with 末班列车 and its long first phrase. |
 | Phrase boundaries | Open **晚风与星辰**. The four six-note phrases have gaps of 1, 2 and 1 beats. A threshold of 1 beat gives four phrases, 1.5 gives two and 3 gives one. Merge phrase 2 into phrase 1 and undo. Verify the first phrase has one hint and the second has two again. |
 | Missing lyrics | Open **潮汐练习曲**, add syllables and an annotation, save and reopen. Check that the new text and phrase assignments persist until reload. |
 | Import | Select a test `.mid` or `.midi` file. The mock ignores file contents and always offers a lead with lyrics and a lower harmony without lyrics. Choose a track, change the transposition or boundaries, save and reopen. The new song appears first. This exercises the UI without testing MIDI parsing. |

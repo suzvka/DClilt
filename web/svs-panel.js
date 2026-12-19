@@ -32,6 +32,15 @@ const CSS = `
   --svs-border:var(--dsw-alias-border-l1,#d0d7de);
   display:block;
 }
+@media (prefers-color-scheme:dark){
+  :host{
+    --svs-fg:var(--dsw-alias-label-primary,#f3f4fa);
+    --svs-muted:var(--dsw-alias-label-secondary,#b3b6c6);
+    --svs-layer:var(--dsw-alias-bg-layer-1,#191a20);
+    --svs-layer2:var(--dsw-alias-bg-layer-2,#24252d);
+    --svs-border:var(--dsw-alias-border-l1,#373945);
+  }
+}
 :host([hidden]){display:none}
 .svs-panel{display:flex;flex-direction:column;gap:16px;font-size:13px;color:var(--svs-fg);padding:2px 0 8px;container-type:inline-size}
 .svs-panel h3{font-size:12px;font-weight:600;color:var(--svs-muted);text-transform:uppercase;letter-spacing:.04em;margin:2px 0 -4px}
