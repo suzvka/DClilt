@@ -1,0 +1,214 @@
+/** DCsynth v1 minimal score synthesis provider (synth + account usage). */
+
+import { assertSequential } from '../compile.js'
+import { encodeWav } from '../wav.js'
+
+export { encodeWav } from '../wav.js'
+
+export const DEFAULT_DCSYNTH_BASE_URL = 'https://dcsynth.coze.site'
+
+/** A usage query is a read, so it gets a short deadline of its own. */
+const USAGE_TIMEOUT_MS = 15_000
+
+/**
+ * Mark a failure as worth another attempt, so the timeline renderer can retry
+ * it without a caller having to classify messages.
+ *
+ * @template {Error} T
+ * @param {T} error
+ * @param {number} [retryAfterMs] What the service asked to wait, if it said.
+ * @returns {T}
+ */
+function retryable(error, retryAfterMs) {
+  error.retryable = true
+  if (retryAfterMs !== undefined) error.retryAfterMs = retryAfterMs
+  return error
+}
+
+/**
+ * Read a `Retry-After` header: seconds, or an HTTP date.
+ * @param {string | null} value
+ * @returns {number | undefined}
+ */
+function retryAfterMs(value) {
+  if (value === null || value.trim() === '') return undefined
+  const seconds = Number(value)
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000)
+  const date = Date.parse(value)
+  if (Number.isNaN(date)) return undefined
+  return Math.max(0, date - Date.now())
+}
+
+/** @param {() => object} readConfig */
+export function createDcsynthSynth(readConfig) {
+  return {
+    id: 'dcsynth',
+    label: 'DCsynth SVS API',
+    capabilities() {
+      const config = readConfig()
+      return {
+        acceptsLyrics: true,
+        // The answers are mono PCM WAV, so a score may be rendered one phrase
+        // at a time and joined (`timeline.js`).
+        pcm: true,
+        notes: `${safeHost(config.dcsynthBaseUrl || DEFAULT_DCSYNTH_BASE_URL)} · ${config.dcsynthSinger || 'choose a voicebank in settings'}`,
+      }
+    },
+    async synthesize(request, signal) {
+      const config = readConfig()
+      const singer = config.dcsynthSinger || request.voice || ''
+      if (!singer) throw new Error('请先在「合成服务设置」选择 DCsynth 声库。')
+      // The caller names the language explicitly; empty stays legacy zh rules
+      // (hanzi refusal, pinyin wording) and leaves the field out of the payload.
+      const language = typeof request.language === 'string' ? request.language.trim().toLowerCase() : ''
+      const zhRules = language === '' || language === 'zh'
+      const missing = request.notes.flatMap((note, index) => typeof note.syllable !== 'string' || note.syllable.trim() === '' ? [index + 1] : [])
+      if (missing.length) {
+        const list = `第 ${missing.slice(0, 12).join('、')}${missing.length > 12 ? '…' : ''} 个音符`
+        throw new Error(zhRules
+          ? `曲目尚有 ${missing.length} 个音符没有音节（${list}）；每个音符都要有一个拼音音节，休止写 SP、呼吸写 AP。`
+          : `曲目尚有 ${missing.length} 个音符没有音节（${list}）；每个音符都要有一个发音音节，休止写 SP、呼吸写 AP。`)
+      }
+      if (zhRules) {
+        const hanzi = request.notes.findIndex((note) => /[\u3400-\u9fff\uf900-\ufaff]/.test(note.syllable))
+        if (hanzi >= 0) throw new Error(`第 ${hanzi + 1} 个音符的音节是汉字 ${JSON.stringify(request.notes[hanzi].syllable.trim())}；SVS API 只接收拼音音节，请改用无声调拼音（例如「行」写 hang）。`)
+      }
+
+      const base = String(config.dcsynthBaseUrl || DEFAULT_DCSYNTH_BASE_URL).replace(/\/+$/, '')
+      let root
+      try { root = new URL(base) } catch { throw new Error('DCsynth API 地址不是有效 URL。') }
+      if (root.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(root.hostname)) throw new Error('DCsynth API 必须使用 HTTPS（本机回环地址除外）。')
+      const engine = config.dcsynthEngine || 'diffsinger'
+      const endpoint = new URL(`${base}/v1/${encodeURIComponent(engine)}/synth`)
+      const token = config.dcsynthToken || process.env[config.synthKeyEnv || 'DCSYNTH_API_TOKEN'] || ''
+      if (!token) throw new Error('请先在「合成服务设置」填写 DCsynth API Token。')
+      // This service renders durations one after another, so a gap or an
+      // overlap between two notes would change the rhythm without a word.
+      assertSequential(request.notes, 'the DCsynth request')
+
+      const payload = {
+        version: 1,
+        singer,
+        ...(config.dcsynthSpeaker ? { speaker: config.dcsynthSpeaker } : {}),
+        ...(language === '' ? {} : { language }),
+        notes: request.notes.map((note) => ({
+          lyric: note.syllable.trim(),
+          midi: note.midi,
+          duration: round(note.dur * 60 / Math.max(1, request.bpm)),
+        })),
+      }
+      const timeout = AbortSignal.timeout(config.timeoutMs ?? 120_000)
+      let response
+      try {
+        response = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+            accept: 'application/x-ndjson, application/json',
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.any([signal, timeout]),
+        })
+      } catch (error) {
+        if (signal.aborted) throw error
+        if (timeout.aborted) throw retryable(new Error('DCsynth 合成超时；请稍后重试。'))
+        throw retryable(new Error(`DCsynth 请求失败：${error instanceof Error ? error.message : String(error)}`))
+      }
+      if (!response.ok) {
+        const detail = (await response.text().catch(() => '')).slice(0, 600)
+        const error = new Error(`DCsynth 返回 HTTP ${response.status}${detail ? `：${detail}` : ''}`)
+        // A rate limit or a bad gateway passes; a rejected request does not.
+        if (response.status === 429 || response.status >= 500) {
+          throw retryable(error, retryAfterMs(response.headers.get('retry-after')))
+        }
+        throw error
+      }
+      const result = await readResult(response)
+      if (result?.type === 'error') {
+        const problem = result.problem ?? result
+        throw new Error(`DCsynth 合成失败${problem.code ? ` (${problem.code})` : ''}：${problem.message ?? problem.detail ?? '未知错误'}`)
+      }
+      const audio = result?.audio
+      if (!audio || !Number.isInteger(audio.sampleRate) || audio.sampleRate <= 0 || !Array.isArray(audio.samples) || audio.samples.length === 0) {
+        throw new Error('DCsynth 响应缺少有效的 result.audio PCM 样本。')
+      }
+      if (audio.channels !== 1) throw new Error(`DCsynth 返回 ${audio.channels} 声道；当前 provider 只支持单声道 PCM。`)
+      const samples = audio.samples
+      for (let i = 0; i < samples.length; i++) {
+        if (typeof samples[i] !== 'number' || !Number.isFinite(samples[i])) throw new Error(`DCsynth 返回了无效 PCM 样本（索引 ${i}）。`)
+      }
+      const bytes = encodeWav(samples, audio.sampleRate)
+      return { bytes, format: 'wav', seconds: round(samples.length / audio.sampleRate * 10) / 10 }
+    },
+    /**
+     * Report the account's quota and usage (`GET /v1/usage`, same bearer token).
+     *
+     * The service answers the payload the web console shows: the active plan's
+     * quota window, credits already spent and the counters of that window. It
+     * only counts, so asking never spends anything.
+     *
+     * @param {AbortSignal} [signal]
+     * @returns {Promise<object>} `{ plan, subscription, period, quota, usage }`.
+     */
+    async usage(signal) {
+      const config = readConfig()
+      const base = String(config.dcsynthBaseUrl || DEFAULT_DCSYNTH_BASE_URL).replace(/\/+$/, '')
+      let root
+      try { root = new URL(base) } catch { throw new Error('DCsynth API 地址不是有效 URL。') }
+      if (root.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(root.hostname)) throw new Error('DCsynth API 必须使用 HTTPS（本机回环地址除外）。')
+      const token = config.dcsynthToken || process.env[config.synthKeyEnv || 'DCSYNTH_API_TOKEN'] || ''
+      if (!token) throw new Error('请先在「合成服务设置」填写 DCsynth API Token。')
+      const timeout = AbortSignal.timeout(USAGE_TIMEOUT_MS)
+      let response
+      try {
+        response = await fetch(`${base}/v1/usage`, {
+          headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+          signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
+        })
+      } catch (error) {
+        if (signal?.aborted) throw error
+        if (timeout.aborted) throw new Error('DCsynth 配额查询超时；请稍后重试。')
+        throw new Error(`DCsynth 配额查询失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+      if (!response.ok) {
+        const detail = (await response.text().catch(() => '')).slice(0, 300)
+        const hint = response.status === 401 || response.status === 403 ? '（Token 无效或已过期）' : ''
+        throw new Error(`DCsynth 配额查询返回 HTTP ${response.status}${hint}${detail ? `：${detail}` : ''}`)
+      }
+      let body
+      try {
+        body = await response.json()
+      } catch {
+        throw new Error('DCsynth 配额查询返回的不是 JSON。')
+      }
+      if (body === null || typeof body !== 'object' || body.quota === undefined || body.usage === undefined) {
+        throw new Error('DCsynth 配额查询的响应缺少 quota/usage 字段。')
+      }
+      return body
+    },
+  }
+}
+
+/** Read one JSON result or NDJSON events, retaining only the terminal result. */
+async function readResult(response) {
+  const text = await response.text()
+  if (!text.trim()) throw new Error('DCsynth 返回了空响应。')
+  try {
+    const parsed = JSON.parse(text)
+    return parsed.type ? parsed : parsed.result ? { type: 'result', ...parsed.result } : { type: 'result', ...parsed }
+  } catch {
+    let terminal
+    for (const [index, line] of text.split(/\r?\n/).entries()) {
+      if (!line.trim()) continue
+      let event
+      try { event = JSON.parse(line) } catch { throw new Error(`DCsynth NDJSON 第 ${index + 1} 行格式错误。`) }
+      if (event.type === 'result' || event.type === 'error') terminal = event
+    }
+    if (!terminal) throw new Error('DCsynth NDJSON 响应没有 result/error 终态事件。')
+    return terminal
+  }
+}
+
+function safeHost(value) { try { return new URL(value || DEFAULT_DCSYNTH_BASE_URL).host } catch { return 'invalid URL' } }
+function round(value) { return Math.round(value * 1e6) / 1e6 }

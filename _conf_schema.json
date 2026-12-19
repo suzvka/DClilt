@@ -1,0 +1,6 @@
+{
+  "node_path": {"type":"string", "default":"node", "description":"Node.js 22.19+ 可执行文件（建议填绝对路径）"},
+  "data_dir": {"type":"string", "default":"", "description":"独立曲库的绝对路径，例如 /AstrBot/data/svs；留空使用插件数据目录"},
+  "wait_ms": {"type":"int", "default":90000, "description":"单次合成等待上限（毫秒），超时返回失败"},
+  "allow_writes": {"type":"bool", "default":false, "description":"允许聊天里的工具用户写入共享曲库；WebUI 的 SVS 曲库页面使用登录鉴权，不受此项影响"}
+}
