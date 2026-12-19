@@ -58,13 +58,14 @@ python DClilt/tools/install-astrbot.py
 - **成功判定**：退出码 `0` 且输出 `[dclilt] OK  astrbot_plugin_svs -> ...`；`--json` 时 `"ok": true`。
   这只代表文件已写入且打包自检通过，**不代表 AstrBot 已加载插件**——继续做下面的「激活与配置」。
 
-### 方式 B：用插件链接直装
+### 方式 B：用插件链接直装（或插件市场）
 
-安装链接：`https://github.com/suzvka/DClilt/tree/astrbot-plugin`
+安装链接：`https://github.com/suzvka/astrbot_plugin_svs`
 
-- 在 **AstrBot WebUI → 插件 → 从链接安装** 填入上面的链接（该分支由 CI 从 main 自动构建，目录根即插件根，
-  含 `INSTALL.md` 与 `README.md`）。
-- 如果该分支不存在（CI 还没跑过）或报「未找到 metadata.yaml」，改用方式 A。
+- 在 **AstrBot WebUI → 插件 → 从链接安装** 填入上面的链接（独立插件仓库，由 DClilt 的 CI 从 main 自动构建同步，
+  目录根即插件根，含 `INSTALL.md` 与 `README.md`）。也可在 AstrBot 插件市场的「媒体」分类搜索 **SVS 歌声合成**
+  （`astrbot_plugin_svs`）安装。
+- 如果该仓库报「未找到 metadata.yaml」或无法访问，改用方式 A。
 - 方式 B 不做 Node 检查：装完后如果聊天里提示找不到 Node，按 §0 在 AstrBot 运行环境安装 Node 并设置 `node_path`。
 
 ### 安装后：激活与配置（AstrBot）

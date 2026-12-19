@@ -1,11 +1,17 @@
-# Keep a ready-to-install plugin tree on the `astrbot-plugin` branch.
+# Keep a ready-to-install plugin tree on the `astrbot-plugin` branch and mirror
+# it to the standalone plugin repository the AstrBot plugin market reads.
 #
-# AstrBot installs plugins from a repository URL that has metadata.yaml at its
-# root. This repo is a monorepo (the plugin lives in adapters/astrbot), so CI
-# builds astrbot_plugin_svs.zip and publishes its contents on a dedicated
-# orphan branch. Install URL:
+# AstrBot installs plugins from a GitHub repository whose default branch has
+# metadata.yaml at its root. This repo is a monorepo (the plugin lives in
+# adapters/astrbot), so CI builds astrbot_plugin_svs.zip and publishes its
+# contents:
 #
-#   https://github.com/suzvka/DClilt/tree/astrbot-plugin
+#   - to the `astrbot-plugin` branch of this repo:
+#       https://github.com/suzvka/DClilt/tree/astrbot-plugin
+#   - to https://github.com/suzvka/astrbot_plugin_svs (main), the URL the
+#     plugin market publish page (https://cloud.astrbot.app/publish) parses,
+#     when the ASTRBOT_PLUGIN_PUSH_TOKEN secret is set (a token with write
+#     access to that repository).
 name: Publish AstrBot plugin branch
 
 on:
@@ -42,6 +48,7 @@ jobs:
       - name: Publish astrbot-plugin branch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PLUGIN_REPO_TOKEN: ${{ secrets.ASTRBOT_PLUGIN_PUSH_TOKEN }}
         run: |
           set -euo pipefail
           rm -rf out && mkdir out
@@ -54,3 +61,9 @@ jobs:
           git commit -q -m "chore: publish astrbot plugin ${GITHUB_SHA::7}"
           git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
             HEAD:refs/heads/astrbot-plugin
+          if [ -n "${PLUGIN_REPO_TOKEN:-}" ]; then
+            git push -f "https://x-access-token:${PLUGIN_REPO_TOKEN}@github.com/suzvka/astrbot_plugin_svs.git" \
+              HEAD:refs/heads/main
+          else
+            echo "::notice::ASTRBOT_PLUGIN_PUSH_TOKEN is not set; skipped mirroring to suzvka/astrbot_plugin_svs"
+          fi

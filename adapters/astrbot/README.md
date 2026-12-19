@@ -22,9 +22,9 @@ python DClilt/tools/install-astrbot.py
 `<root>/data/plugins/astrbot_plugin_svs`，最后用临时曲库自检；`--json` 输出机器可读结果，
 `--dry-run` 只打包自检不写入。成功输出 `[dclilt] OK`（只代表已写入且自检通过，不代表 AstrBot 已加载）。
 
-**链接直装**：AstrBot WebUI → 插件 → 从链接安装，填
-`https://github.com/suzvka/DClilt/tree/astrbot-plugin`（CI 从 main 自动发布的插件分支，目录根即插件根，
-含 `INSTALL.md` 与 `README.md`）。
+**链接直装 / 插件市场**：AstrBot WebUI → 插件 → 从链接安装，填
+`https://github.com/suzvka/astrbot_plugin_svs`（独立插件仓库，由 DClilt 的 CI 从 main 自动构建同步，
+目录根即插件根，含 `INSTALL.md` 与 `README.md`）；也可在 AstrBot 插件市场搜索 **SVS 歌声合成** 安装。
 
 完整的前置条件、验证与失败对照见 [INSTALL.md](https://github.com/suzvka/DClilt/blob/main/INSTALL.md)。
 

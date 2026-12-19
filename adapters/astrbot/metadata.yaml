@@ -1,6 +1,6 @@
 name: astrbot_plugin_svs
 display_name: SVS 歌声合成
-author: dclilt
+author: suzvka
 version: "0.8.0"
 desc: |
   把 MIDI 曲谱学进本地曲库，让聊天里的 agent 改词、分行、变调并直接唱出来（歌声合成 SVS）。
@@ -12,7 +12,7 @@ desc: |
 
   需要 Node.js >= 22.19；合成使用 DCsynth，声库名与 Token 在曲库的「合成服务设置」里填写。
 short_desc: MIDI 曲库、变调与阻塞式歌声合成（SVS）
-repo: https://github.com/suzvka/DClilt/tree/astrbot-plugin
+repo: https://github.com/suzvka/astrbot_plugin_svs
 category: media
 tags:
   - svs

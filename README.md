@@ -325,8 +325,9 @@ with writes tied to the logged-in WebUI user. It needs Node.js 22.19+ on the Ast
 own persistent `data_dir` — do not point it at a library a running DSH instance is writing.
 
 Two ways in: run `python tools/install-astrbot.py` (add `--astrbot-root <dir>` when AstrBot's
-`data/plugins` is not found automatically), or install the ready-made plugin link
-`https://github.com/suzvka/DClilt/tree/astrbot-plugin` from the AstrBot WebUI. Both are
+`data/plugins` is not found automatically), or install the ready-made plugin
+`https://github.com/suzvka/astrbot_plugin_svs` from the AstrBot WebUI (the plugin market packages the
+same tree). Both are
 described in [INSTALL.md](INSTALL.md). To build the ZIP by hand:
 
 ```sh
