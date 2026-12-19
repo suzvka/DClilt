@@ -37,6 +37,7 @@ export function createTools({ service, jobs, mediaUrl, phrases = createPhraseCac
     editTool(service),
     singTool({ service, jobs, mediaUrl, phrases }),
     composeTool(),
+    usageTool(service),
   ]
 }
 
@@ -443,6 +444,144 @@ lines[].lyrics 可选，音节数须等于该行音符数（CJK 每字一音节�
     },
     render: renderComposed,
   }
+}
+
+/* -------------------------------------------------------------------- usage */
+
+function usageTool(service) {
+  return {
+    name: 'svs_usage',
+    description: `查当前合成服务账户的配额与用量（DCsynth GET /v1/usage）：套餐、额度窗口（daily/monthly）、已用与剩余 credits，以及本窗口的调用数、音频与 GPU 时长。
+用户问“还剩多少额度/今天用了多少”，或渲染因额度用尽失败（HTTP 429、E_QUOTA_EXCEEDED）时用它；只读，不消耗额度。
+所选 provider 不支持时直接报错（目前只有 DCsynth 提供）。`,
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: {},
+    },
+    output: {
+      type: 'object', additionalProperties: false,
+      required: ['provider', 'unit', 'unlimited', 'usedCredits', 'calls', 'ok', 'failed', 'audioSeconds', 'gpuSeconds'],
+      properties: {
+        provider: { type: 'string' },
+        plan: { type: 'string', description: '套餐名，如「免费版」；无订阅时缺省。' },
+        window: { type: 'string', description: '"daily" 或 "monthly"；不限量时缺省。' },
+        unit: { type: 'string', description: 'credits 的单位。' },
+        unlimited: { type: 'boolean', description: 'true = 套餐未配置额度，不限量。' },
+        credits: { type: 'number', description: '本窗口额度（credits）。' },
+        remainingCredits: { type: 'number', description: '本窗口剩余额度（credits）。' },
+        resetHour: { type: 'integer', description: 'daily 窗口的刷新整点（0–23，时区见 resetUtcOffsetMinutes）。' },
+        resetUtcOffsetMinutes: { type: 'integer', description: '刷新时刻的时区偏移（分钟，480 = UTC+8）。' },
+        usedCredits: { type: 'number', description: '本窗口已用 credits。' },
+        periodStart: { type: 'string', description: '窗口起点（ISO 8601）。' },
+        periodEnd: { type: 'string', description: '窗口终点（ISO 8601）。' },
+        calls: { type: 'integer' },
+        ok: { type: 'integer' },
+        failed: { type: 'integer' },
+        audioSeconds: { type: 'number', description: '本窗口产出音频总时长（秒）。' },
+        gpuSeconds: { type: 'number', description: '本窗口 GPU 推理总时长（秒）。' },
+      },
+    },
+    async execute(args, context = {}) {
+      const provider = service.resolveSynth(store.readConfig().synthProvider)
+      if (typeof provider.usage !== 'function') {
+        throw new Error(`合成服务 ${provider.id} 不提供配额查询；只有实现了 usage 的 provider（目前是 DCsynth）能回答剩余额度`)
+      }
+      return projectUsage(provider.id, await provider.usage(context.signal))
+    },
+    render: renderUsage,
+  }
+}
+
+/**
+ * Keep the facts a caller acts on; drop account ids and service internals.
+ * @param {string} providerId
+ * @param {any} payload What the provider's `usage()` returned.
+ * @returns {object} One tool result, matching the declared output schema.
+ */
+function projectUsage(providerId, payload) {
+  const quota = payload?.quota ?? {}
+  const stats = payload?.usage ?? {}
+  const period = payload?.period ?? {}
+  const result = {
+    provider: providerId,
+    unit: typeof quota.unit === 'string' && quota.unit !== '' ? quota.unit : 'credit',
+    unlimited: quota.unlimited === true,
+    usedCredits: count(quota.usedCredits),
+    calls: Math.round(count(stats.calls)),
+    ok: Math.round(count(stats.ok)),
+    failed: Math.round(count(stats.failed)),
+    audioSeconds: secondsOf(stats.audioMs),
+    gpuSeconds: secondsOf(stats.gpuMs),
+  }
+  if (typeof payload?.plan?.name === 'string' && payload.plan.name !== '') result.plan = payload.plan.name
+  if (!result.unlimited) {
+    if (typeof quota.window === 'string') result.window = quota.window
+    if (Number.isFinite(quota.credits)) result.credits = quota.credits
+    if (Number.isFinite(quota.remainingCredits)) result.remainingCredits = quota.remainingCredits
+    if (Number.isInteger(quota.resetHour)) result.resetHour = quota.resetHour
+    if (Number.isInteger(quota.resetUtcOffsetMinutes)) result.resetUtcOffsetMinutes = quota.resetUtcOffsetMinutes
+  }
+  if (typeof period.start === 'string') result.periodStart = period.start
+  if (typeof period.end === 'string') result.periodEnd = period.end
+  return result
+}
+
+/**
+ * One screen a person and a model can both read.
+ * @param {any} value
+ * @returns {string}
+ */
+function renderUsage(value) {
+  const heading = [value.provider, value.plan].filter(Boolean).join(' · ')
+  const limit = value.unlimited
+    ? 'quota: unlimited'
+    : `quota: ${value.window ?? 'period'} ${amount(value.credits)} ${value.unit}`
+      + (value.resetHour === undefined ? '' : `, resets ${clock(value.resetHour, value.resetUtcOffsetMinutes)}`)
+  const remaining = value.unlimited ? 'remaining: unlimited' : `remaining: ${amount(value.remainingCredits)} ${value.unit}`
+  const window = value.periodStart === undefined ? [] : [`window: ${value.periodStart}${value.periodEnd === undefined ? '' : ` → ${value.periodEnd}`}`]
+  return [
+    heading,
+    limit,
+    `used: ${amount(value.usedCredits)} ${value.unit} · ${remaining}`,
+    ...window,
+    `this window: ${value.calls} call${value.calls === 1 ? '' : 's'} (${value.ok} ok, ${value.failed} failed) · ${minutes(value.audioSeconds)} audio · ${minutes(value.gpuSeconds)} gpu`,
+  ].join('\n')
+}
+
+/** @param {unknown} value @returns {number} */
+function count(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0
+}
+
+/** @param {unknown} ms @returns {number} Seconds, to one decimal. */
+function secondsOf(ms) {
+  return Math.round(count(ms) / 100) / 10
+}
+
+/** @param {unknown} value @returns {string} A quantity with at most two decimals. */
+function amount(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '0'
+  return String(Math.round(value * 100) / 100).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
+/** @param {any} seconds @returns {string} */
+function minutes(seconds) {
+  const value = count(seconds)
+  return value >= 60 ? `${Math.round(value / 6) / 10} min` : `${value}s`
+}
+
+/**
+ * A daily reset hour in its own zone, e.g. "04:00 UTC+08:00".
+ * @param {number} hour
+ * @param {number | undefined} offsetMinutes
+ * @returns {string}
+ */
+function clock(hour, offsetMinutes) {
+  const offset = Number.isInteger(offsetMinutes) ? offsetMinutes : 0
+  const sign = offset < 0 ? '-' : '+'
+  const abs = Math.abs(offset)
+  const zone = `${sign}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`
+  return `${String(hour).padStart(2, '0')}:00 UTC${zone}`
 }
 
 /* ------------------------------------------------------------------ helpers */

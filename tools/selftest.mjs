@@ -711,6 +711,39 @@ try {
   await check('DCsynth offers mono PCM, so a score can be rendered phrase by phrase', () => {
     assert.equal(createDcsynthSynth(() => ({})).capabilities().pcm, true)
   })
+  await check('DCsynth usage reads /v1/usage with the bearer token', async () => {
+    const originalFetch = globalThis.fetch
+    let seen
+    globalThis.fetch = async (url, init) => {
+      seen = { url: String(url), auth: init?.headers?.authorization }
+      return Response.json({
+        ok: true, accountId: 'acc-1',
+        plan: { id: 'free', name: '免费版' }, subscription: null,
+        period: { start: '2026-12-19T20:00:00.000Z', end: '2026-12-20T20:00:00.000Z' },
+        quota: { unit: 'credit', unlimited: false, window: 'daily', credits: 10000, resetHour: 4, resetUtcOffsetMinutes: 480, usedCredits: 0, remainingCredits: 10000 },
+        usage: { calls: 0, ok: 0, failed: 0, cancelled: 0, credits: 0, taskSec: 0, audioMs: 0, gpuMs: 0 },
+      })
+    }
+    try {
+      const provider = createDcsynthSynth(() => ({ dcsynthBaseUrl: 'https://example.test/', dcsynthToken: 'tkn' }))
+      const usage = await provider.usage()
+      assert.equal(seen.url, 'https://example.test/v1/usage')
+      assert.equal(seen.auth, 'Bearer tkn')
+      assert.equal(usage.quota.remainingCredits, 10000)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+  await check('DCsynth usage explains a rejected token', async () => {
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = async () => new Response('invalid token', { status: 401 })
+    try {
+      const provider = createDcsynthSynth(() => ({ dcsynthBaseUrl: 'https://example.test', dcsynthToken: 'bad' }))
+      await assert.rejects(provider.usage(), /HTTP 401（Token 无效或已过期）/)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
   await check('DCsynth refuses notes that still carry silence between them', async () => {
     const provider = createDcsynthSynth(() => ({ dcsynthBaseUrl: 'https://example.test', dcsynthSinger: 'bank', dcsynthToken: 'test' }))
     const originalFetch = globalThis.fetch
@@ -1324,9 +1357,9 @@ try {
   apply(ctx)
   const published = provided.get('svs')
   const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]))
-  await check('provides ctx.svs and registers four tools', () => {
+  await check('provides ctx.svs and registers five tools', () => {
     assert.ok(published instanceof SvsService)
-    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['svs', 'svs_compose', 'svs_edit', 'svs_sing'])
+    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['svs', 'svs_compose', 'svs_edit', 'svs_sing', 'svs_usage'])
   })
   await check('registers the /svs route', () => {
     assert.equal(routes.length, 1)
@@ -2440,6 +2473,56 @@ try {
     library.removeSong(jsonOutput.songId)
   })
   if (composedId !== '') library.removeSong(composedId)
+
+  console.log('\nusage')
+  await check('svs_usage reports the mock account as unlimited', async () => {
+    const value = await byName.svs_usage.execute({}, {})
+    assert.equal(value.provider, 'mock')
+    assert.equal(value.unlimited, true)
+    assert.equal(value.usedCredits, 0)
+    assert.match(byName.svs_usage.output.render({}, value)[0].text, /remaining: unlimited/)
+  })
+  await check('svs_usage projects a limited plan and renders the window', async () => {
+    const provider = {
+      id: 'quota-stub',
+      label: 'Quota stub',
+      synthesize: async () => { throw new Error('not used') },
+      usage: async () => ({
+        plan: { id: 'free', name: '免费版' },
+        subscription: { status: 'active', currentPeriodStart: '2026-12-19T20:00:00.000Z', currentPeriodEnd: null },
+        period: { start: '2026-12-19T20:00:00.000Z', end: '2026-12-20T20:00:00.000Z' },
+        quota: { unit: 'credit', unlimited: false, window: 'daily', credits: 10000, resetHour: 4, resetUtcOffsetMinutes: 480, usedCredits: 1234, remainingCredits: 8766 },
+        usage: { calls: 42, ok: 40, failed: 2, cancelled: 0, credits: 1234, taskSec: 12, audioMs: 192000, gpuMs: 66000 },
+      }),
+    }
+    const dispose = published.registerSynth(provider)
+    const previous = library.readConfig().synthProvider
+    library.writeConfig({ synthProvider: 'quota-stub' })
+    try {
+      const value = await byName.svs_usage.execute({}, {})
+      assert.equal(value.plan, '免费版')
+      assert.equal(value.window, 'daily')
+      assert.equal(value.remainingCredits, 8766)
+      assert.equal(value.audioSeconds, 192)
+      assert.equal(value.gpuSeconds, 66)
+      const text = byName.svs_usage.output.render({}, value)[0].text
+      assert.match(text, /quota: daily 10,000 credit, resets 04:00 UTC\+08:00/)
+      assert.match(text, /used: 1,234 credit · remaining: 8,766 credit/)
+      assert.match(text, /this window: 42 calls \(40 ok, 2 failed\) · 3\.2 min audio · 1\.1 min gpu/)
+    } finally {
+      library.writeConfig({ synthProvider: previous })
+      dispose()
+    }
+  })
+  await check('svs_usage names a provider that cannot report usage', async () => {
+    const previous = library.readConfig().synthProvider
+    library.writeConfig({ synthProvider: 'http' })
+    try {
+      await assert.rejects(() => byName.svs_usage.execute({}, {}), /不提供配额查询/)
+    } finally {
+      library.writeConfig({ synthProvider: previous })
+    }
+  })
 
   console.log('\nskills')
   const skillsModule = await import('../core/skills.js')

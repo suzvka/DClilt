@@ -124,6 +124,9 @@
  *   `pcm` says the provider returns mono 16-bit PCM WAV, so a request may be
  *   rendered one segment at a time and joined.
  * @property {(request: SynthesisRequest, signal: AbortSignal) => Promise<SynthesisResult>} synthesize
+ * @property {(signal?: AbortSignal) => Promise<object>} [usage] Report the
+ *   account's quota and usage; absent means this service cannot answer "how
+ *   much is left" (only DCsynth implements it).
  * @property {boolean} [configured] Whether it can serve requests now; defaults to true.
  */
 
@@ -225,6 +228,9 @@ export function assertSynth(provider) {
   if (typeof provider.synthesize !== 'function') throw new TypeError(`synth ${provider.id}: synthesize must be a function`)
   if (provider.capabilities !== undefined && typeof provider.capabilities !== 'function') {
     throw new TypeError(`synth ${provider.id}: capabilities must be a function when present`)
+  }
+  if (provider.usage !== undefined && typeof provider.usage !== 'function') {
+    throw new TypeError(`synth ${provider.id}: usage must be a function when present`)
   }
 }
 

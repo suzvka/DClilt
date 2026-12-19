@@ -504,7 +504,8 @@ class SingingPlugin(Star):
                     return '当前会话禁止发送语音。'
                 data = await self.run(name, args)
             else:
-                if name == 'svs' and _is_read_command(args.get('command')):
+                # Usage is a read too: it must not wait for a library write.
+                if name == 'svs_usage' or (name == 'svs' and _is_read_command(args.get('command'))):
                     data = await self.run(name, args)
                 else:
                     async with self.lock:

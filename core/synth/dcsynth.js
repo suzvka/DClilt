@@ -1,4 +1,4 @@
-/** DCsynth v1 minimal score synthesis provider. */
+/** DCsynth v1 minimal score synthesis provider (synth + account usage). */
 
 import { assertSequential } from '../compile.js'
 import { encodeWav } from '../wav.js'
@@ -6,6 +6,9 @@ import { encodeWav } from '../wav.js'
 export { encodeWav } from '../wav.js'
 
 export const DEFAULT_DCSYNTH_BASE_URL = 'https://dcsynth.coze.site'
+
+/** A usage query is a read, so it gets a short deadline of its own. */
+const USAGE_TIMEOUT_MS = 15_000
 
 /**
  * Mark a failure as worth another attempt, so the timeline renderer can retry
@@ -137,6 +140,52 @@ export function createDcsynthSynth(readConfig) {
       }
       const bytes = encodeWav(samples, audio.sampleRate)
       return { bytes, format: 'wav', seconds: round(samples.length / audio.sampleRate * 10) / 10 }
+    },
+    /**
+     * Report the account's quota and usage (`GET /v1/usage`, same bearer token).
+     *
+     * The service answers the payload the web console shows: the active plan's
+     * quota window, credits already spent and the counters of that window. It
+     * only counts, so asking never spends anything.
+     *
+     * @param {AbortSignal} [signal]
+     * @returns {Promise<object>} `{ plan, subscription, period, quota, usage }`.
+     */
+    async usage(signal) {
+      const config = readConfig()
+      const base = String(config.dcsynthBaseUrl || DEFAULT_DCSYNTH_BASE_URL).replace(/\/+$/, '')
+      let root
+      try { root = new URL(base) } catch { throw new Error('DCsynth API 地址不是有效 URL。') }
+      if (root.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(root.hostname)) throw new Error('DCsynth API 必须使用 HTTPS（本机回环地址除外）。')
+      const token = config.dcsynthToken || process.env[config.synthKeyEnv || 'DCSYNTH_API_TOKEN'] || ''
+      if (!token) throw new Error('请先在「合成服务设置」填写 DCsynth API Token。')
+      const timeout = AbortSignal.timeout(USAGE_TIMEOUT_MS)
+      let response
+      try {
+        response = await fetch(`${base}/v1/usage`, {
+          headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+          signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
+        })
+      } catch (error) {
+        if (signal?.aborted) throw error
+        if (timeout.aborted) throw new Error('DCsynth 配额查询超时；请稍后重试。')
+        throw new Error(`DCsynth 配额查询失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+      if (!response.ok) {
+        const detail = (await response.text().catch(() => '')).slice(0, 300)
+        const hint = response.status === 401 || response.status === 403 ? '（Token 无效或已过期）' : ''
+        throw new Error(`DCsynth 配额查询返回 HTTP ${response.status}${hint}${detail ? `：${detail}` : ''}`)
+      }
+      let body
+      try {
+        body = await response.json()
+      } catch {
+        throw new Error('DCsynth 配额查询返回的不是 JSON。')
+      }
+      if (body === null || typeof body !== 'object' || body.quota === undefined || body.usage === undefined) {
+        throw new Error('DCsynth 配额查询的响应缺少 quota/usage 字段。')
+      }
+      return body
     },
   }
 }

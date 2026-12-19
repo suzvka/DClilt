@@ -123,6 +123,7 @@ contract(byName.svs, await run(`import learn ${sha} ${imported.candidates[0].id}
 contract(byName.svs_edit, await byName.svs_edit.execute({ songId: song.id, ops: [{ kind: 'transpose', range: 'all', semitones: 2 }], name: 'high' }, {}))
 contract(byName.svs_compose, await byName.svs_compose.execute({ title: 'Contract Compose', bpm: 96, lines: [{ notes: 'C4:1 D4:1 E4:2', lyrics: '啦 啦 啦' }] }, {}))
 contract(byName.svs_sing, await byName.svs_sing.execute({ songId: song.id, syllables: song.notes.map(() => 'la').join(' '), language: 'zh' }, { signal }))
+contract(byName.svs_usage, await byName.svs_usage.execute({}, {}))
 
 // The other two branches of the svs_sing union, which the happy path cannot reach.
 for (const shape of [

@@ -53,6 +53,7 @@ the model discovers operations instead of matching schemas.
 | `svs_compose` | write a new song directly from `pitch:beats` tokens per line (optionally with lyrics and per-line hints) |
 | `svs_edit` | build a variant from operations over line ranges |
 | `svs_sing` | render a song or variant from per-note syllables and an explicit language (zh pinyin; other languages follow the voicebank), one entry per line — **waits for a real singing protocol** |
+| `svs_usage` | the synth account's quota and usage: plan, quota window, credits spent and left, plus the window's calls and audio/GPU seconds |
 
 ```
 svs caps
@@ -306,7 +307,7 @@ Annotations are hints the model reads before singing:
 → svs lyrics show sq_1a2b3c
 ```
 
-Singing and variants use the DCsynth v1 score synthesis API. Configure a voicebank and paste the Bearer credential in **合成服务设置**. The credential is a core setting (`core/settings.js`): the panel is one editor, `svs config set dcsynthToken --stdin` is another, and both validate and write the same file. It is saved only in the local dclilt config file; public config responses report `dcsynthTokenConfigured` and never return the value. Every note must have a lyric, and every `svs_sing` call must carry an explicit `language` plus one syllable per note in `syllables` (zh: toneless pinyin; other languages follow the voicebank's supported `singingLanguages`); use `SP` for rests and `AP` for breaths. The call must name the language itself — there is no saved language setting and no server-side guess. An environment variable named by `synthKeyEnv` (default `DCSYNTH_API_TOKEN`) remains available as a server-side fallback.
+Singing and variants use the DCsynth v1 score synthesis API. Configure a voicebank and paste the Bearer credential in **合成服务设置**. The credential is a core setting (`core/settings.js`): the panel is one editor, `svs config set dcsynthToken --stdin` is another, and both validate and write the same file. It is saved only in the local dclilt config file; public config responses report `dcsynthTokenConfigured` and never return the value. Every note must have a lyric, and every `svs_sing` call must carry an explicit `language` plus one syllable per note in `syllables` (zh: toneless pinyin; other languages follow the voicebank's supported `singingLanguages`); use `SP` for rests and `AP` for breaths. The same credential reads the account's side of the deal: `svs_usage` asks `GET /v1/usage` for the plan, the quota window, the credits spent and left and the window's counters (calls, audio, GPU time), so a model can say how much room is left before a long render or after a 429. It only counts, so asking never spends anything. The call must name the language itself — there is no saved language setting and no server-side guess. An environment variable named by `synthKeyEnv` (default `DCSYNTH_API_TOKEN`) remains available as a server-side fallback.
 
 ```
 把第二段副歌降两个半音再唱一遍

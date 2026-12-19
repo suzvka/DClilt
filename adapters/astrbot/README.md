@@ -145,6 +145,7 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 | `svs_compose` | 直接写谱新建曲目：每行一串 `音高:拍数` token（`C4:1 F#4:0.5 R:1`）+ 可选歌词（省略则该行每个音符默认“呐”），返回 songId；仅在 `allow_writes=true` 时注册 |
 | `svs_sing` | 演唱歌曲或变体，必须带 `lines`（每行一项，每个音符一个发音音节）和 `language`（如 `zh`、`en`，须为声库支持的演唱语言），阻塞等待合成，并把音频直接发进当前会话；`songId` 可以直接写歌名 |
 | `svs_edit` | 按行区间创建变体（变调、移位、删音、改词）；仅在 `allow_writes=true` 时注册 |
+| `svs_usage` | 查当前 DCsynth 账户的配额与用量：套餐、额度窗口与刷新时刻、已用/剩余 credits、本窗口调用数与音频/GPU 时长；只读，不消耗额度 |
 
 插件 ZIP 把 core 默认的 `skills/compose/SKILL.md` 放在插件根 `skills/` 下，AstrBot 的 SkillManager 会自动把它列为插件技能 `compose`（只读、默认启用）；模型读到技能描述后，用 `svs` 的 `guide compose` 即可取到同一份正文，不依赖 Computer Use 或文件读取工具。用户在曲库数据目录 `/skills` 下通过 `guide install` 添加的自定义技能由 core 技能库统一管理，通过 `svs guide list` / `guide <name>` 读取；`guide install` 与 `guide remove` 属于写操作，受 `allow_writes` 限制。
 

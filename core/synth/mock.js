@@ -36,6 +36,25 @@ export function createMockSynth() {
       const seconds = Math.max(0.25, (end * 60) / bpm)
       return { bytes: silenceWav(seconds), format: 'wav', seconds: Math.round(seconds * 10) / 10 }
     },
+
+    /**
+     * A canned account so `svs_usage` can be exercised without a service: no
+     * plan, no cap, nothing spent. It reports the same shape `/v1/usage` does.
+     * @returns {Promise<object>}
+     */
+    async usage() {
+      const now = Date.now()
+      return {
+        plan: null,
+        subscription: null,
+        period: { start: new Date(now - 30 * 24 * 3600_000).toISOString(), end: new Date(now).toISOString() },
+        quota: {
+          unit: 'credit', unlimited: true, window: null, credits: null,
+          resetHour: null, resetUtcOffsetMinutes: null, usedCredits: 0, remainingCredits: null,
+        },
+        usage: { calls: 0, ok: 0, failed: 0, cancelled: 0, credits: 0, taskSec: 0, audioMs: 0, gpuMs: 0 },
+      }
+    },
   }
 }
 

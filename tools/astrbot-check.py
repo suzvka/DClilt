@@ -194,7 +194,7 @@ async def check(folder, port):
         f'/{PLUGIN_NAME}/rpc', f'/{PLUGIN_NAME}/analyze'], service.routes
     ctx = SimpleNamespace(context=SimpleNamespace(event=SimpleNamespace(unified_msg_origin='test:group:42')))
     sing = tools['svs_sing']
-    assert set(tools) == {'svs', 'svs_sing'}, tools
+    assert set(tools) == {'svs', 'svs_sing', 'svs_usage'}, tools
     assert 'jobId' not in sing.parameters['properties']
     assert 'lines' in sing.parameters['properties'], sing.parameters
     assert sing.parameters['required'] == ['songId', 'lines', 'language']
@@ -257,7 +257,7 @@ async def check(folder, port):
     old = load(folder, legacy=True)(old_service, {'data_dir': str(home), 'wait_ms': 5000})
     assert [r.route for r in old_service.routes] == [
         f'/{PLUGIN_NAME}/rpc', f'/{PLUGIN_NAME}/analyze'], old_service.routes
-    assert set(old_tools) == {'svs', 'svs_sing'}
+    assert set(old_tools) == {'svs', 'svs_sing', 'svs_usage'}
     await old.terminate()
     default_tools = {}
     default = load(folder)(host(default_tools), {'wait_ms': 5000})
@@ -267,7 +267,7 @@ async def check(folder, port):
     # allow_writes adds the edit and compose tools and unlocks the library.
     write_tools = {}
     writer = load(folder)(host(write_tools), {'data_dir': str(home), 'allow_writes': True, 'wait_ms': 5000})
-    assert set(write_tools) == {'svs', 'svs_compose', 'svs_edit', 'svs_sing'}, write_tools
+    assert set(write_tools) == {'svs', 'svs_compose', 'svs_edit', 'svs_sing', 'svs_usage'}, write_tools
     edit = await write_tools['svs_edit'].call(ctx, songId=song, ops=[{'kind': 'transpose', 'range': 'p1', 'semitones': 1}])
     assert json.loads(edit)['variantId'] == 'v1', edit
     composed = json.loads(await write_tools['svs_compose'].call(
@@ -430,13 +430,15 @@ async def main():
         assert required <= names, sorted(required - names)
         meta = archive.read('metadata.yaml').decode('utf-8')
         assert f'name: {PLUGIN_NAME}' in meta and 'astrbot_version:' in meta, meta
+        assert 'repo: https://github.com/' in meta and 'category: media' in meta, meta
+        assert 'display_name:' in meta and 'short_desc:' in meta, meta
         assert 'views:' in meta and 'name: library' in meta, meta
         schema = json.loads(archive.read('_conf_schema.json'))
         assert set(schema) == {'node_path', 'data_dir', 'wait_ms', 'allow_writes'}, schema
         allowed = {'string', 'text', 'int', 'float', 'bool', 'list', 'file', 'object', 'template_list', 'dict'}
         assert all(item['type'] in allowed and item.get('description') for item in schema.values()), schema
         catalog = json.loads(archive.read('catalog.json'))
-        assert [tool['name'] for tool in catalog] == ['svs', 'svs_edit', 'svs_sing', 'svs_compose'], catalog
+        assert [tool['name'] for tool in catalog] == ['svs', 'svs_edit', 'svs_sing', 'svs_compose', 'svs_usage'], catalog
         assert all({'name', 'description', 'parameters'} <= set(tool) for tool in catalog)
         panel = archive.read('views/library/svs-panel.js').decode('utf-8')
         assert "customElements.define('svs-panel'" in panel
