@@ -421,7 +421,7 @@ async def main():
     root = Path(__file__).resolve().parents[1]
     with zipfile.ZipFile(root / 'astrbot_plugin_dclilt.zip') as archive:
         names = set(archive.namelist())
-        required = {'main.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'INSTALL.md',
+        required = {'main.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'INSTALL.md', 'logo.png',
                     'catalog.json', 'skills/compose/SKILL.md', 'vendor/skills/compose/SKILL.md',
                     'vendor/bin/svs.mjs', 'vendor/bin/svs-api.mjs',
                     'vendor/core/index.js', 'views/library/index.html',
@@ -432,6 +432,7 @@ async def main():
         assert f'name: {PLUGIN_NAME}' in meta and 'astrbot_version:' in meta, meta
         assert 'repo: https://github.com/' in meta and 'category: media' in meta, meta
         assert 'display_name:' in meta and 'short_desc:' in meta, meta
+        assert 'logo: https://' in meta and 'logo.png' in names, meta
         assert 'views:' in meta and 'name: library' in meta, meta
         schema = json.loads(archive.read('_conf_schema.json'))
         assert set(schema) == {'node_path', 'data_dir', 'wait_ms', 'allow_writes'}, schema

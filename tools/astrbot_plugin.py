@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / 'adapters' / 'astrbot'
 OUT = ROOT / 'astrbot_plugin_dclilt.zip'
 FIXED_TIME = (2026, 1, 1, 0, 0, 0)
-PLUGIN_FILES = ['main.py', 'metadata.yaml', '_conf_schema.json', 'README.md']
+PLUGIN_FILES = ['main.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'logo.png']
 TOOL_NAMES = {'svs', 'svs_edit', 'svs_sing', 'svs_compose', 'svs_usage'}
 
 # Runtime dependencies of the shared core. The AstrBot ZIP is extracted

@@ -1,5 +1,7 @@
 # AstrBot SVS
 
+![SVS 歌声合成](https://cdn.jsdelivr.net/gh/suzvka/astrbot_plugin_dclilt@main/logo.png)
+
 把 dclilt 的曲库、变调和歌声合成接到 AstrBot 上。插件把共享的 `svs` 路由注册成 LLM 工具；
 `svs_sing` 在合成完成后直接把音频发进当前会话，不需要模型轮询 jobId。
 
