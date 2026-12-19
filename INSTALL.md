@@ -114,16 +114,16 @@ python DClilt/tools/install-astrbot.py
 
 ## 2. DeepSeek Harness (DSH)
 
-前置：环境里有 `dsh` 命令，Node.js ≥ 22.19。
+前置：环境里有 `dsh` 命令，Node.js ≥ 22.19；支持 DSH 0.2.0+（含 0.3.0，见 `package.json` 的 `engines.dsh`）。
 
 ```sh
-dsh plugin --profile web add dclilt
+dsh plugin --profile web add dsh-dclilt
 ```
 
 - 安装后即挂载，无需重启。
 - **验证**：打开 **设置 → 歌声合成**，能看到曲库面板；工具 `svs`、`svs_edit`、`svs_sing` 已注册。
 - **配置**：在设置页的 **合成服务设置** 填声库名与 Token（同样先向用户索取，不要编造）。
-- 如果 `add dclilt` 报找不到包（404 / not found）：说明当前环境的包源里没有发布 `dclilt`，**不要重复重试或猜测其它包名**，
+- 如果 `add dsh-dclilt` 报找不到包（404 / not found）：说明当前环境的包源里没有发布 `dsh-dclilt`，**不要重复重试或猜测其它包名**，
   如实告诉用户该安装通道当前不可用。
 - 安装与使用说明见仓库 [README.md](https://github.com/suzvka/DClilt/blob/main/README.md) 的 `Install and use (DeepSeek Harness)` 一节。
 
@@ -153,4 +153,4 @@ dsh plugin --profile web add dclilt
 | 聊天里学歌/改词没反应 | 未开启 `allow_writes`（默认只读）；或文件不是 `.mid/.midi/.kar` |
 | 唱歌失败 / 没声音 | 声库名、Token、合成服务可达性；平台是否支持语音/文件消息 |
 | 页面显示只读 | 登录 AstrBot WebUI 后刷新，或打开 `allow_writes` 作为管理开关 |
-| DSH：`add dclilt` 提示找不到包 / 404 | 当前包源里没有 `dclilt`；如实告知用户，不要重复重试 |
+| DSH：`add dsh-dclilt` 提示找不到包 / 404 | 当前包源里没有 `dsh-dclilt`；如实告知用户，不要重复重试 |

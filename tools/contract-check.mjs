@@ -92,6 +92,9 @@ library.putSong(song)
 /* ------------------------------------------------------------------- checks */
 
 const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]))
+assert.equal(typeof routes[0].auth, 'function', 'DSH 0.3 route auth rule must be declared')
+assert.equal(routes[0].auth({ headers: { host: '127.0.0.1:3080' } }), 'anonymous')
+assert.equal(routes[0].auth({ headers: { host: 'voice.example' } }), 'required')
 
 /** @param {any} tool @param {unknown} value */
 function contract(tool, value) {

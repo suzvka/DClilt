@@ -18,6 +18,7 @@
 
 import { analyze, preview, learn, publicSong } from './core/ingest.js'
 import { publicConfig, saveSettings } from './core/settings.js'
+import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -28,12 +29,15 @@ import { getSong, listSongs, mediaPath, readConfig, removeSong } from './core/li
 import { toDshParameters, toDshSchema } from './dsh-schema.js'
 
 /** Stable Loader identity. */
-export const name = 'dclilt'
+export const name = 'dsh-dclilt'
 
 /** Services used by the Host half. `webServer` is optional and read with `ctx.get`. */
 export const inject = ['tools']
 
 const MAX_BODY = 8 * 1024 * 1024
+
+/** Hostnames that make a request local (loopback). The port is already stripped. */
+const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\]|::1)$/
 
 /** Core error codes are transport-neutral; this is the one HTTP mapping. */
 const STATUS_BY_CODE = {
@@ -118,8 +122,9 @@ async function announce(agent, text) {
     message = llm.createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'svs' } })
   } catch {
     // The factory is not resolvable (older install, or a test harness): the
-    // shape below is what `steer` consumes.
-    message = { role: 'user', content: [{ type: 'text', text }], source: { kind: 'svs' } }
+    // shape below is what `steer` consumes. DSH 0.3 steering wants an
+    // identified message, so the fallback carries its own id.
+    message = { id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'svs' } }
   }
   try {
     agent.steer(message)
@@ -132,12 +137,43 @@ async function announce(agent, text) {
 
 /**
  * Absolute base URL for media links, from the Web carrier's own address.
+ * DSH 0.3 can serve TLS, so the carrier's `protocol` is honoured when present.
  * @param {any} webServer
  * @returns {string}
  */
 function baseUrlOfWebServer(webServer) {
   const host = webServer?.host === '0.0.0.0' || webServer?.host === undefined ? '127.0.0.1' : webServer.host
-  return typeof webServer?.port === 'number' ? `http://${host}:${webServer.port}` : ''
+  const protocol = webServer?.protocol === 'https:' ? 'https:' : 'http:'
+  const urlHost = String(host).includes(':') && !String(host).startsWith('[') ? `[${host}]` : host
+  return typeof webServer?.port === 'number' ? `${protocol}//${urlHost}:${webServer.port}` : ''
+}
+
+/**
+ * Read the Host header without its port from Node or Fetch headers.
+ * @param {any} headers
+ * @returns {string}
+ */
+function hostOf(headers) {
+  const raw = typeof headers?.get === 'function' ? headers.get('host') : headers?.host
+  const value = Array.isArray(raw) ? raw[0] : raw
+  const host = String(value ?? '').trim().toLowerCase()
+  if (host.startsWith('[')) return host.replace(/^(\[[^\]]*\]).*$/, '$1')
+  if (/^[^:]+:\d+$/.test(host)) return host.replace(/:\d+$/, '')
+  return host
+}
+
+/**
+ * Host-only gate for carriers without an admission layer (DSH 0.2 and tests).
+ * DSH 0.3 admits first and forwards an authenticated Peer to the handler; a
+ * request that reached the handler with a Peer is already trusted.
+ * @param {any} headers
+ * @param {any} peer
+ * @returns {number | undefined}
+ */
+function hostRejection(headers, peer) {
+  if (peer !== undefined) return undefined
+  const host = hostOf(headers)
+  return host === '' || LOOPBACK_HOST.test(host) ? undefined : 403
 }
 
 /* ------------------------------------------------------------------- routes */
@@ -148,19 +184,29 @@ function baseUrlOfWebServer(webServer) {
  * @param {any} webServer
  */
 function registerRoutes(ctx, service, webServer) {
-  const connection = ctx.get('connection')
-  /** @param {any} req @returns {number | undefined} */
-  const rejection = (req) => {
-    if (connection?.requestRejection !== undefined) return connection.requestRejection({ headers: req.headers })
-    const host = String(req.headers?.host ?? '').replace(/:\d+$/, '')
-    return host === '' || /^(127\.0\.0\.1|localhost|\[::1\]|::1)$/.test(host) ? undefined : 403
+  /** @param {any} req @param {any} peer @returns {number | undefined} */
+  const rejection = (req, peer) => {
+    // DSH 0.2 exposed the host/credential gate as `connection.requestRejection`;
+    // DSH 0.3 replaced it with the WebServer `auth` rule resolved before this
+    // handler runs (and forwards the admitted Peer as the third argument).
+    const connection = ctx.get('connection')
+    if (typeof connection?.requestRejection === 'function') {
+      return connection.requestRejection({ headers: req.headers })
+    }
+    return hostRejection(req.headers, peer)
   }
 
   ctx.effect(() => webServer.register({
     kind: 'prefix',
     path: '/svs',
-    handler: async (req, res) => {
-      const status = rejection(req)
+    // DSH 0.3 WebServer defaults a route to `required` and admits through
+    // `webserver/authorize` before dispatch; 0.2 carriers ignore this field.
+    // Loopback keeps the historical anonymous panel; a remote host must present
+    // an authenticated Peer (for example through DSH 0.3 remote access). The
+    // connection's origin fence still applies to anonymous requests.
+    auth: (request) => LOOPBACK_HOST.test(hostOf(request?.headers)) ? 'anonymous' : 'required',
+    handler: async (req, res, peer) => {
+      const status = rejection(req, peer)
       if (status !== undefined) { res.writeHead(status); res.end(); return }
       try {
         await route(service, req, res)

@@ -1,7 +1,7 @@
-# Publish dclilt to npm when a v* tag is pushed (or from the Actions tab).
+# Publish dsh-dclilt to npm when a v* tag is pushed (or from the Actions tab).
 #
 # Auth: repository secret NPM_TOKEN (npm token with publish permission for
-# `dclilt`). Provenance is requested through GitHub OIDC, so the repository
+# `dsh-dclilt`). Provenance is requested through GitHub OIDC, so the repository
 # must stay public.
 name: Publish npm package
 

@@ -1332,6 +1332,14 @@ try {
     assert.equal(routes.length, 1)
     assert.equal(routes[0].path, '/svs')
   })
+  await check('declares the DSH 0.3 route auth policy for loopback and remote hosts', () => {
+    assert.equal(typeof routes[0].auth, 'function')
+    assert.equal(routes[0].auth({ headers: { host: '127.0.0.1:3080' } }), 'anonymous')
+    assert.equal(routes[0].auth({ headers: { host: 'localhost:3080' } }), 'anonymous')
+    assert.equal(routes[0].auth({ headers: { host: '[::1]:3080' } }), 'anonymous')
+    assert.equal(routes[0].auth({ headers: { host: '::1' } }), 'anonymous')
+    assert.equal(routes[0].auth({ headers: { host: 'voice.example' } }), 'required')
+  })
 
   const run = async (command, input) => {
     const args = input === undefined ? { command } : { command, input }
@@ -1749,6 +1757,7 @@ try {
     openGate()
     await settleWithin(() => steers.length > 0, 'the steer')
     assert.match(JSON.stringify(steers[0]), /gated\.mp3/)
+    assert.equal(typeof steers[0].id, 'string')
   })
   await check('collecting by jobId returns the audio', async () => {
     const value = await byName.svs_sing.execute({ jobId: pendingJobId }, {})
@@ -1858,11 +1867,34 @@ try {
     assert.equal(converted.oneOf[0].properties.x.required, true)
     assert.equal(converted.oneOf[1].items.properties.y.required, true)
   })
+  await check('object nodes state their openness explicitly', () => {
+    const implicit = toDshSchema({ type: 'object', properties: { a: { type: 'string' } } })
+    assert.equal(implicit.additionalProperties, true)
+    const closed = toDshSchema({ type: 'object', additionalProperties: false, properties: { a: { type: 'string' } } })
+    assert.equal(closed.additionalProperties, false)
+    const nested = toDshSchema({ oneOf: [{ type: 'object', properties: {} }, { type: 'object', additionalProperties: false }] })
+    assert.equal(nested.oneOf[0].additionalProperties, true)
+    assert.equal(nested.oneOf[1].additionalProperties, false)
+  })
   await check('parameters become a bare property map', () => {
     const parameters = toDshParameters({ type: 'object', required: ['action'], properties: { action: { type: 'string' }, other: { type: 'integer' } } })
     assert.deepEqual(Object.keys(parameters), ['action', 'other'])
     assert.equal(parameters.action.required, true)
     assert.equal(parameters.other.required, undefined)
+  })
+  await check('keywords outside the dialect, such as minItems, are dropped', () => {
+    const parameters = toDshParameters({
+      type: 'object', required: ['lines'],
+      properties: {
+        lines: {
+          type: 'array', minItems: 1,
+          items: { type: 'object', required: ['notes'], additionalProperties: false, properties: { notes: { type: 'string' } } },
+        },
+      },
+    })
+    assert.equal(parameters.lines.minItems, undefined)
+    assert.equal(parameters.lines.required, true)
+    assert.equal(parameters.lines.items.properties.notes.required, true)
   })
 
   console.log('\ncore entry point')
@@ -2061,6 +2093,11 @@ try {
     const res = fakeResponse()
     await routes[0].handler({ method: 'GET', url: '/svs/api/songs', headers: { host: 'evil.example' } }, res)
     assert.equal(res.statusCode, 403)
+  })
+  await check('accepts a remote request admitted by the DSH 0.3 web carrier', async () => {
+    const res = fakeResponse()
+    await routes[0].handler({ method: 'GET', url: '/svs/api/songs', headers: { host: 'voice.example' } }, res, { id: 'peer' })
+    assert.equal(res.statusCode, 200)
   })
   await check('config round-trips through the route', async () => {
     await call(JSON.stringify({ synthProvider: 'thirdparty', defaultVoice: 'v1', dcsynthToken: 'secret-test-token' }), '/svs/api/config')
@@ -2363,18 +2400,20 @@ try {
     assert.equal(again.songId, composedId)
     assert.equal(library.getSong(composedId).intro, '模型写的曲')
   })
-  await check('svs_compose validates lyrics, tokens, rests and limits', () => {
+  await check('svs_compose validates lyrics, tokens, rests and limits', async () => {
     const base = { title: '错误测试' }
-    assert.throws(() => byName.svs_compose.execute({ ...base, lines: [{ notes: 'C4:1 D4:1', lyrics: '晚' }] }, {}), /line 1 has 2 note\(s\).*1 syllable/)
-    assert.throws(() => byName.svs_compose.execute({ ...base, lines: [{ notes: 'H9:1' }] }, {}), /not a pitch/)
-    assert.throws(() => byName.svs_compose.execute({ ...base, lines: [{ notes: 'SP' }] }, {}), /singing token for svs_sing/)
-    assert.throws(() => byName.svs_compose.execute({ ...base, lines: [{ notes: 'R:1 C4:1' }] }, {}), /line 1 starts with a rest/)
-    assert.throws(() => byName.svs_compose.execute({ ...base, lines: [{ notes: 'C4:1 R:1' }] }, {}), /last line ends with a rest/)
-    assert.throws(() => byName.svs_compose.execute({ ...base, lines: [{ notes: 'C4:3/0' }] }, {}), /zero denominator/)
-    assert.throws(() => byName.svs_compose.execute({ ...base, bpm: 400, lines: [{ notes: 'C4:1' }] }, {}), /bpm must be/)
-    assert.throws(() => byName.svs_compose.execute({ title: ' ', lines: [{ notes: 'C4:1' }] }, {}), /non-empty title/)
-    assert.throws(() => byName.svs_compose.execute({ ...base, lines: [] }, {}), /at least one/)
-    assert.throws(() => byName.svs_compose.execute({ ...base, lines: [{ notes: 'C4:1' }], meter: '4' }, {}), /meter/)
+    // defineTool's execute is async in DSH (both 0.2 and 0.3), so rejections
+    // arrive as rejected promises when the real tool SDK is in use.
+    await assert.rejects(async () => byName.svs_compose.execute({ ...base, lines: [{ notes: 'C4:1 D4:1', lyrics: '晚' }] }, {}), /line 1 has 2 note\(s\).*1 syllable/)
+    await assert.rejects(async () => byName.svs_compose.execute({ ...base, lines: [{ notes: 'H9:1' }] }, {}), /not a pitch/)
+    await assert.rejects(async () => byName.svs_compose.execute({ ...base, lines: [{ notes: 'SP' }] }, {}), /singing token for svs_sing/)
+    await assert.rejects(async () => byName.svs_compose.execute({ ...base, lines: [{ notes: 'R:1 C4:1' }] }, {}), /line 1 starts with a rest/)
+    await assert.rejects(async () => byName.svs_compose.execute({ ...base, lines: [{ notes: 'C4:1 R:1' }] }, {}), /last line ends with a rest/)
+    await assert.rejects(async () => byName.svs_compose.execute({ ...base, lines: [{ notes: 'C4:3/0' }] }, {}), /zero denominator/)
+    await assert.rejects(async () => byName.svs_compose.execute({ ...base, bpm: 400, lines: [{ notes: 'C4:1' }] }, {}), /bpm must be/)
+    await assert.rejects(async () => byName.svs_compose.execute({ title: ' ', lines: [{ notes: 'C4:1' }] }, {}), /non-empty title/)
+    await assert.rejects(async () => byName.svs_compose.execute({ ...base, lines: [] }, {}), /at least one/)
+    await assert.rejects(async () => byName.svs_compose.execute({ ...base, lines: [{ notes: 'C4:1' }], meter: '4' }, {}), /meter/)
     assert.equal(library.listSongs().filter((entry) => entry.title === '错误测试').length, 0)
   })
   await check('svs_compose warns on an out-of-voice range and a sub-sixteenth rest', async () => {

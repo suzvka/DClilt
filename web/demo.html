@@ -3,40 +3,54 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>&lt;svs-panel&gt; demo</title>
+    <title>DClilt · 本地演示</title>
     <style>
-      body{margin:0;padding:24px;background:#f3f4f6;font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;color:#1f2328}
-      main{max-width:860px;margin:0 auto;background:#fff;border:1px solid #d0d7de;border-radius:18px;padding:20px 24px 28px;box-shadow:0 8px 30px rgb(0 0 0 / 6%)}
-      h1{font-size:17px;margin:0 0 4px}
-      p.hint{color:#6b7280;font-size:12px;margin:0 0 18px}
-      .calls{margin-top:22px;padding-top:14px;border-top:1px solid #e5e7eb}
-      .calls pre{max-height:210px;overflow:auto;background:#f6f8fa;border-radius:10px;padding:10px;font-size:11px}
+      :root{color-scheme:light;--page:#f5f6fa;--surface:#fff;--soft:#f4f5f9;--ink:#20212b;--muted:#616575;--edge:#dee0e9}
+      :root[data-theme=dark]{color-scheme:dark;--page:#101115;--surface:#191a20;--soft:#24252d;--ink:#f3f4fa;--muted:#b3b6c6;--edge:#373945}
+      body{margin:0;padding:clamp(8px,3vw,32px);background:var(--page);font:14px/1.5 system-ui,sans-serif;color:var(--ink)}
+      header,details{max-width:920px;margin:0 auto;color:var(--muted);font-size:12px}
+      header{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
+      header span{margin-right:auto}
+      select{font:inherit;color:var(--ink);border:1px solid var(--edge);border-radius:7px;padding:6px;background:var(--surface)}
+      main{max-width:var(--panel-width,870px);margin:auto;padding:clamp(10px,2.5vw,24px);border:1px solid var(--edge);border-radius:16px;background:var(--surface)}
+      svs-panel{--svs-fg:var(--ink);--svs-muted:var(--muted);--svs-layer:var(--surface);--svs-layer2:var(--soft);--svs-border:var(--edge)}
+      details{margin-top:16px}
+      summary{cursor:pointer;width:fit-content}
+      pre{max-height:210px;overflow:auto;padding:12px;background:var(--surface);border-radius:8px}
     </style>
   </head>
   <body>
+    <header>
+      <span>本地演示 · 刷新后重置，请勿输入真实凭证</span>
+      <label>外观 <select id="theme"><option value="light">浅色</option><option value="dark">深色</option></select></label>
+      <label>面板 <select id="width"><option value="870px">宽屏</option><option value="390px">窄屏 390</option><option value="320px">窄屏 320</option></select></label>
+    </header>
     <main>
-      <h1>&lt;svs-panel&gt; — 框架无关演示</h1>
-      <p class="hint">页面只提供内存 transport，不连接任何后端。用来验证组件本身。</p>
       <svs-panel id="panel"></svs-panel>
-      <div class="calls">
-        <strong>transport calls</strong>
-        <pre id="calls">(none)</pre>
-      </div>
     </main>
+    <details>
+      <summary>调试 · 最近的模拟调用</summary>
+      <p>选择任意测试用 MIDI 文件即可模拟导入，文件内容不会被读取。设置只模拟凭证状态。</p>
+      <pre id="calls">暂无调用</pre>
+    </details>
     <script type="module">
       import './svs-panel.js'
 
-      const calls = []
-      const record = (name, args) => {
-        calls.push({ name, args })
-        document.getElementById('calls').textContent = JSON.stringify(calls.slice(-12), null, 2)
+      const theme = document.getElementById('theme')
+      const width = document.getElementById('width')
+      function updatePreview() {
+        document.documentElement.dataset.theme = theme.value
+        document.querySelector('main').style.setProperty('--panel-width', width.value)
       }
+      theme.onchange = width.onchange = updatePreview
+      updatePreview()
 
-      const pitches = [60, 62, 64, 65, 67, 69, 71, 72]
-      const notes = pitches.map((midi, index) => ({
-        pitch: pitchName(midi), midi, start: index, dur: 1,
-        ...(index < 4 ? { syllable: '晚风轻轻'[index] } : {}),
-      }))
+      const calls = []
+      function record(name, detail = '') {
+        calls.unshift(`${name}  ${detail}`)
+        calls.length = Math.min(calls.length, 12)
+        document.getElementById('calls').textContent = calls.join('\n')
+      }
 
       function pitchName(midi) {
         return `${['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'][midi % 12]}${Math.floor(midi / 12) - 1}`
@@ -51,31 +65,73 @@
           return {
             i: index + 1, first, last, start: slice[0].start,
             beats: slice[slice.length - 1].start + slice[slice.length - 1].dur - slice[0].start,
-            notes: slice.length, low: slice[0].pitch, high: slice[slice.length - 1].pitch,
+            notes: slice.length, low: pitchName(Math.min(...slice.map(n => n.midi))), high: pitchName(Math.max(...slice.map(n => n.midi))),
             lyric: slice.map((note) => note.syllable ?? '').join(''), pitches: slice.map((note) => note.midi),
           }
         })
       }
 
+      // A space is a rest. Alternate short and long gaps so threshold changes are visible.
+      function melody(text, transpose = 0) {
+        const notes = []
+        const pitches = [60, 64, 67, 69, 67, 64, 62, 65]
+        let start = 0
+        for (const [index, phrase] of text.split(' ').entries()) {
+          if (index) start += index % 2 ? 1 : 2
+          for (const char of phrase) {
+            const midi = pitches[notes.length % pitches.length] + transpose
+            notes.push({ pitch: pitchName(midi), midi, start, dur: 1, ...(char === '_' ? {} : { syllable: char }) })
+            start++
+          }
+        }
+        return notes
+      }
+
+      function segment(notes, gap) {
+        const breaks = []
+        for (let i = 1; i < notes.length; i++) {
+          if (notes[i].start - notes[i - 1].start - notes[i - 1].dur >= gap) breaks.push(i)
+        }
+        return breaks
+      }
+
+      function metadata(notes) {
+        const last = notes.at(-1)
+        return { bpm: 120, meter: [4, 4], durationSec: (last.start + last.dur) / 2 }
+      }
+
+      function song(id, title, notes, breaks, annotations = []) {
+        const now = new Date().toISOString()
+        return {
+          id, title, intro: '', notes, annotations, ...metadata(notes), createdAt: now, updatedAt: now,
+          lines: buildLines(notes, breaks ?? segment(notes, 1.5)),
+          segmentation: breaks ? { mode: 'manual' } : { mode: 'gap', gapBeats: 1.5 },
+        }
+      }
+
       const store = {
         config: {
           synthProvider: 'mock', synthUrl: '', synthKeyEnv: 'DCSYNTH_API_TOKEN',
-          defaultVoice: '', dcsynthBaseUrl: 'https://dcsynth.coze.site', dcsynthSinger: 'demo-bank',
+          defaultVoice: '', dcsynthBaseUrl: 'https://demo.invalid', dcsynthSinger: 'demo-bank',
           dcsynthEngine: 'diffsinger', dcsynthSpeaker: '', phraseGapBeats: 1.5,
-          dcsynthTokenConfigured: false,
+          dcsynthTokenConfigured: false, synthConcurrency: 2, synthRetries: 1,
         },
-        songs: [{
-          id: 'sq_demo', title: '晚风', intro: '', bpm: 120, updatedAt: 'initial',
-          notes, lines: buildLines(notes, [4]),
-          annotations: [{ id: 'an_demo0001', line: 1, kind: 'sing', text: '轻声，句尾渐弱' }],
-          segmentation: { mode: 'gap', gapBeats: 1.5 }, durationSec: 4,
-        }],
+        songs: [
+          song('sq_demo', '晚风与星辰', melody('晚风轻轻吹过 星光落在窗前 远方传来歌声 穿过寂静夜晚'), [6, 12, 18], [
+            { id: 'an_demo0001', line: 1, kind: 'sing', text: '轻声，句尾渐弱' },
+            { id: 'an_demo0002', line: 2, kind: 'section', text: '第二句开始渐强' },
+            { id: 'an_demo0003', line: 2, kind: 'general', text: '在窗前停顿' },
+          ]),
+          song('sq_tide', '潮汐练习曲', melody('______ ____ ______ ____')),
+          song('sq_train', '末班列车驶过静静的山谷 · Winter Session — Midnight Express', melody('车窗映出那片遥远的山谷和一排排亮起的灯火 ______ 晨雾散去')),
+          song('sq_echo', '夏日回响', melody('蝉鸣在树梢 微风带来花香 你在桥的那头 轻轻挥手'), [5, 11, 17]),
+        ],
       }
 
       const caps = {
         importers: [{ id: 'midi', label: 'MIDI', extensions: ['.mid', '.midi'] }],
         operations: [],
-        synths: [{ id: 'mock', label: '内置示例', selected: true }],
+        synths: [{ id: 'mock', label: '内置示例' }, { id: 'dcsynth', label: 'DCsynth（模拟）' }],
         songEditor: { syllableEdits: true, annotations: true },
       }
 
@@ -109,57 +165,65 @@
         return song
       }
 
-      function makeNotes(count = 4) {
-        return Array.from({ length: count }, (_, index) => ({
-          pitch: pitchName(60 + index * 2), midi: 60 + index * 2, start: index, dur: 1,
-        }))
+      const tracks = [
+        { id: 'lead', label: '主旋律 · 带歌词', notes: melody('清晨的微光 穿过小巷 落在窗台') },
+        { id: 'harmony', label: '和声 · 无歌词', notes: melody('____ ____ _____', -5) },
+      ]
+
+      function previewTrack({ candidateId, transpose = 0, gapBeats = 1.5 }) {
+        const track = tracks.find(entry => entry.id === candidateId)
+        if (!track) throw new Error('未找到示例旋律')
+        const notes = track.notes.map(note => {
+          const midi = note.midi + Number(transpose)
+          return { ...note, midi, pitch: pitchName(midi) }
+        })
+        return { notes, lines: buildLines(notes, segment(notes, gapBeats)), gapBeats, meta: metadata(notes) }
       }
 
+      let nextId = 1
       const transport = {
-        async capabilities() { return clone(caps) },
+        async capabilities() {
+          const result = clone(caps)
+          for (const synth of result.synths) synth.selected = synth.id === store.config.synthProvider
+          return result
+        },
         async listSongs() { return { songs: store.songs.map(summary) } },
         async getSong(id) {
           record('getSong', id)
-          const song = store.songs.find((entry) => entry.id === id)
-          if (!song) throw new Error('no such song')
-          return { song: clone(song) }
+          const entry = store.songs.find((entry) => entry.id === id)
+          if (!entry) throw new Error('曲目不存在')
+          return { song: clone(entry) }
         },
         async analyze(file, name) {
-          record('analyze', name)
+          record('analyze')
           return {
             sha256: 'a'.repeat(64), bytes: file.size ?? 0, name,
             importer: 'midi', importerLabel: 'MIDI',
-            meta: { bpm: 120, meter: [4, 4], durationSec: 4 },
-            candidates: [{ id: 'demo', label: '示例旋律', notes: 4, monophonicRatio: 1, low: 'C4', high: 'F4', density: 1, lyrics: 0 }],
+            meta: metadata(tracks[0].notes),
+            candidates: tracks.map(({ id, label, notes }) => {
+              const [{ low, high }] = buildLines(notes, [])
+              return { id, label, notes: notes.length, monophonicRatio: 1, low, high,
+                density: notes.length / metadata(notes).durationSec, lyrics: notes.filter(note => note.syllable).length }
+            }),
           }
         },
         async preview(body) {
-          record('preview', body)
-          const notes = makeNotes().map((note) => ({ ...note, midi: note.midi + (body.transpose ?? 0) }))
-          for (const note of notes) note.pitch = pitchName(note.midi)
-          return {
-            notes, lines: buildLines(notes, []), gapBeats: 1.5,
-            meta: { bpm: 120, meter: [4, 4], durationSec: 4 },
-          }
+          record('preview', body.candidateId)
+          return previewTrack(body)
         },
         async createSong(body) {
-          record('createSong', body)
-          const notes = makeNotes().map((note) => ({ ...note, midi: note.midi + (body.transpose ?? 0) }))
-          for (const note of notes) note.pitch = pitchName(note.midi)
-          const song = {
-            id: `sq_${Math.random().toString(16).slice(2, 8)}`, title: body.title, intro: body.intro,
-            bpm: 120, updatedAt: new Date().toISOString(), notes, lines: buildLines(notes, body.breaks ?? []),
-            annotations: (body.annotations ?? []).map((entry) => ({ ...entry })),
-            segmentation: { mode: 'manual' }, durationSec: 4,
-          }
-          applyPatch(song, { syllableEdits: body.syllableEdits ?? [] })
-          store.songs.push(song)
-          return { song: summary(song) }
+          const { notes } = previewTrack(body)
+          const created = song(`sq_import${nextId++}`, body.title, notes)
+          applyPatch(created, body)
+          store.songs.unshift(created)
+          record('createSong', created.id)
+          return { song: summary(created) }
         },
         async updateSong(id, patch) {
-          record('updateSong', { id, patch })
+          record('updateSong', id)
           const song = store.songs.find((entry) => entry.id === id)
-          if (!song) throw new Error('no such song')
+          if (!song) throw new Error('曲目不存在')
+          if (patch.expectedUpdatedAt !== song.updatedAt) throw new Error('曲目已更改，请重新打开')
           applyPatch(song, patch)
           return { song: summary(song) }
         },
@@ -169,14 +233,17 @@
           return { removed: true }
         },
         async getConfig() { return clone(store.config) },
-        async saveConfig(patch) {
-          record('saveConfig', patch)
-          store.config = { ...store.config, ...patch, dcsynthTokenConfigured: Boolean(patch.dcsynthToken || store.config.dcsynthTokenConfigured && patch.clearDcsynthToken !== true) }
-          delete store.config.dcsynthToken
+        async saveConfig({ dcsynthToken, clearDcsynthToken, ...settings }) {
+          record('saveConfig')
+          const configured = !clearDcsynthToken && Boolean(dcsynthToken || store.config.dcsynthTokenConfigured)
+          store.config = { ...store.config, ...settings, dcsynthTokenConfigured: configured }
           return clone(store.config)
         },
         async listVoicebanks() {
-          return { voicebanks: [{ id: 'demo-bank', name: '示例声库', arch: 'diffsinger', speakers: ['默认', 'soft'], languages: ['zh'], singingLanguages: ['zh'] }] }
+          return { voicebanks: [
+            { id: 'demo-bank', name: '晴空 · 示例', arch: 'diffsinger', speakers: ['默认', 'soft'], languages: ['zh'], singingLanguages: ['zh'] },
+            { id: 'demo-night', name: '夜雨 · 示例', arch: 'diffsinger', speakers: ['warm'], languages: ['zh', 'en'], singingLanguages: ['zh', 'en'] },
+          ] }
         },
       }
 

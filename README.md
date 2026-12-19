@@ -20,7 +20,7 @@ it. No adapter owns an editing rule, and no adapter writes an HTTP response from
 A base provides four things and inherits the whole product:
 
 ```js
-import { createSvs, editSong } from 'dclilt/core'
+import { createSvs, editSong } from 'dsh-dclilt/core'
 
 const svs = createSvs({
   dataDir: '/var/lib/mybot/svs',                  // where the library lives (default: $SVS_HOME, $DSH_HOME/svs, ~/.svs)
@@ -228,8 +228,9 @@ currently offers, so the model discovers operations instead of assuming them.
 ### Schemas are portable, dialects are the adapter's problem
 
 Catalog schemas are standard JSON Schema (`required: ["a", "b"]`). The DeepSeek Harness tool SDK describes
-requiredness as a boolean on the property and rejects the array form outright, so the dsh adapter converts on the
-way out ([`dsh-schema.js`](dsh-schema.js)). A base with a different dialect translates there; the catalog stays one
+requiredness as a boolean on the property and rejects the array form outright, and requires every `object` node
+to state `additionalProperties` as an explicit boolean, so the dsh adapter converts on the way out
+([`dsh-schema.js`](dsh-schema.js)). A base with a different dialect translates there; the catalog stays one
 copy of the truth.
 
 ### One panel, every base
@@ -252,8 +253,14 @@ is the reference non-HTTP host: it bridges the same component to `bin/svs-api.mj
 
 ## Install and use (DeepSeek Harness)
 
+The package supports DeepSeek Harness 0.2.x and 0.3.x (`engines.dsh` in `package.json`). On 0.3.x the WebServer
+admits routes through `webserver/authorize` before dispatch and defaults them to authenticated access: the `/svs`
+route declares an explicit auth rule so loopback stays anonymous (the connection's origin fence still applies) while
+a remote host needs an authenticated Peer, such as a DSH 0.3 remote-access session. The 0.2 host gate
+(`connection.requestRejection`) is still used when present.
+
 ```sh
-dsh plugin --profile web add dclilt
+dsh plugin --profile web add dsh-dclilt
 ```
 
 Open **设置 → 歌声合成**. Choose **编辑** next to a song in **曲库**, or upload a score under **导入曲谱**
@@ -441,10 +448,12 @@ parser, every `song`/`lyrics`/`notes` verb, strict syllable counts, atomic multi
 (`buildLines`/`assertLines`, `song breaks`, the preview route, POST and PATCH), line annotations (CLI round-trip
 and line remapping), the version-1 and version-2 migrations, the coded-error contract of `core/editing.js` and
 `core/settings.js`, and that a second import of the same line is refused instead of overwriting. It uses a real
-`@deepseek-ai/dsh-tools` when one is resolvable next to the package and otherwise installs a throwaway stub for the
-run, removing it afterwards.
+`@deepseek-ai/dsh-tools` (0.2 or 0.3) when one is resolvable next to the package and otherwise installs a
+throwaway stub for the run, removing it afterwards; the compose validation checks await the async `execute` that
+the real SDK returns.
 
-For `contract-check.mjs`, make that dependency resolvable first:
+For `contract-check.mjs`, make that dependency resolvable first (the check also covers the DSH 0.3
+output-schema rules and the route auth rule):
 
 ```powershell
 New-Item -ItemType Junction -Path node_modules\@deepseek-ai\dsh-tools -Target <dsh-checkout>\packages\core\tools
