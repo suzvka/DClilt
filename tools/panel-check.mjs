@@ -77,9 +77,14 @@ let song = {
   segmentation: { mode: 'gap', gapBeats: 1.5 }, durationSec: 8,
 }
 let config = {
-  synthProvider: 'mock', synthUrl: '', synthKeyEnv: 'DCSYNTH_API_TOKEN', defaultVoice: '',
-  dcsynthBaseUrl: 'https://dcsynth.coze.site', dcsynthSinger: 'bank', dcsynthEngine: 'diffsinger',
-  dcsynthSpeaker: '', phraseGapBeats: 1.5, dcsynthTokenConfigured: false,
+  synthProvider: 'dcsynth', synthUrl: '', synthKeyEnv: 'DCSYNTH_API_TOKEN', defaultVoice: '',
+  activeProvider: 'dcsynth',
+  providers: [
+    { id: 'dcsynth', builtin: true, name: 'DCsynth', protocol: 'dcsvs',
+      baseUrl: 'https://dcsynth.coze.site', tokenConfigured: false,
+      singer: 'bank', engine: 'diffsinger', speaker: '' },
+  ],
+  phraseGapBeats: 1.5,
 }
 const voicebanks = [{ id: 'bank', name: '测试声库', arch: 'diffsinger', speakers: ['默认', 'soft'], languages: ['zh', 'en'], singingLanguages: ['zh', 'en'] }]
 
@@ -107,6 +112,7 @@ function applyPatch(record, patch) {
   if (Array.isArray(patch.annotations)) record.annotations = patch.annotations.map((entry) => ({ ...entry }))
   if (typeof patch.title === 'string') record.title = patch.title
   if (typeof patch.intro === 'string') record.intro = patch.intro
+  if (typeof patch.tempo === 'number') record.bpm = patch.tempo
   record.updatedAt = new Date().toISOString()
 }
 
@@ -115,7 +121,7 @@ const transport = {
     return {
       importers: [{ id: 'midi', label: 'MIDI', extensions: ['.mid'] }],
       operations: [],
-      synths: [{ id: 'mock', label: 'Mock', selected: true }],
+      synths: [{ id: 'dcsynth', label: 'DCSVS协议', selected: true }],
       songEditor: { syllableEdits: true, annotations: true },
     }
   },
@@ -134,7 +140,8 @@ const transport = {
     }
   },
   async preview() {
-    return { notes: notes.slice(0, 4).map((note) => ({ ...note, syllable: undefined })), lines: buildLines(notes.slice(0, 4), []), gapBeats: 1.5, meta: { bpm: 120 } }
+    const slice = notes.slice(0, 4)
+    return { notes: slice.map((note) => ({ ...note, syllable: undefined })), lines: buildLines(slice, [2]), gapBeats: 1.5, meta: { bpm: 120 } }
   },
   async createSong(body) {
     calls.push({ name: 'createSong', args: body })
@@ -160,14 +167,19 @@ const transport = {
   },
   async saveConfig(patch) {
     calls.push({ name: 'saveConfig', args: patch })
-    config = {
-      ...config, ...patch,
-      dcsynthTokenConfigured: patch.clearDcsynthToken === true ? false : (patch.dcsynthToken ? true : config.dcsynthTokenConfigured),
+    const providers = Array.isArray(patch.providers) ? patch.providers.map((p) => ({
+      ...p,
+      tokenConfigured: p.clearToken ? false : (p.token ? true : (config.providers.find((x) => x.id === p.id)?.tokenConfigured ?? false)),
+    })) : config.providers
+    for (const p of providers) {
+      if (p.clearToken) { p.tokenConfigured = false; delete p.clearToken; delete p.token }
+      else if (p.token) { p.tokenConfigured = true; delete p.token }
     }
+    config = { ...config, ...patch, providers }
     delete config.dcsynthToken
     return { ...config }
   },
-  async listVoicebanks() {
+  async listVoicebanks(providerId) {
     return { voicebanks }
   },
 }
@@ -193,54 +205,75 @@ const type = (element, value) => {
   setter.call(element, value)
   element.dispatchEvent(new window.Event('input', { bubbles: true, composed: true }))
 }
-const choose = (element, value) => {
-  const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set
-  setter.call(element, value)
-  element.dispatchEvent(new window.Event('change', { bubbles: true, composed: true }))
-}
 
 try {
-  await waitFor(() => root.querySelector('.song'), 'library row')
-  assert.equal(button('编辑').textContent, '编辑')
-  click(button('编辑'))
+  await waitFor(() => root.querySelector('.track'), 'library row')
+  assert.equal(root.querySelector('.open-song strong').textContent, '测试曲目')
+  click(root.querySelector('.open-song'))
   await waitFor(() => root.querySelector('.editor'), 'editor opens')
+  const toolbar = root.querySelector('.editor-toolbar')
+  assert.ok(toolbar, 'editor toolbar exists')
+  assert.deepEqual([...toolbar.querySelectorAll('button')].map((element) => element.textContent).slice(0, 3),
+    ['按静音自动分句', '整篇填词', '调整 BPM'])
+  const songFields = root.querySelector('.song-fields')
+  const firstLine = root.querySelector('.line-choice')
+  assert.equal(songFields.compareDocumentPosition(toolbar) & Node.DOCUMENT_POSITION_FOLLOWING, Node.DOCUMENT_POSITION_FOLLOWING,
+    'toolbar comes after song fields')
+  assert.equal(toolbar.compareDocumentPosition(firstLine) & Node.DOCUMENT_POSITION_FOLLOWING, Node.DOCUMENT_POSITION_FOLLOWING,
+    'toolbar comes before the first lyric line')
   assert.equal(root.querySelectorAll('.line-choice').length, 2)
   assert.equal(root.querySelectorAll('.note-cell').length, 4)
   assert.equal(field(1).value, '晚')
   assert.equal(root.querySelector('input[aria-label="注释 an_demo0001 内容"]').value, '轻声')
+  assert.equal(root.querySelector('.annotation-row select'), null, 'annotation kind dropdown removed')
 
   click(button('添加注释'))
   await waitFor(() => root.querySelectorAll('.annotation-row').length === 2, 'annotation row added')
   const annotationRows = [...root.querySelectorAll('.annotation-row')]
+  assert.equal(annotationRows[1].querySelector('select'), null, 'new annotation has no kind dropdown')
   type(annotationRows[1].querySelector('input'), '副歌加强')
-  choose(annotationRows[1].querySelector('select'), 'section')
 
-  click(button('整行填词'))
-  const composer = await waitFor(() => root.querySelector('.composer input'), 'composer')
-  type(composer, '新词四个')
-  assert.equal(button('套用到这一行').disabled, false)
+  click(button('整篇填词'))
+  const composer = await waitFor(() => root.querySelector('.editor-toolbar .composer input'), 'composer')
+  type(composer, '新词四个字再来四')
+  assert.equal(button('套用到全曲').disabled, false)
   assert.equal(button('保存修改').disabled, true, 'a pending batch blocks saving')
-  click(button('套用到这一行'))
+  click(button('套用到全曲'))
   await waitFor(() => field(1).value === '新', 'batch applied')
   assert.deepEqual([1, 2, 3, 4].map((index) => field(index).value), ['新', '词', '四', '个'])
+  assert.equal([...root.querySelectorAll('.line-preview')][1].textContent, '字再来四')
 
-  click(root.querySelector('[aria-label="从音符 3 拆行"]'))
+  click(button('按静音自动分句'))
+  await waitFor(() => root.querySelector('#svs-auto-tools'), 'auto split settings open')
+  click(button('按静音自动分句'))
+  await waitFor(() => root.querySelector('#svs-auto-tools') === null, 'auto split settings close')
+
+  click(button('调整 BPM'))
+  const bpmInput = await waitFor(() => root.querySelector('input[aria-label="BPM"]'), 'bpm input')
+  type(bpmInput, '96')
+  assert.equal(button('应用 BPM').disabled, false)
+  click(button('应用 BPM'))
+  await waitFor(() => root.querySelector('input[aria-label="BPM"]') === null, 'bpm row closes')
+  assert.match(root.querySelector('.editor-head').textContent, /96 BPM/)
+
+  click(root.querySelector('[aria-label^="从此拆分，音符 3"]'))
+  click(button('确认拆分'))
   await waitFor(() => root.querySelectorAll('.line-choice').length === 3, 'split creates a line')
   assert.equal(field(3).value, '四')
-  assert.equal(root.querySelector('h4').textContent, '第 2 行')
+  assert.equal(root.querySelector('h4').textContent, '第 2 句')
 
-  click(button('合并到上一行'))
+  click(button('合并到上一句'))
   await waitFor(() => root.querySelectorAll('.line-choice').length === 2, 'merge removes the break')
   assert.equal(field(3).value, '四')
 
-  click(button('撤销上次分行'))
+  click(button('撤销上次分句'))
   await waitFor(() => root.querySelectorAll('.line-choice').length === 3, 'undo restores the break')
 
   click([...root.querySelectorAll('.line-choice')][1])
-  await waitFor(() => root.querySelector('h4').textContent === '第 2 行', 'select line 2')
-  click(button('行首后移'))
+  await waitFor(() => root.querySelector('h4').textContent === '第 2 句', 'select line 2')
+  click(button('句首后移'))
   await waitFor(() => root.querySelectorAll('.line-choice').length === 3, 'shift keeps three lines')
-  assert.equal(root.querySelector('h4').textContent, '第 2 行')
+  assert.equal(root.querySelector('h4').textContent, '第 2 句')
   type(field(4), '啦')
   assert.equal([...root.querySelectorAll('.line-preview')][1].textContent, '啦')
 
@@ -251,51 +284,69 @@ try {
   assert.deepEqual(saved.syllableEdits, [
     { index: 0, syllable: '新' }, { index: 1, syllable: '词' },
     { index: 2, syllable: '四' }, { index: 3, syllable: '啦' },
+    { index: 4, syllable: '字' }, { index: 5, syllable: '再' },
+    { index: 6, syllable: '来' }, { index: 7, syllable: '四' },
   ])
+  assert.equal(saved.tempo, 96)
   assert.deepEqual(saved.breaks, [3, 4])
   assert.equal(saved.expectedUpdatedAt, 'initial')
   assert.deepEqual(saved.annotations.map((entry) => [entry.line, entry.kind, entry.text]), [
-    [1, 'sing', '轻声'], [1, 'section', '副歌加强'],
+    [1, 'sing', '轻声'], [1, 'sing', '副歌加强'],
   ])
   assert.equal(saved.annotations[0].id, 'an_demo0001')
 
-  click(button('编辑'))
+  click(root.querySelector('.open-song'))
   await waitFor(() => root.querySelector('.editor'), 'reopen')
   assert.equal(field(1).value, '新')
+  assert.match(root.querySelector('.editor-head').textContent, /96 BPM/)
   assert.equal(root.querySelectorAll('.annotation-row').length, 2)
+  assert.equal(root.querySelector('.annotation-row select'), null)
   assert.equal(root.querySelector('input[aria-label="注释 an_demo0001 内容"]').value, '轻声')
   click([...root.querySelectorAll('.line-choice')][1])
-  await waitFor(() => root.querySelector('h4').textContent === '第 2 行', 'reopen line 2')
+  await waitFor(() => root.querySelector('h4').textContent === '第 2 句', 'reopen line 2')
   assert.equal(field(4).value, '啦')
   click(button('关闭'))
   await waitFor(() => root.querySelector('.editor') === null, 'close editor')
 
-  click(root.querySelector('.settings summary'))
+  click(root.querySelector('nav button[aria-current]') ? root.querySelector('nav button:not([aria-current])') : root.querySelector('nav button'))
+  await waitFor(() => root.querySelector('.preferences'), 'settings page')
   const token = root.querySelector('input[type=password]')
   type(token, 'secret-token')
-  click([...root.querySelectorAll('button')].filter((element) => element.textContent === '保存')[0])
+  click([...root.querySelectorAll('button')].filter((element) => element.textContent === '保存设置')[0])
   await waitFor(() => calls.some((call) => call.name === 'saveConfig'), 'config saved')
   const configCall = calls.find((call) => call.name === 'saveConfig').args
-  assert.equal(configCall.dcsynthToken, 'secret-token')
+  const builtinProvider = configCall.providers.find((p) => p.id === 'dcsynth')
+  assert.equal(builtinProvider.token, 'secret-token')
   await waitFor(() => root.querySelector('input[type=password]').value === '', 'token cleared from the field')
-  assert.match(root.querySelector('input[type=password]').placeholder, /已保存/)
   assert.equal(root.textContent.includes('secret-token'), false, 'the token never comes back to the DOM')
 
-  click(button('删除'))
+  click(button('曲库'))
+  await waitFor(() => root.querySelector('.track'), 'library page')
+
+  click(root.querySelector('.flat[aria-label^="更多操作"]'))
+  click(await waitFor(() => button('删除曲目'), 'song actions'))
   const dialog = await waitFor(() => root.querySelector('.svs-dialog'), 'delete confirmation dialog')
   assert.match(dialog.textContent, /删除《测试曲目》/)
   click([...dialog.querySelectorAll('button')].find((element) => element.textContent === '取消'))
   await waitFor(() => root.querySelector('.svs-dialog') === null, 'cancelled delete closes dialog')
   assert.equal(calls.some((call) => call.name === 'deleteSong'), false, 'cancel keeps the song')
 
-  click(button('删除'))
+  click(button('删除曲目'))
   const confirmed = await waitFor(() => root.querySelector('.svs-dialog'), 'delete confirmation dialog again')
   click([...confirmed.querySelectorAll('button')].find((element) => element.textContent === '删除'))
   await waitFor(() => calls.some((call) => call.name === 'deleteSong'), 'delete call')
   assert.equal(calls.find((call) => call.name === 'deleteSong').args, 'sq_panel')
   await waitFor(() => root.querySelector('.svs-dialog') === null, 'dialog closes after delete')
 
-  console.log('panel ok: mount, annotate, fill, split, merge, undo, shift, save, reopen, config and delete')
+  await panel._onFile({ target: { files: [{ name: 'demo.mid', size: 4 }], value: '' } })
+  await waitFor(() => root.querySelector('.editor'), 'import opens editor')
+  assert.equal(root.querySelectorAll('.line-choice').length, 1, 'new imports default to one line')
+  assert.match(root.querySelector('.editor-head').textContent, /4 音符 · 120 BPM/)
+  assert.equal(root.querySelector('.editor-toolbar button').textContent, '按静音自动分句')
+  click(button('关闭'))
+  await waitFor(() => root.querySelector('.editor') === null, 'close imported editor')
+
+  console.log('panel ok: mount, annotate, toolbar, fill, split, merge, undo, shift, bpm, save, reopen, config, delete and default one-line import')
 } finally {
   panel.remove()
   await window.happyDOM.close()

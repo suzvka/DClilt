@@ -119,10 +119,15 @@
 
       const store = {
         config: {
-          synthProvider: 'mock', synthUrl: '', synthKeyEnv: 'DCSYNTH_API_TOKEN',
-          defaultVoice: '', dcsynthBaseUrl: 'https://demo.invalid', dcsynthSinger: 'demo-bank',
-          dcsynthEngine: 'diffsinger', dcsynthSpeaker: '', phraseGapBeats: 1.5,
-          dcsynthTokenConfigured: false, synthConcurrency: 2, synthRetries: 1,
+          synthProvider: 'dcsynth', synthUrl: '', synthKeyEnv: 'DCSYNTH_API_TOKEN',
+          activeProvider: 'dcsynth',
+          providers: [
+            { id: 'dcsynth', builtin: true, name: 'DCsynth', protocol: 'dcsvs',
+              baseUrl: 'https://dcsynth.coze.site', tokenConfigured: false,
+              singer: 'demo-bank', engine: 'diffsinger', speaker: '' },
+          ],
+          defaultVoice: '', phraseGapBeats: 1.5,
+          synthConcurrency: 2, synthRetries: 1,
         },
         songs: [
           song('sq_demo', '晚风与星辰', melody('晚风轻轻吹过 星光落在窗前 远方传来歌声 穿过寂静夜晚'), [6, 12, 18], [
@@ -139,7 +144,7 @@
       const caps = {
         importers: [{ id: 'midi', label: 'MIDI', extensions: ['.mid', '.midi'] }],
         operations: [],
-        synths: [{ id: 'mock', label: '内置示例' }, { id: 'dcsynth', label: 'DCsynth（模拟）' }],
+        synths: [{ id: 'dcsynth', label: 'DCSVS协议' }],
         songEditor: { syllableEdits: true, annotations: true },
       }
 
@@ -169,6 +174,7 @@
         if (Array.isArray(patch.annotations)) song.annotations = patch.annotations.map((entry) => ({ ...entry }))
         if (typeof patch.title === 'string') song.title = patch.title
         if (typeof patch.intro === 'string') song.intro = patch.intro
+        if (typeof patch.tempo === 'number') song.bpm = patch.tempo
         song.updatedAt = new Date().toISOString()
         return song
       }
@@ -185,7 +191,7 @@
           const midi = note.midi + Number(transpose)
           return { ...note, midi, pitch: pitchName(midi) }
         })
-        return { notes, lines: buildLines(notes, segment(notes, gapBeats)), gapBeats, meta: metadata(notes) }
+        return { notes, lines: buildLines(notes, []), gapBeats, meta: metadata(notes) }
       }
 
       let nextId = 1
@@ -241,13 +247,26 @@
           return { removed: true }
         },
         async getConfig() { return clone(store.config) },
-        async saveConfig({ dcsynthToken, clearDcsynthToken, ...settings }) {
+        async saveConfig(patch) {
           record('saveConfig')
-          const configured = !clearDcsynthToken && Boolean(dcsynthToken || store.config.dcsynthTokenConfigured)
-          store.config = { ...store.config, ...settings, dcsynthTokenConfigured: configured }
+          const providers = Array.isArray(patch.providers) ? patch.providers.map((p) => ({
+            ...p,
+            tokenConfigured: p.clearToken ? false : (p.token ? true : (store.config.providers.find((x) => x.id === p.id)?.tokenConfigured ?? false)),
+          })) : store.config.providers
+          // Apply token/clearToken flags
+          for (const p of providers) {
+            if (p.clearToken) { p.tokenConfigured = false; delete p.clearToken; delete p.token }
+            else if (p.token) { p.tokenConfigured = true; delete p.token }
+          }
+          store.config = {
+            ...store.config,
+            ...patch,
+            providers,
+          }
+          delete store.config.dcsynthToken
           return clone(store.config)
         },
-        async listVoicebanks() {
+        async listVoicebanks(providerId) {
           return { voicebanks: [
             { id: 'demo-bank', name: '晴空 · 示例', arch: 'diffsinger', speakers: ['默认', 'soft'], languages: ['zh'], singingLanguages: ['zh'] },
             { id: 'demo-night', name: '夜雨 · 示例', arch: 'diffsinger', speakers: ['warm'], languages: ['zh', 'en'], singingLanguages: ['zh', 'en'] },

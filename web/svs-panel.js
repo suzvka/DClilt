@@ -91,11 +91,11 @@ const CSS = `
 .svs-panel .composer{display:flex;flex-direction:column;gap:8px;border:1px solid var(--svs-border);border-radius:9px;padding:10px;background:var(--svs-layer2)}
 .svs-panel .annotations{display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--svs-border);padding-top:10px}
 .svs-panel .annotations-head{display:flex;justify-content:space-between;gap:8px;align-items:baseline;flex-wrap:wrap}
-.svs-panel .annotation-row{display:grid;grid-template-columns:96px minmax(0,1fr) auto;gap:6px;align-items:center}
-.svs-panel .annotation-row select,.svs-panel .annotation-row input{min-width:0;width:100%;box-sizing:border-box}
+.svs-panel .annotation-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;align-items:center}
+.svs-panel .annotation-row input{min-width:0;width:100%;box-sizing:border-box}
 .svs-panel .annotation-empty{font-size:12px;color:var(--svs-muted)}
-.svs-panel .auto-tools{padding:8px 0 0}
-.svs-panel .auto-tools .row{margin-top:8px}
+.svs-panel .editor-toolbar{display:flex;flex-direction:column;gap:8px;padding:10px 16px;border-top:1px solid var(--svs-border)}
+.svs-panel .editor-toolbar .tool-row{padding-top:2px}
 .svs-panel button:hover:not(:disabled):not(.primary){border-color:var(--svs-muted)}
 .svs-panel :is(button,input,summary,select):focus-visible{outline:2px solid var(--svs-fg);outline-offset:1px}
 .svs-panel .candidate-table{overflow:auto}
@@ -195,6 +195,7 @@ const CSS = `
 .svs-panel .pref-card summary{cursor:pointer}
 .svs-panel .pref-card[open] summary{margin-bottom:16px}
 .svs-panel .pref-status{font-size:12px;padding:3px 9px;border-radius:999px;color:var(--svs-muted);background:var(--svs-layer2)}
+.svs-panel .pref-status-warn{color:#e5484d;background:rgba(229,72,77,.12)}
 .svs-panel .pref-field{gap:6px;font-size:13px;font-weight:500}
 .svs-panel .pref-field input,.svs-panel .pref-field select{box-sizing:border-box;width:100%;min-width:0;font-weight:400}
 .svs-panel .pref-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px;min-width:0}
@@ -205,10 +206,6 @@ const CSS = `
 .svs-panel .phrasing{overflow:visible}
 .svs-panel .phrasing .editor-head>div{min-width:0}
 .svs-panel .phrasing .editor-foot{position:sticky;bottom:0;z-index:2;border-radius:0 0 12px 12px}
-.svs-panel .phrase-tools{padding:10px 16px;justify-content:space-between;border-top:1px solid var(--svs-border)}
-.svs-panel .phrase-tools .auto-tools{min-width:0;padding:0}
-.svs-panel .phrase-tools .auto-tools[open]{flex-basis:100%}
-.svs-panel .phrase-tools .auto-tools .row{margin:8px 0}
 .svs-panel .phrase-list{flex-direction:column;max-height:none;overflow:visible;gap:0;padding:0}
 .svs-panel .phrase-list .line-choice{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;width:100%;padding:14px 16px;gap:4px 12px;border:0;border-top:1px solid var(--svs-border);border-radius:0;background:transparent;font-variant-numeric:tabular-nums}
 .svs-panel .phrase-list .line-choice:first-child{border-top:1px solid var(--svs-border)}
@@ -231,9 +228,7 @@ const CSS = `
 @container(max-width:535px){
   .svs-panel .phrase-list .line-choice{grid-template-columns:auto minmax(0,1fr);padding:10px 12px}
   .svs-panel .phrase-list .line-count{grid-column:2}
-  .svs-panel .phrase-list .line-work,.svs-panel .phrasing .editor-foot{padding:12px}
-  .svs-panel .phrase-list .annotation-row{grid-template-columns:minmax(0,1fr) auto}
-  .svs-panel .phrase-list .annotation-row input{grid-column:1/-1;grid-row:2}
+  .svs-panel .phrase-list .line-work,.svs-panel .phrasing .editor-foot,.svs-panel .editor-toolbar{padding:12px}
   .svs-panel .phrasing .song-fields .field{flex-basis:100%}
 }
 
@@ -249,6 +244,8 @@ const ANNOTATION_KINDS = [
 ]
 const TRANSPOSE_MIN = -24
 const TRANSPOSE_MAX = 24
+const MIN_BPM = 1
+const MAX_BPM = 300
 
 /* ------------------------------------------------------------------ helpers */
 
@@ -433,6 +430,7 @@ function sameBreaks(before, after) {
 function dirty(state) {
   return state !== null && (Object.keys(state.lyrics).length > 0 || !sameBreaks(state.originalBreaks, state.breaks) ||
     state.title !== state.originalTitle || state.intro !== state.originalIntro ||
+    state.bpm !== state.originalBpm ||
     !sameAnnotations(state.originalAnnotations, state.annotations) ||
     (state.transpose !== 0 && state.mode === 'create'))
 }
@@ -498,7 +496,7 @@ export function httpTransport(base = '') {
     }).then(read),
     getConfig: () => get('/config'),
     saveConfig: (patch) => post('/config', patch),
-    listVoicebanks: () => get('/dcsynth/voicebanks'),
+    listVoicebanks: (providerId) => get(`/dcsynth/voicebanks${providerId ? `?providerId=${encodeURIComponent(providerId)}` : ''}`),
   }
 }
 
@@ -576,7 +574,10 @@ export class SvsPanel extends HTMLElement {
       selectedNote: 0,
       batch: null,
       previousBreaks: null,
-      tokenInput: '',
+      autoToolsOpen: false,
+      bpmOpen: false,
+      bpmDraft: '',
+      settingsEdit: null,
       loading: true,
     }
   }
@@ -691,7 +692,7 @@ export class SvsPanel extends HTMLElement {
   }
 
   async _canLeaveBatch() {
-    return !this._state.batch?.trim() || await this._confirm('整句歌词尚未套用到音符，确定丢弃这段文字吗？', { confirmLabel: '丢弃' })
+    return !this._state.batch?.trim() || await this._confirm('整篇歌词尚未套用到音符，确定丢弃这段文字吗？', { confirmLabel: '丢弃' })
   }
 
   async _canLeaveEditor() {
@@ -702,12 +703,15 @@ export class SvsPanel extends HTMLElement {
     this._state.selectedNote = 0
     this._state.batch = null
     this._state.previousBreaks = null
+    this._state.autoToolsOpen = false
+    this._state.bpmOpen = false
+    this._state.bpmDraft = ''
   }
 
   _status(editor) {
     if (this._state.busy === 'save') return '正在保存…'
     if (!editor.title.trim()) return '请在曲目信息中填写标题'
-    if (this._state.batch?.trim()) return '请先套用或取消整句填词'
+    if (this._state.batch?.trim()) return '请先套用或取消整篇填词'
     if (this._dirty()) return '有未保存的修改'
     return editor.mode === 'create' ? '确认分句后即可入库' : '已保存'
   }
@@ -926,31 +930,28 @@ export class SvsPanel extends HTMLElement {
       ) : null,
     )
 
-    let composerOrFill
+    let composer = null
     let composerInput = null
     let composerStatus = null
     let applyBatchButton = null
-    if (state.batch === null) {
-      composerOrFill = h('div', { class: 'row' }, button('整句填词', () => this._beginBatch()),
-        h('span', { class: 'hint' }, '也可以在下方逐音填写。'))
-    } else {
+    if (state.batch !== null) {
       composerInput = h('input', {
         type: 'text', disabled: locked, value: state.batch,
-        placeholder: '例如：晚风吹过 / la la la la',
+        placeholder: '例如：晚风吹过旧站台 / la la la la la',
+        'aria-label': '整篇歌词',
         oninput: (event) => this._onBatchInput(event.target.value),
         onkeydown: (event) => {
           if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return
-          const current = this._activeLine(this._editorLines())
-          if (current !== undefined && splitSyllables(this._state.batch ?? '').length === current.notes) this._applyBatch()
+          if (splitSyllables(this._state.batch ?? '').length === editor.notes.length) this._applyBatch()
         },
       })
       composerStatus = h('div', { class: 'hint', role: 'status' },
-        `${syllables.length} / ${active === undefined ? 0 : active.notes} 个音节 · 汉字逐字分配，其他音节用空格分隔；标点也会参与计数。`)
-      applyBatchButton = button('套用到这一句', () => this._applyBatch(), {
-        disabled: locked || active === undefined || syllables.length !== active.notes,
+        `${syllables.length} / ${editor.notes.length} 个音节 · 汉字逐字分配，其他音节用空格分隔；标点也会参与计数。`)
+      applyBatchButton = button('套用到全曲', () => this._applyBatch(), {
+        disabled: locked || syllables.length !== editor.notes.length,
       })
-      composerOrFill = h('div', { class: 'composer' },
-        h('label', { class: 'field' }, '整句歌词', composerInput),
+      composer = h('div', { class: 'composer', id: 'svs-lyrics-composer' },
+        h('label', { class: 'field' }, '整篇歌词', composerInput),
         composerStatus,
         h('div', { class: 'row' }, applyBatchButton, button('取消填词', () => this._cancelBatch())),
       )
@@ -978,11 +979,6 @@ export class SvsPanel extends HTMLElement {
       ? []
       : (editor.annotations ?? []).filter((annotation) => Number(annotation.line) === active.i)
     const annotationRows = activeAnnotations.map((annotation) => h('div', { class: 'annotation-row', key: annotation.id },
-      h('select', {
-        disabled: locked, value: annotation.kind,
-        'aria-label': `注释 ${annotation.id} 类型`,
-        onchange: (event) => this._setAnnotationKind(annotation.id, event.target.value),
-      }, ANNOTATION_KINDS.map((entry) => h('option', { value: entry.value }, entry.label))),
       h('input', {
         type: 'text', maxLength: MAX_ANNOTATION_TEXT, disabled: locked, value: annotation.text,
         placeholder: '例如：副歌加强气息，句尾渐弱',
@@ -1000,17 +996,58 @@ export class SvsPanel extends HTMLElement {
       h('div', { class: 'row' }, button('添加注释', () => this._addAnnotation(active))),
     )
 
-    const gapInput = h('input', {
-      type: 'number', min: '0.01', step: 'any', style: { width: '76px' }, disabled: locked,
-      value: String(editor.gapBeats), oninput: (event) => this._onGapInput(event.target.value),
-    })
-    const gapPreview = h('span', { class: 'hint', role: 'status' })
-    const applyGapButton = button('应用分句', () => this._changeBreaks(breaksAtGaps(editor.notes, Number(gapInput.value))))
+    let gapInput = null
+    let gapPreview = null
+    let applyGapButton = null
+    let gapRow = null
+    if (state.autoToolsOpen) {
+      gapInput = h('input', {
+        type: 'number', min: '0.01', step: 'any', style: { width: '76px' }, disabled: locked,
+        'aria-label': '静音阈值（拍）', value: String(editor.gapBeats), oninput: (event) => this._onGapInput(event.target.value),
+      })
+      gapPreview = h('span', { class: 'hint', role: 'status' })
+      applyGapButton = button('应用分句', () => this._changeBreaks(breaksAtGaps(editor.notes, Number(gapInput.value))))
+      gapRow = h('div', { class: 'row tool-row', id: 'svs-auto-tools' },
+        h('label', null, '静音阈值（拍） ', gapInput), gapPreview, applyGapButton)
+    }
     const undoButton = state.previousBreaks === null ? null : button('撤销上次分句', () => this._undoBreaks())
-    const autoTools = h('details', { class: 'auto-tools', open: wasOpen('.auto-tools') },
-      h('summary', null, '按静音自动分句'),
-      h('div', { class: 'row' }, h('label', null, '静音阈值（拍） ', gapInput), gapPreview, applyGapButton),
-      h('div', { class: 'hint' }, '应用后替换全曲句界，保留歌词。'),
+    const autoButton = button('按静音自动分句', () => this._toggleAutoTools(), {
+      'aria-expanded': String(state.autoToolsOpen), 'aria-controls': 'svs-auto-tools',
+    })
+    const fillButton = button('整篇填词', () => this._beginBatch(), {
+      disabled: locked || state.batch !== null,
+      'aria-expanded': String(state.batch !== null), 'aria-controls': 'svs-lyrics-composer',
+    })
+    const bpmButton = button('调整 BPM', () => this._toggleBpm(), {
+      'aria-expanded': String(state.bpmOpen), 'aria-controls': 'svs-bpm-tools',
+    })
+    let bpmInput = null
+    let bpmHint = null
+    let applyBpmButton = null
+    let bpmRow = null
+    if (state.bpmOpen) {
+      bpmInput = h('input', {
+        type: 'number', min: String(MIN_BPM), max: String(MAX_BPM), step: '1', style: { width: '76px' },
+        disabled: locked, value: state.bpmDraft, 'aria-label': 'BPM',
+        oninput: (event) => this._onBpmInput(event.target.value),
+        onkeydown: (event) => {
+          if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return
+          event.preventDefault()
+          this._applyBpm()
+        },
+      })
+      bpmHint = h('span', { class: 'hint', role: 'status' })
+      applyBpmButton = button('应用 BPM', () => this._applyBpm())
+      bpmRow = h('div', { class: 'row tool-row', id: 'svs-bpm-tools' },
+        h('label', null, 'BPM ', bpmInput), bpmHint, applyBpmButton,
+        button('取消调整', () => this._cancelBpm()))
+    }
+    const toolbar = h('div', { class: 'editor-toolbar' },
+      h('div', { class: 'row toolbar-actions', role: 'toolbar', 'aria-label': '歌词工具栏' },
+        autoButton, fillButton, bpmButton, undoButton),
+      gapRow,
+      bpmRow,
+      composer,
     )
     for (const line of lines) {
       lineList.append(this._lineButton(line, active, locked))
@@ -1020,7 +1057,6 @@ export class SvsPanel extends HTMLElement {
         this._renderSplitPicker(active, locked),
         h('details', { class: 'phrase-lyrics', open: state.batch !== null || (sameLine && wasOpen('.phrase-lyrics')) },
           h('summary', null, this._lyricsLabel()),
-          composerOrFill,
           h('div', { class: 'notes-grid', role: 'group', 'aria-label': `第 ${active.i} 句的音符与歌词` }, noteCells),
         ),
         h('details', { class: 'phrase-annotations', open: sameLine && wasOpen('.phrase-annotations') },
@@ -1061,7 +1097,7 @@ export class SvsPanel extends HTMLElement {
       ),
       active === undefined
         ? h('div', { class: 'line-work' }, '这条旋律没有可编辑的音符。')
-        : [h('div', { class: 'row phrase-tools' }, autoTools, undoButton), lineList],
+        : [toolbar, lineList],
       state.error === '' ? null : h('div', { class: 'err editor-error', role: 'alert' }, state.error),
       h('footer', { class: 'editor-foot' },
         footerStatus,
@@ -1084,13 +1120,17 @@ export class SvsPanel extends HTMLElement {
     this._gapInput = gapInput
     this._gapPreview = gapPreview
     this._applyGapButton = applyGapButton
+    this._bpmInput = bpmInput
+    this._bpmHint = bpmHint
+    this._applyBpmButton = applyBpmButton
     this._annotationSection = annotationSection
-    this._refreshGap()
+    if (gapInput !== null) this._refreshGap()
+    if (bpmInput !== null) this._refreshBpm()
     return section
   }
 
   _lyricsLabel() {
-    return this._state.batch === null ? '修改歌词' : '修改歌词 · 整句填词中'
+    return this._state.batch === null ? '修改歌词' : '修改歌词 · 整篇填词中'
   }
 
   _renderSplitPicker(active, locked) {
@@ -1148,12 +1188,12 @@ export class SvsPanel extends HTMLElement {
 
   _renderSettings() {
     const state = this._state
-    const config = { ...state.config, ...state.settingsDraft }
     const locked = state.busy !== ''
-    const synths = state.caps?.synths ?? []
+    const edit = this._ensureSettingsEdit()
     const voicebanks = state.voicebanks
-    const selected = voicebanks.find((bank) => bank.id === config.dcsynthSinger)
-    const speakers = selected?.speakers ?? []
+    const activeProvider = edit.providers.find((p) => p.id === edit.activeProvider) ?? edit.providers[0]
+    const activeVoicebank = voicebanks.find((bank) => bank.id === (activeProvider?.singer ?? ''))
+    const speakers = activeVoicebank?.speakers ?? []
     const pending = h('span', { class: 'hint', role: 'status' })
     const save = h('button', { type: 'submit', class: 'primary' }, state.busy === 'config' ? '保存中…' : '保存设置')
     const updateStatus = () => {
@@ -1161,45 +1201,28 @@ export class SvsPanel extends HTMLElement {
       pending.textContent = dirty && !locked ? '有未保存的修改' : ''
       save.disabled = locked || !dirty
     }
-    const change = (key, value) => {
-      state.settingsDraft ??= {}
-      if (value === (state.config[key] ?? '')) delete state.settingsDraft[key]
-      else state.settingsDraft[key] = value
-      updateStatus()
-    }
     updateStatus()
     const field = (label, control) => h('label', { class: 'pref-field' }, label, control)
-    const input = (key, placeholder) => h('input', {
-      type: 'text', placeholder, disabled: locked, value: config[key] ?? '',
-      oninput: (event) => change(key, event.target.value),
-    })
-    const count = (key, min, max, fallback) => h('input', {
-      type: 'number', min, max, required: true, disabled: locked, value: config[key] ?? fallback,
-      oninvalid: () => { advanced.open = true },
-      oninput: (event) => change(key, event.target.value === '' ? '' : Number(event.target.value)),
-    })
-    const select = (key, empty, entries, onselect) => {
-      const value = config[key] ?? ''
-      return h('select', {
-        value, disabled: locked,
-        onchange: (event) => {
-          change(key, event.target.value)
-          onselect?.(event.target.value)
-        },
-      }, h('option', { value: '' }, empty),
-      value && !entries.some(([id]) => id === value) ? h('option', { value }, `${value}（当前配置）`) : null,
-      entries.map(([id, text]) => h('option', { value: id }, text)))
-    }
+    const providerCards = edit.providers.map((provider) => this._renderProviderCard(provider, edit, locked, updateStatus, field))
+    const addProvider = h('button', {
+      type: 'button', disabled: locked,
+      onclick: () => { this._addProvider(); this._render() },
+    }, '添加服务商')
+    const voicebankCard = this._renderVoicebankCard(edit, activeProvider, voicebanks, speakers, locked, updateStatus)
     const advanced = h('details', { class: 'pref-card', open: this._settingsOpen },
       h('summary', null, '高级设置'),
       h('div', { class: 'pref-stack' },
-        field('合成服务', select('synthProvider', synths.length === 1 ? `自动 · ${synths[0].label}` : '自动（仅注册一个时可用）',
-          synths.map((synth) => [synth.id, synth.label]))),
-        field('DCsynth API 基础地址', input('dcsynthBaseUrl', 'DCsynth API 基础地址')),
-        field('合成接口地址', input('synthUrl', 'https://your-svs-api/synthesize')),
         h('div', { class: 'pref-grid' },
-          field('并发句数（1–16）', count('synthConcurrency', 1, 16, 3)),
-          field('每句重试次数（0–5）', count('synthRetries', 0, 5, 2))),
+          field('并发句数（1–16）', h('input', {
+            type: 'number', min: 1, max: 16, required: true, disabled: locked, value: edit.synthConcurrency,
+            oninvalid: () => { advanced.open = true },
+            oninput: (event) => { edit.synthConcurrency = event.target.value === '' ? '' : Number(event.target.value); updateStatus() },
+          })),
+          field('每句重试次数（0–5）', h('input', {
+            type: 'number', min: 0, max: 5, required: true, disabled: locked, value: edit.synthRetries,
+            oninvalid: () => { advanced.open = true },
+            oninput: (event) => { edit.synthRetries = event.target.value === '' ? '' : Number(event.target.value); updateStatus() },
+          }))),
         h('span', { class: 'hint' }, '仅在限流、超时或服务端错误时重试。')),
     )
     advanced.addEventListener('toggle', () => { if (advanced.isConnected) this._settingsOpen = advanced.open })
@@ -1208,37 +1231,192 @@ export class SvsPanel extends HTMLElement {
       if (!save.disabled) void this._saveConfig()
     } },
       h('h2', null, '合成设置'),
-      h('section', { class: 'pref-card pref-stack' },
-        h('div', { class: 'pref-row' }, h('strong', null, 'DCsynth 服务'),
-          h('span', { class: 'pref-status' }, config.dcsynthTokenConfigured ? '已配置凭证' : '未配置凭证')),
-        field('API Token', h('input', {
-          type: 'password', autocomplete: 'new-password', disabled: locked, value: state.tokenInput,
-          placeholder: config.dcsynthTokenConfigured ? '留空保留现有凭证，输入新值可替换' : '输入 DCsynth API Token',
-          oninput: (event) => { state.tokenInput = event.target.value; updateStatus() },
-        })),
-        h('div', { class: 'pref-row' },
-          h('span', { class: 'hint' }, '凭证保存在服务端配置文件中，保存后不回传。'),
-          config.dcsynthTokenConfigured ? h('button', {
-            type: 'button', class: 'pref-clear', disabled: locked, onclick: () => this._clearToken(),
-          }, '清除凭证') : null)),
-      h('section', { class: 'pref-card pref-stack' },
-        h('div', { class: 'pref-row' }, h('strong', null, '默认声库'),
-          h('button', { type: 'button', disabled: locked || state.refreshingBanks, onclick: () => this._refreshVoicebanks(true) },
-            state.refreshingBanks ? '刷新中…' : '刷新声库')),
-        h('div', { class: 'pref-grid' },
-          field('声库', select('dcsynthSinger', '选择 DCsynth 声库',
-            voicebanks.map((bank) => [bank.id, `${bank.name} · ${bank.arch}`]), (id) => {
-              change('dcsynthEngine', voicebanks.find((bank) => bank.id === id)?.arch ?? 'diffsinger')
-              change('dcsynthSpeaker', '')
-              this._render()
-            })),
-          speakers.length || config.dcsynthSpeaker ? field('音色', select('dcsynthSpeaker', '默认音色',
-            speakers.map((speaker) => [String(speaker), String(speaker)]))) : null),
-        h('span', { class: 'hint', role: 'status' }, state.refreshingBanks ? '正在读取已保存配置的声库目录…'
-          : state.voicebankError ? `声库加载失败${voicebanks.length ? '，已保留上次结果' : ''}。${state.voicebankError}`
-            : voicebanks.length ? `已加载 ${voicebanks.length} 个声库。` : '暂无可用声库，请检查服务配置后刷新。')),
+      ...providerCards,
+      h('div', { class: 'pref-row' }, addProvider),
+      voicebankCard,
       advanced,
       h('div', { class: 'pref-row' }, pending, save))
+  }
+
+  _renderProviderCard(provider, edit, locked, updateStatus, field) {
+    const state = this._state
+    const isActive = provider.id === edit.activeProvider
+    const tokenStatus = provider.clearToken
+      ? '保存后清除凭证'
+      : (provider.tokenConfigured ? '已配置凭证' : '未配置凭证')
+    const statusClass = provider.clearToken ? 'pref-status pref-status-warn' : 'pref-status'
+    const header = h('div', { class: 'pref-row' },
+      h('label', { class: 'pref-row', style: 'gap:8px;cursor:pointer' },
+        h('input', {
+          type: 'radio', name: 'activeProvider', disabled: locked,
+          checked: isActive,
+          onchange: () => {
+            edit.activeProvider = provider.id
+            this._render()
+            void this._refreshVoicebanks(false, provider.id)
+          },
+        }),
+        provider.builtin
+          ? h('strong', null, provider.name, h('span', { class: 'pref-status', style: 'margin-left:8px' }, '内置'))
+          : h('input', {
+            type: 'text', disabled: locked, value: provider.name,
+            style: 'font-weight:600;font-size:14px;border:none;background:transparent;padding:0;min-width:120px',
+            oninput: (event) => { provider.name = event.target.value; updateStatus() },
+          })),
+      h('span', { class: statusClass }, tokenStatus),
+      isActive ? h('span', { class: 'pref-status', style: 'background:var(--svs-fg);color:var(--svs-layer)' }, '当前使用') : null,
+      !provider.builtin ? h('button', {
+        type: 'button', class: 'pref-clear', disabled: locked,
+        onclick: async () => {
+          if (await this._confirm(`删除服务商「${provider.name}」？保存设置后生效。`, { confirmLabel: '删除', danger: true })) {
+            this._removeProvider(provider.id)
+            this._render()
+          }
+        },
+      }, '删除') : null,
+    )
+    const baseUrlField = provider.builtin
+      ? field('API 基础地址', h('div', { class: 'pref-row', style: 'gap:8px' },
+        h('input', {
+          type: 'text', disabled: true, value: provider.baseUrl, style: 'flex:1',
+        }),
+        h('a', {
+          href: provider.baseUrl, target: '_blank', rel: 'noopener noreferrer',
+          class: 'primary', style: 'text-decoration:none;display:inline-flex;align-items:center;padding:6px 12px;font-size:13px;border-radius:8px;white-space:nowrap',
+        }, '前往官网')))
+      : field('API 基础地址', h('input', {
+        type: 'text', placeholder: 'https://your-dcvs-service', disabled: locked, value: provider.baseUrl,
+        oninput: (event) => { provider.baseUrl = event.target.value; updateStatus() },
+      }))
+    const protocolField = field('协议', h('select', {
+      disabled: true, value: 'dcsvs',
+    }, h('option', { value: 'dcsvs' }, 'DCSVS协议')))
+    const tokenInput = h('input', {
+      type: 'password', autocomplete: 'new-password', disabled: locked, value: provider.tokenInput,
+      placeholder: provider.tokenConfigured ? '留空保留现有凭证，输入新值可替换' : '输入 API Token',
+      oninput: (event) => { provider.tokenInput = event.target.value; updateStatus() },
+    })
+    const tokenRow = h('div', { class: 'pref-row' },
+      h('span', { class: 'hint' }, '凭证保存在服务端配置文件中，保存后不回传。'),
+      provider.tokenConfigured && !provider.clearToken ? h('button', {
+        type: 'button', class: 'pref-clear', disabled: locked,
+        onclick: () => { provider.clearToken = true; provider.tokenInput = ''; updateStatus(); this._render() },
+      }, '清除凭证') : null,
+      provider.clearToken ? h('button', {
+        type: 'button', disabled: locked,
+        onclick: () => { provider.clearToken = false; updateStatus(); this._render() },
+      }, '撤销清除') : null,
+    )
+    return h('section', { class: 'pref-card pref-stack' },
+      header,
+      baseUrlField,
+      protocolField,
+      field('API Token', tokenInput),
+      tokenRow,
+    )
+  }
+
+  _renderVoicebankCard(edit, activeProvider, voicebanks, speakers, locked, updateStatus) {
+    const state = this._state
+    const providerName = activeProvider?.name ?? '服务商'
+    const select = (key, empty, entries, current, onselect) => {
+      return h('select', {
+        disabled: locked, value: current ?? '',
+        onchange: (event) => {
+          if (activeProvider) {
+            activeProvider[key] = event.target.value
+            updateStatus()
+            onselect?.(event.target.value)
+          }
+        },
+      }, h('option', { value: '' }, entries.length === 0 ? '暂无可用声库' : empty),
+      entries.map(([id, text]) => h('option', { value: id }, text)))
+    }
+    return h('section', { class: 'pref-card pref-stack' },
+      h('div', { class: 'pref-row' }, h('strong', null, `默认声库 · ${providerName}`),
+        h('button', { type: 'button', disabled: locked || state.refreshingBanks, onclick: () => this._refreshVoicebanks(true) },
+          state.refreshingBanks ? '刷新中…' : '刷新声库')),
+      h('div', { class: 'pref-grid' },
+        h('label', { class: 'pref-field' }, '声库', select('singer', '选择声库',
+          voicebanks.map((bank) => [bank.id, `${bank.name} · ${bank.arch}`]),
+          activeProvider?.singer ?? '', (id) => {
+            if (activeProvider) {
+              activeProvider.engine = voicebanks.find((bank) => bank.id === id)?.arch ?? 'diffsinger'
+              activeProvider.speaker = ''
+              this._render()
+            }
+          })),
+        speakers.length || (activeProvider?.speaker) ? h('label', { class: 'pref-field' }, '音色', select('speaker', '默认音色',
+          speakers.map((speaker) => [String(speaker), String(speaker)]),
+          activeProvider?.speaker ?? '')) : null,
+      h('span', { class: 'hint', role: 'status' }, state.refreshingBanks ? '正在读取已保存配置的声库目录…'
+        : state.voicebankError ? `声库加载失败${voicebanks.length ? '，已保留上次结果' : ''}。${state.voicebankError}`
+          : voicebanks.length ? `已加载 ${voicebanks.length} 个声库。` : '暂无可用声库，请检查服务配置后刷新。')),
+    )
+  }
+
+  _ensureSettingsEdit() {
+    const state = this._state
+    if (state.settingsEdit !== null) return state.settingsEdit
+    const config = state.config ?? {}
+    state.settingsEdit = this._settingsEditFromConfig(config)
+    return state.settingsEdit
+  }
+
+  _settingsEditFromConfig(config) {
+    const providers = (config.providers ?? []).map((p) => ({
+      ...p,
+      tokenInput: '',
+      clearToken: false,
+    }))
+    return {
+      activeProvider: config.activeProvider ?? 'dcsynth',
+      providers,
+      synthConcurrency: config.synthConcurrency ?? 3,
+      synthRetries: config.synthRetries ?? 2,
+    }
+  }
+
+  _settingsPatch() {
+    const edit = this._ensureSettingsEdit()
+    const providers = edit.providers.map((p) => {
+      const entry = {
+        id: p.id,
+        name: p.name,
+        protocol: p.protocol ?? 'dcsvs',
+        baseUrl: p.baseUrl ?? '',
+        singer: p.singer ?? '',
+        engine: p.engine ?? 'diffsinger',
+        speaker: p.speaker ?? '',
+      }
+      if (p.tokenInput?.trim()) entry.token = p.tokenInput.trim()
+      if (p.clearToken) entry.clearToken = true
+      return entry
+    })
+    return {
+      activeProvider: edit.activeProvider,
+      providers,
+      synthConcurrency: typeof edit.synthConcurrency === 'number' ? edit.synthConcurrency : undefined,
+      synthRetries: typeof edit.synthRetries === 'number' ? edit.synthRetries : undefined,
+    }
+  }
+
+  _addProvider() {
+    const edit = this._ensureSettingsEdit()
+    const id = `pv_${Math.random().toString(36).slice(2, 10)}`
+    edit.providers.push({
+      id, builtin: false, name: '自定义服务商', protocol: 'dcsvs',
+      baseUrl: '', token: '', tokenConfigured: false, tokenInput: '', clearToken: false,
+      singer: '', engine: 'diffsinger', speaker: '',
+    })
+  }
+
+  _removeProvider(id) {
+    const edit = this._ensureSettingsEdit()
+    edit.providers = edit.providers.filter((p) => p.id !== id)
+    if (edit.activeProvider === id) {
+      edit.activeProvider = edit.providers[0]?.id ?? 'dcsynth'
+    }
   }
 
   /* -------------------------------------------------------------- mutations */
@@ -1288,7 +1466,7 @@ export class SvsPanel extends HTMLElement {
     // Preserve the expanded inputs, selection and IME composition during typing.
     if (active) this._lineList?.querySelector('.line-choice[aria-current=true]')?.replaceWith(this._lineButton(active, active, locked))
     this._refreshFooter(editor, active)
-    this._refreshComposer(active)
+    this._refreshComposer()
   }
 
   _refreshFooter(editor = this._state.editor, active = this._activeLine(this._editorLines())) {
@@ -1301,14 +1479,14 @@ export class SvsPanel extends HTMLElement {
     }
   }
 
-  _refreshComposer(active = this._activeLine(this._editorLines())) {
+  _refreshComposer() {
     const state = this._state
-    if (state.batch === null || !this._composerStatus) return
+    const editor = state.editor
+    if (state.batch === null || !this._composerStatus || editor === null) return
     const syllables = splitSyllables(state.batch)
-    const notes = active === undefined ? 0 : active.notes
-    this._composerStatus.textContent = `${syllables.length} / ${notes} 个音节 · 汉字逐字分配，其他音节用空格分隔；标点也会参与计数。`
-    if (this._applyBatchButton) this._applyBatchButton.disabled = state.busy !== '' || active === undefined || syllables.length !== notes
-    this._refreshFooter(state.editor, active)
+    this._composerStatus.textContent = `${syllables.length} / ${editor.notes.length} 个音节 · 汉字逐字分配，其他音节用空格分隔；标点也会参与计数。`
+    if (this._applyBatchButton) this._applyBatchButton.disabled = state.busy !== '' || syllables.length !== editor.notes.length
+    this._refreshFooter(editor)
   }
 
   _refreshGap() {
@@ -1323,6 +1501,64 @@ export class SvsPanel extends HTMLElement {
     if (this._applyGapButton) {
       this._applyGapButton.disabled = this._state.busy !== '' || !valid || sameBreaks(breaks, editor.breaks)
     }
+  }
+
+  _toggleAutoTools() {
+    if (this._state.editor === null) return
+    this._state.autoToolsOpen = !this._state.autoToolsOpen
+    if (this._state.autoToolsOpen) {
+      this._state.bpmOpen = false
+      this._state.bpmDraft = ''
+    }
+    this._render()
+  }
+
+  _toggleBpm() {
+    if (this._state.editor === null) return
+    const open = !this._state.bpmOpen
+    this._state.bpmOpen = open
+    this._state.bpmDraft = open ? String(this._state.editor.bpm) : ''
+    if (open) this._state.autoToolsOpen = false
+    this._render()
+  }
+
+  _onBpmInput(value) {
+    this._state.bpmDraft = value
+    this._refreshBpm()
+  }
+
+  _refreshBpm() {
+    const state = this._state
+    const editor = state.editor
+    if (editor === null || !this._bpmInput) return
+    const draft = String(state.bpmDraft ?? '').trim()
+    const value = Number(draft)
+    const valid = draft !== '' && Number.isInteger(value) && value >= MIN_BPM && value <= MAX_BPM
+    if (this._bpmHint) this._bpmHint.textContent = valid
+      ? (value === editor.bpm ? `当前 ${editor.bpm} BPM` : `${editor.bpm} → ${value} BPM`)
+      : `请输入 ${MIN_BPM}–${MAX_BPM} 的整数`
+    if (this._applyBpmButton) {
+      this._applyBpmButton.disabled = state.busy !== '' || !valid || value === editor.bpm
+    }
+  }
+
+  _applyBpm() {
+    const state = this._state
+    const editor = state.editor
+    if (editor === null) return
+    const draft = String(state.bpmDraft ?? '').trim()
+    const value = Number(draft)
+    if (draft === '' || !Number.isInteger(value) || value < MIN_BPM || value > MAX_BPM) return
+    state.bpmOpen = false
+    state.bpmDraft = ''
+    if (value !== editor.bpm) state.editor = { ...editor, bpm: value }
+    this._render()
+  }
+
+  _cancelBpm() {
+    this._state.bpmOpen = false
+    this._state.bpmDraft = ''
+    this._render()
   }
 
   _onTitleInput(value) {
@@ -1379,16 +1615,6 @@ export class SvsPanel extends HTMLElement {
     if (editor === null) return
     const annotations = (editor.annotations ?? []).map((annotation) => (
       annotation.id === id ? { ...annotation, text: value } : annotation
-    ))
-    this._state.editor = { ...editor, annotations }
-    this._refreshChrome()
-  }
-
-  _setAnnotationKind(id, kind) {
-    const editor = this._state.editor
-    if (editor === null || !ANNOTATION_KINDS.some((entry) => entry.value === kind)) return
-    const annotations = (editor.annotations ?? []).map((annotation) => (
-      annotation.id === id ? { ...annotation, kind } : annotation
     ))
     this._state.editor = { ...editor, annotations }
     this._refreshChrome()
@@ -1472,6 +1698,9 @@ export class SvsPanel extends HTMLElement {
 
   _beginBatch() {
     this._state.batch = ''
+    this._state.autoToolsOpen = false
+    this._state.bpmOpen = false
+    this._state.bpmDraft = ''
     this._render()
     this._focusComposer()
   }
@@ -1487,11 +1716,9 @@ export class SvsPanel extends HTMLElement {
     const state = this._state
     const editor = state.editor
     if (editor === null) return
-    const active = this._activeLine(linesFromBreaks(editor))
-    if (active === undefined) return
     const syllables = splitSyllables(state.batch ?? '')
-    if (syllables.length !== active.notes) return
-    state.editor = editedLyrics(editor, syllables.map((value, index) => [active.first + index, value]))
+    if (syllables.length !== editor.notes.length) return
+    state.editor = editedLyrics(editor, syllables.map((value, index) => [index, value]))
     state.batch = null
     this._render()
     this._focusLineHeading()
@@ -1539,6 +1766,7 @@ export class SvsPanel extends HTMLElement {
       const song = body.song
       const breaks = song.lines.slice(1).map((line) => line.first)
       const intro = song.intro ?? ''
+      const bpm = Number(song.bpm) > 0 ? Number(song.bpm) : 120
       const annotations = Array.isArray(song.annotations) ? song.annotations.map((annotation) => ({ ...annotation })) : []
       this._resetLineTools()
       state.analysis = null
@@ -1546,7 +1774,7 @@ export class SvsPanel extends HTMLElement {
       state.editor = {
         mode: 'edit', songId: song.id, updatedAt: song.updatedAt, notes: song.notes, lyrics: {},
         breaks, originalBreaks: breaks, gapBeats: song.segmentation?.gapBeats ?? state.config.phraseGapBeats,
-        title: song.title, originalTitle: song.title, intro, originalIntro: intro, bpm: song.bpm,
+        title: song.title, originalTitle: song.title, intro, originalIntro: intro, bpm, originalBpm: bpm,
         annotations, originalAnnotations: annotations.map((annotation) => ({ ...annotation })),
       }
       state.busy = ''
@@ -1583,13 +1811,14 @@ export class SvsPanel extends HTMLElement {
         this._render()
         return
       }
-      const breaks = body.lines.slice(1).map((line) => line.first)
+      const breaks = []
       const title = name.replace(/\.[^.]+$/, '') || '未命名曲目'
+      const bpm = Number(body.meta?.bpm) > 0 ? Number(body.meta.bpm) : 120
       this._resetLineTools()
       state.editor = {
         mode: 'create', songId: null, candidateId, notes: body.notes, lyrics: {},
         breaks, originalBreaks: breaks, gapBeats: body.gapBeats,
-        title, originalTitle: title, intro: '', originalIntro: '', transpose, bpm: body.meta.bpm,
+        title, originalTitle: title, intro: '', originalIntro: '', transpose, bpm, originalBpm: bpm,
         annotations: [], originalAnnotations: [],
       }
       state.candidateId = candidateId
@@ -1675,6 +1904,7 @@ export class SvsPanel extends HTMLElement {
           title: editor.title,
           intro: editor.intro,
           transpose: editor.transpose,
+          ...(editor.bpm !== editor.originalBpm ? { tempo: editor.bpm } : {}),
           breaks: editor.breaks,
           syllableEdits,
           annotations,
@@ -1687,6 +1917,7 @@ export class SvsPanel extends HTMLElement {
         const patch = {
           ...(editor.title !== editor.originalTitle ? { title: editor.title } : {}),
           ...(editor.intro !== editor.originalIntro ? { intro: editor.intro } : {}),
+          ...(editor.bpm !== editor.originalBpm ? { tempo: editor.bpm } : {}),
           ...(!sameBreaks(editor.originalBreaks, editor.breaks) ? { breaks: editor.breaks } : {}),
           ...(annotationsChanged ? { annotations } : {}),
           expectedUpdatedAt: editor.updatedAt,
@@ -1766,21 +1997,42 @@ export class SvsPanel extends HTMLElement {
   }
 
   _settingsDirty() {
-    return this._state.tokenInput.trim() !== '' || Object.keys(this._state.settingsDraft ?? {}).length > 0
+    const state = this._state
+    if (state.settingsEdit === null) return false
+    const edit = state.settingsEdit
+    const config = state.config ?? {}
+    if (edit.activeProvider !== (config.activeProvider ?? 'dcsynth')) return true
+    const configProviders = config.providers ?? []
+    if (edit.providers.length !== configProviders.length) return true
+    for (let i = 0; i < edit.providers.length; i++) {
+      const p = edit.providers[i]
+      const c = configProviders[i]
+      if (p.id !== c.id) return true
+      if (p.name !== c.name) return true
+      if (p.baseUrl !== c.baseUrl) return true
+      if (p.singer !== c.singer) return true
+      if (p.engine !== c.engine) return true
+      if (p.speaker !== c.speaker) return true
+      if (p.tokenInput?.trim()) return true
+      if (p.clearToken) return true
+    }
+    if (typeof edit.synthConcurrency === 'number' && edit.synthConcurrency !== (config.synthConcurrency ?? 3)) return true
+    if (typeof edit.synthRetries === 'number' && edit.synthRetries !== (config.synthRetries ?? 2)) return true
+    return false
   }
 
   _discardSettings() {
-    this._state.settingsDraft = {}
-    this._state.tokenInput = ''
+    this._state.settingsEdit = null
   }
 
-  async _refreshVoicebanks(manual = false) {
+  async _refreshVoicebanks(manual = false, providerId) {
     const state = this._state
     const request = state.bankRequest = (state.bankRequest ?? 0) + 1
     state.refreshingBanks = true
     if (manual) this._render()
     try {
-      const result = await this._transportUsed.listVoicebanks()
+      const pid = providerId ?? state.settingsEdit?.activeProvider ?? state.config?.activeProvider
+      const result = await this._transportUsed.listVoicebanks(pid)
       if (state.bankRequest !== request) return
       if (!Array.isArray(result?.voicebanks)) throw new Error('未收到声库目录。')
       state.voicebanks = result.voicebanks
@@ -1795,14 +2047,10 @@ export class SvsPanel extends HTMLElement {
     }
   }
 
-  async _saveConfig({ clearDcsynthToken = false } = {}) {
+  async _saveConfig() {
     const state = this._state
-    if (state.busy || (!clearDcsynthToken && !this._settingsDirty())) return
-    const token = state.tokenInput.trim()
-    // Clearing a stored token must never submit a replacement token or other drafts.
-    const patch = clearDcsynthToken ? { clearDcsynthToken: true } : {
-      ...state.settingsDraft, ...(token ? { dcsynthToken: token } : {}),
-    }
+    if (state.busy || !this._settingsDirty()) return
+    const patch = this._settingsPatch()
     state.busy = 'config'
     state.error = ''
     state.notice = ''
@@ -1811,25 +2059,16 @@ export class SvsPanel extends HTMLElement {
       const saved = await this._transportUsed.saveConfig(patch)
       if (state !== this._state) return
       state.config = saved
-      if (clearDcsynthToken) state.tokenInput = ''
-      else this._discardSettings()
-      state.notice = clearDcsynthToken ? '已清除 DCsynth 凭证。' : '设置已保存。'
-      if (clearDcsynthToken || token || patch.dcsynthBaseUrl !== undefined) void this._refreshVoicebanks()
+      this._discardSettings()
+      state.notice = '设置已保存。'
+      void this._refreshVoicebanks()
       await this._refreshCaps()
     } catch (error) {
-      state.error = token ? '设置保存失败，请检查服务配置后重试。输入已保留。' : messageOf(error)
+      state.error = messageOf(error)
     } finally {
       state.busy = ''
       if (state === this._state) this._render()
     }
-  }
-
-  async _clearToken() {
-    const message = this._state.tokenInput.trim()
-      ? '清除已保存的 DCsynth 凭证？刚输入的新凭证也会被丢弃，其他修改会保留。'
-      : '清除已保存的 DCsynth 凭证？其他未保存的修改会保留。'
-    if (!(await this._confirm(message, { confirmLabel: '清除', danger: true }))) return
-    await this._saveConfig({ clearDcsynthToken: true })
   }
 }
 

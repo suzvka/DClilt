@@ -25,6 +25,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, w
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { breaksOfLines, createScoreDoc, ensureSongDocument, hydrateSong, persistedSong } from './document.js'
+import { builtinProvider, normalizeConfig } from './providers.js'
 
 /** Default synth settings written on first read. */
 export const DEFAULT_CONFIG = {
@@ -34,18 +35,12 @@ export const DEFAULT_CONFIG = {
   synthUrl: '',
   /** Environment variable holding the bearer token for that endpoint. */
   synthKeyEnv: 'DCSYNTH_API_TOKEN',
-  /** Voicebank id requested from DCsynth. */
-  dcsynthSinger: '',
-  /** Engine path segment (derived from the selected voicebank when available). */
-  dcsynthEngine: 'diffsinger',
-  /** Speaker requested from DCsynth; empty uses its voicebank default. */
-  dcsynthSpeaker: '',
+  /** Selected service provider id (see `providers`). */
+  activeProvider: 'dcsynth',
+  /** Service provider connections (DCSVS protocol); built-in DCsynth first, then custom ones. */
+  providers: [builtinProvider()],
   /** Voicebank requested when the caller names none. */
   defaultVoice: '',
-  /** DCsynth public API base URL. */
-  dcsynthBaseUrl: 'https://dcsynth.coze.site',
-  /** DCsynth Bearer credential; stored only in the local config file. */
-  dcsynthToken: '',
   /** Silence in beats that starts a new phrase. */
   phraseGapBeats: 1.5,
   /** Upload cap for one score file. */
@@ -60,6 +55,11 @@ export const DEFAULT_CONFIG = {
   synthRetries: 2,
   /** How long `svs_sing` blocks before answering "still rendering" instead. */
   singWaitMs: 20_000,
+  // Legacy keys kept for CLI backward compat; normalizeConfig strips them.
+  dcsynthToken: '',
+  dcsynthSinger: '',
+  dcsynthEngine: 'diffsinger',
+  dcsynthSpeaker: '',
 }
 
 /**
@@ -103,23 +103,23 @@ function ensureDir(...parts) {
 export function readConfig() {
   const path = join(svsHome(), 'config.json')
   if (!existsSync(path)) {
-    const initial = { ...DEFAULT_CONFIG }
+    const initial = normalizeConfig(DEFAULT_CONFIG)
     ensureDir()
     writeJson(path, initial)
     return initial
   }
   try {
-    return { ...DEFAULT_CONFIG, ...JSON.parse(readFileSync(path, 'utf8')) }
+    return normalizeConfig({ ...DEFAULT_CONFIG, ...JSON.parse(readFileSync(path, 'utf8')) })
   } catch {
     // A corrupt config must not hide the plugin: fall back to defaults and let
     // the next write repair the file.
-    return { ...DEFAULT_CONFIG }
+    return normalizeConfig({ ...DEFAULT_CONFIG })
   }
 }
 
 /** @param {Partial<typeof DEFAULT_CONFIG>} patch */
 export function writeConfig(patch) {
-  const next = { ...readConfig(), ...patch }
+  const next = normalizeConfig({ ...readConfig(), ...patch })
   writeJson(join(svsHome(), 'config.json'), next)
   return next
 }

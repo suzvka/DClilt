@@ -66,6 +66,12 @@ export function preview(service, body) {
 export function learn(service, body) {
   const config = readConfig()
   const { sha256, candidateId, title, transpose } = body
+  if (body.tempo !== undefined) {
+    const value = Number(body.tempo)
+    if (!Number.isFinite(value) || value < 1 || value > 300) {
+      throw svsError(ERROR_CODES.INVALID, 'tempo must be a number within 1..300')
+    }
+  }
   if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) { throw svsError(ERROR_CODES.INVALID, 'sha256 must be the hash returned by analyze') }
   if (typeof candidateId !== 'string' || candidateId === '') { throw svsError(ERROR_CODES.INVALID, 'candidateId is required') }
   const bytes = readStoredSource(sha256)
@@ -86,6 +92,7 @@ export function learn(service, body) {
     imported,
     candidateId,
     transpose: Number(transpose) || 0,
+    ...(body.tempo === undefined ? {} : { tempo: Number(body.tempo) }),
     ...(Array.isArray(body.breaks) ? { breaks: body.breaks } : Array.isArray(body.lines) ? { lines: body.lines } : {}),
     phraseGapBeats: config.phraseGapBeats,
     voice: typeof body.voice === 'string' ? body.voice : undefined,

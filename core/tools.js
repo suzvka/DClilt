@@ -18,6 +18,7 @@ import * as store from './library.js'
 import { createPhraseCache } from './phrase-cache.js'
 import { applyOps, singPayload } from './score.js'
 import { renderTimeline } from './timeline.js'
+import { activeConnection } from './providers.js'
 
 export { MAX_TITLE } from './library.js'
 
@@ -224,8 +225,9 @@ zh 写无声调拼音（如 "wan feng chuan guo"，汉字被拒），en 写英�
       }
       const language = args.language.trim().toLowerCase()
       const provider = service.resolveSynth(config.synthProvider)
+      const connection = activeConnection(config)
       const voice = args.voice ?? (config.defaultVoice === '' ? undefined : config.defaultVoice)
-      const singer = config.dcsynthSinger || ''
+      const singer = connection.singer || ''
       const request = singPayload(song, notes, lines, {
         range,
         ...(hasLines ? { lyrics: args.lines } : { syllables: args.syllables }),

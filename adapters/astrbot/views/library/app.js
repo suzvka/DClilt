@@ -52,7 +52,7 @@ const transport = {
   deleteSong: (id) => rpc('delete', { id }),
   getConfig: () => rpc('config.get'),
   saveConfig: (patch) => rpc('config.save', { patch }),
-  listVoicebanks: () => rpc('voicebanks'),
+  listVoicebanks: (providerId) => rpc('voicebanks', providerId ? { providerId } : {}),
 }
 
 const darkQuery = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null

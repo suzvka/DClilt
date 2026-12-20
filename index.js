@@ -27,6 +27,7 @@ import { createSvs, editSong } from './core/index.js'
 import { songView } from './core/document.js'
 import { getSong, listSongs, mediaPath, readConfig, removeSong } from './core/library.js'
 import { toDshParameters, toDshSchema } from './dsh-schema.js'
+import { connectionOf } from './core/providers.js'
 
 /** Stable Loader identity. */
 export const name = 'dsh-dclilt'
@@ -256,7 +257,13 @@ async function route(service, req, res) {
 
   if (path === '/api/dcsynth/voicebanks' && req.method === 'GET') {
     const config = readConfig()
-    const base = String(config.dcsynthBaseUrl || 'https://dcsynth.coze.site').replace(/\/+$/, '')
+    const providerId = url.searchParams.get('providerId') ?? undefined
+    const connection = connectionOf(config, providerId)
+    const base = String(connection.baseUrl || '').replace(/\/+$/, '')
+    if (base === '') {
+      sendJson(res, 400, { error: `服务商「${connection.name}」还没有填写 API 基础地址` })
+      return
+    }
     const response = await fetch(`${base}/v1/voicebanks`, { signal: AbortSignal.timeout(10_000) })
     if (!response.ok) { sendJson(res, 502, { error: `DCsynth voicebank catalog returned HTTP ${response.status}` }); return }
     const body = await response.json()

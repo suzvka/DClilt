@@ -2,10 +2,9 @@
 
 import { assertSequential } from '../compile.js'
 import { encodeWav } from '../wav.js'
+import { activeConnection, DEFAULT_DCSYNTH_BASE_URL } from '../providers.js'
 
 export { encodeWav } from '../wav.js'
-
-export const DEFAULT_DCSYNTH_BASE_URL = 'https://dcsynth.coze.site'
 
 /** A usage query is a read, so it gets a short deadline of its own. */
 const USAGE_TIMEOUT_MS = 15_000
@@ -43,21 +42,22 @@ function retryAfterMs(value) {
 export function createDcsynthSynth(readConfig) {
   return {
     id: 'dcsynth',
-    label: 'DCsynth SVS API',
+    label: 'DCSVS协议',
     capabilities() {
-      const config = readConfig()
+      const connection = activeConnection(readConfig())
       return {
         acceptsLyrics: true,
         // The answers are mono PCM WAV, so a score may be rendered one phrase
         // at a time and joined (`timeline.js`).
         pcm: true,
-        notes: `${safeHost(config.dcsynthBaseUrl || DEFAULT_DCSYNTH_BASE_URL)} · ${config.dcsynthSinger || 'choose a voicebank in settings'}`,
+        notes: `${safeHost(connection.baseUrl)} · ${connection.singer || 'choose a voicebank in settings'}`,
       }
     },
     async synthesize(request, signal) {
       const config = readConfig()
-      const singer = config.dcsynthSinger || request.voice || ''
-      if (!singer) throw new Error('请先在「合成服务设置」选择 DCsynth 声库。')
+      const connection = activeConnection(config)
+      const singer = connection.singer || request.voice || ''
+      if (!singer) throw new Error('未选择声库。请先在「合成服务设置」选择声库。')
       // The caller names the language explicitly; empty stays legacy zh rules
       // (hanzi refusal, pinyin wording) and leaves the field out of the payload.
       const language = typeof request.language === 'string' ? request.language.trim().toLowerCase() : ''
@@ -74,14 +74,15 @@ export function createDcsynthSynth(readConfig) {
         if (hanzi >= 0) throw new Error(`第 ${hanzi + 1} 个音符的音节是汉字 ${JSON.stringify(request.notes[hanzi].syllable.trim())}；SVS API 只接收拼音音节，请改用无声调拼音（例如「行」写 hang）。`)
       }
 
-      const base = String(config.dcsynthBaseUrl || DEFAULT_DCSYNTH_BASE_URL).replace(/\/+$/, '')
+      const base = String(connection.baseUrl || '').replace(/\/+$/, '')
+      if (base === '') throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API 基础地址。`)
       let root
-      try { root = new URL(base) } catch { throw new Error('DCsynth API 地址不是有效 URL。') }
-      if (root.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(root.hostname)) throw new Error('DCsynth API 必须使用 HTTPS（本机回环地址除外）。')
-      const engine = config.dcsynthEngine || 'diffsinger'
+      try { root = new URL(base) } catch { throw new Error(`${connection.name} API 地址不是有效 URL。`) }
+      if (root.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(root.hostname)) throw new Error(`${connection.name} API 必须使用 HTTPS（本机回环地址除外）。`)
+      const engine = connection.engine || 'diffsinger'
       const endpoint = new URL(`${base}/v1/${encodeURIComponent(engine)}/synth`)
-      const token = config.dcsynthToken || process.env[config.synthKeyEnv || 'DCSYNTH_API_TOKEN'] || ''
-      if (!token) throw new Error('请先在「合成服务设置」填写 DCsynth API Token。')
+      const token = connection.token || process.env[config.synthKeyEnv || 'DCSYNTH_API_TOKEN'] || ''
+      if (!token) throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API Token。`)
       // This service renders durations one after another, so a gap or an
       // overlap between two notes would change the rhythm without a word.
       assertSequential(request.notes, 'the DCsynth request')
@@ -89,7 +90,7 @@ export function createDcsynthSynth(readConfig) {
       const payload = {
         version: 1,
         singer,
-        ...(config.dcsynthSpeaker ? { speaker: config.dcsynthSpeaker } : {}),
+        ...(connection.speaker ? { speaker: connection.speaker } : {}),
         ...(language === '' ? {} : { language }),
         notes: request.notes.map((note) => ({
           lyric: note.syllable.trim(),
@@ -153,12 +154,14 @@ export function createDcsynthSynth(readConfig) {
      */
     async usage(signal) {
       const config = readConfig()
-      const base = String(config.dcsynthBaseUrl || DEFAULT_DCSYNTH_BASE_URL).replace(/\/+$/, '')
+      const connection = activeConnection(config)
+      const base = String(connection.baseUrl || '').replace(/\/+$/, '')
+      if (base === '') throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API 基础地址。`)
       let root
-      try { root = new URL(base) } catch { throw new Error('DCsynth API 地址不是有效 URL。') }
-      if (root.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(root.hostname)) throw new Error('DCsynth API 必须使用 HTTPS（本机回环地址除外）。')
-      const token = config.dcsynthToken || process.env[config.synthKeyEnv || 'DCSYNTH_API_TOKEN'] || ''
-      if (!token) throw new Error('请先在「合成服务设置」填写 DCsynth API Token。')
+      try { root = new URL(base) } catch { throw new Error(`${connection.name} API 地址不是有效 URL。`) }
+      if (root.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(root.hostname)) throw new Error(`${connection.name} API 必须使用 HTTPS（本机回环地址除外）。`)
+      const token = connection.token || process.env[config.synthKeyEnv || 'DCSYNTH_API_TOKEN'] || ''
+      if (!token) throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API Token。`)
       const timeout = AbortSignal.timeout(USAGE_TIMEOUT_MS)
       let response
       try {

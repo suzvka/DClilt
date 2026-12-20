@@ -46,6 +46,7 @@ Tokens never round-trip: `getConfig`/`saveConfig` return
   expectedUpdatedAt,            // optimistic concurrency
   breaks: [4, 8],               // 0-based note indices that start a line
   syllableEdits: [{ index, syllable }],
+  tempo,                        // BPM, only when changed
   title,                        // only when changed
   intro,                        // only when changed
   annotations: [{ id, line, kind, text }],  // only when changed; complete list
@@ -53,9 +54,12 @@ Tokens never round-trip: `getConfig`/`saveConfig` return
 ```
 
 `annotations` are one-line hints attached to a 1-based line. `kind` is `sing`,
-`section` or `general`. The panel generates ids for new hints and drops blank
-ones before sending; moving a break remaps a hint to the new line containing
-the first note of its old line, matching the core edit.
+`section` or `general`; the panel edits the text and saves new hints as `sing`.
+The panel generates ids for new hints and drops blank ones before sending;
+moving a break remaps a hint to the new line containing the first note of its
+old line, matching the core edit. New imports start as one line — the toolbar's
+**按静音自动分句** button applies a silence threshold explicitly, while
+**整篇填词** fills every note at once and **调整 BPM** edits the tempo.
 
 ## Theming
 

@@ -18,4 +18,4 @@ astrbot_version: ">=4.29,<5"
 views:
   - name: library
     target: plugin_page
-    title: SVS 曲库
+    title: DClilt 曲库

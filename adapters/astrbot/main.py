@@ -340,6 +340,9 @@ class SingingPlugin(Star):
         if op == 'config.save':
             return await self._api('config.save', patch=payload.get('patch') or {})
         if op == 'voicebanks':
+            provider_id = payload.get('providerId')
+            if isinstance(provider_id, str) and provider_id != '':
+                return await self._api('voicebanks', providerId=provider_id)
             return await self._api('voicebanks')
         raise BridgeError(f'未知操作 {op!r}。', 'invalid')
 
@@ -393,13 +396,14 @@ class SingingPlugin(Star):
                 except OSError:
                     pass
 
-    @event_filter.on_llm_request()
-    async def score_upload(self, event, req):
-        """Offer score files sent with the message to the model as handles.
+    @event_filter.event_message_type(event_filter.EventMessageType.ALL)
+    async def score_upload_message(self, event):
+        """Put the score hint into the message text before the pipeline runs.
 
-        The model never sees bytes: each upload is analyzed once here and the
-        request carries the sha256 handle plus the candidate lines, so learning
-        is just "svs import learn <sha> <candidateId>" after the user chooses.
+        AstrBot >= 4.30 steers a message that arrives while a turn is running
+        into that active turn. Such input never reaches on_llm_request, so the
+        hint has to travel in the message text itself (which is also what the
+        steered follow-up carries).
         """
         try:
             block = await self.score_hint(event)
@@ -408,6 +412,36 @@ class SingingPlugin(Star):
             return
         if block is None:
             return
+        event.set_extra('svs_score_hint', block)
+        current = str(getattr(event, 'message_str', '') or '')
+        merged = f'{current}\n{block}' if current.strip() else block
+        event.message_str = merged
+        message = getattr(event, 'message_obj', None)
+        if message is not None and hasattr(message, 'message_str'):
+            message.message_str = merged
+
+    @event_filter.on_llm_request()
+    async def score_upload(self, event, req):
+        """Offer score files sent with the message to the model as handles.
+
+        The model never sees bytes: each upload is analyzed once and the
+        request carries the sha256 handle plus the candidate lines, so learning
+        is just "svs import learn <sha> <candidateId>" after the user chooses.
+        """
+        block = None
+        getter = getattr(event, 'get_extra', None)
+        if callable(getter):
+            block = getter('svs_score_hint')
+        if block is None:
+            try:
+                block = await self.score_hint(event)
+            except Exception:
+                logger.exception('SVS: score hint failed')
+                return
+        if block is None:
+            return
+        if block in str(getattr(req, 'prompt', '') or ''):
+            return  # the message text already carries the hint
         parts = getattr(req, 'extra_user_content_parts', None)
         if not hasattr(parts, 'append'):
             logger.info('SVS: this agent cannot carry the score hint (no extra_user_content_parts)')
@@ -449,7 +483,19 @@ class SingingPlugin(Star):
 
     async def _score_bytes(self, seg):
         """The bytes of one File segment: a local path, else a URL, else None."""
-        raw = str(getattr(seg, 'file', '') or '')
+        getter = getattr(seg, 'get_file', None)
+        if callable(getter):
+            try:
+                path = await getter()
+            except Exception:
+                path = ''
+            if path and Path(path).is_file():
+                return _read_capped(Path(path))
+        # File.path is a sync getter that cannot download inside a running loop;
+        # read the raw storage field instead when the host has one.
+        raw = str(getattr(seg, 'file_', None) or '')
+        if raw == '' and not hasattr(seg, 'file_'):
+            raw = str(getattr(seg, 'file', '') or '')
         if raw.startswith(('http://', 'https://')):
             return await asyncio.to_thread(_fetch_capped, raw)
         if raw != '':

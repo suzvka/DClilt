@@ -108,7 +108,9 @@ def load(folder, legacy=False):
         get_data_dir=lambda name: folder / 'plugin_data' / name)
     modules['astrbot.api.event'].MessageChain = Chain
     modules['astrbot.api.event'].filter = SimpleNamespace(
-        on_llm_request=lambda: (lambda fn: fn))
+        on_llm_request=lambda: (lambda fn: fn),
+        event_message_type=lambda *a, **k: (lambda fn: fn),
+        EventMessageType=SimpleNamespace(ALL='all'))
     modules['astrbot.api.message_components'].File = File
     modules['astrbot.api.message_components'].Record = Record
     modules['pydantic.dataclasses'].dataclass = dataclass
@@ -401,6 +403,22 @@ async def check(folder, port):
         await hint.score_upload(SimpleNamespace(message_obj=SimpleNamespace(
             message_id='msg-2', message=[])), plain)
         assert plain.extra_user_content_parts == []
+
+        # A file arriving while a turn is running is steered into that turn and
+        # never reaches on_llm_request; the hint goes into the message text.
+        follow_event = SimpleNamespace(
+            message_str='', extras={},
+            message_obj=SimpleNamespace(
+                message_id='msg-4', message_str='',
+                message=[File(name='song.mid', file=str(midi))]))
+        follow_event.get_extra = lambda key: follow_event.extras.get(key)
+        follow_event.set_extra = lambda key, value: follow_event.extras.__setitem__(key, value)
+        await hint.score_upload_message(follow_event)
+        assert 'import learn' in follow_event.message_str and handle in follow_event.message_str
+        assert follow_event.message_obj.message_str == follow_event.message_str
+        follow_req = SimpleNamespace(prompt=follow_event.message_str, extra_user_content_parts=[])
+        await hint.score_upload(follow_event, follow_req)
+        assert follow_req.extra_user_content_parts == [], follow_req.extra_user_content_parts
     finally:
         await hint.terminate()
 

@@ -363,6 +363,14 @@ try {
     assert.deepEqual(built.song.lines.map((line) => line.notes), [4, 4, 4])
     assert.equal(built.song.segmentation.mode, 'manual')
   })
+  await check('buildSong honours an explicit tempo and rejects out-of-range values', () => {
+    const source = { sha256: 'c'.repeat(64), name: 'test.mid', bytes: midi.byteLength, importer: 'midi' }
+    const timed = score.buildSong({ id: 'sq_tempo', title: 'Tempo', source, imported, candidateId: 't1c0', tempo: 96 }).song
+    assert.equal(timed.bpm, 96)
+    assert.equal(timed.score.tempo, 96)
+    assert.equal(timed.manual.tempo, true)
+    assert.throws(() => score.buildSong({ id: 'sq_bad', title: 'Bad', source, imported, candidateId: 't1c0', tempo: 0 }), /within 1\.\.300/)
+  })
 
   console.log('\noperations')
   for (const operation of (await import('../core/ops.js')).builtinOperations) service.registerOperation(operation)
@@ -2043,6 +2051,25 @@ try {
     assert.equal(stored.lines[0].lyric, '呐呐呐')
     assert.equal(stored.segmentation.mode, 'manual')
   })
+  await check('POST /svs/api/songs stores a chosen tempo', async () => {
+    const analyzed = await call(midi, '/svs/api/analyze?name=test.mid')
+    const { status, json } = await call(JSON.stringify({
+      sha256: analyzed.json.sha256, importer: 'midi', candidateId: 't1c0', name: 'test.mid',
+      title: 'Uptempo', transpose: 1, tempo: 96, breaks: [],
+    }), '/svs/api/songs')
+    assert.equal(status, 200, JSON.stringify(json))
+    const stored = library.getSong(json.song.id)
+    assert.equal(stored.bpm, 96)
+    assert.equal(stored.score.tempo, 96)
+    assert.equal(stored.manual.tempo, true)
+    assert.deepEqual(stored.breaks, [])
+    assert.equal(stored.lines.length, 1)
+    const bad = await call(JSON.stringify({
+      sha256: analyzed.json.sha256, importer: 'midi', candidateId: 't1c0', name: 'test.mid',
+      title: 'Bad Tempo', transpose: 2, tempo: 0,
+    }), '/svs/api/songs')
+    assert.equal(bad.status, 400)
+  })
   await check('PATCH /svs/api/songs rewrites the lines', async () => {
     const list = (await call(undefined, '/svs/api/songs', 'GET')).json.songs
     const target = list.find((song) => song.title === 'Chords')
@@ -2139,7 +2166,9 @@ try {
     assert.equal(read.json.defaultVoice, 'v1')
     assert.equal(read.json.dcsynthTokenConfigured, true)
     assert.equal(Object.hasOwn(read.json, 'dcsynthToken'), false)
-    const updated = await call(JSON.stringify({ dcsynthBaseUrl: 'https://dcsynth.coze.site' }), '/svs/api/config')
+    const builtin = read.json.providers.find((p) => p.id === 'dcsynth')
+    assert.equal(builtin.tokenConfigured, true)
+    const updated = await call(JSON.stringify({ providers: [{ id: 'dcsynth', baseUrl: 'https://dcsynth.coze.site' }] }), '/svs/api/config')
     assert.equal(updated.json.dcsynthTokenConfigured, true)
     const cleared = await call(JSON.stringify({ clearDcsynthToken: true }), '/svs/api/config')
     assert.equal(cleared.json.dcsynthTokenConfigured, false)
@@ -2283,7 +2312,7 @@ try {
     for (const bad of [
       { synthUrl: 'ftp://example.test' },
       { synthUrl: 'http://example.test/a' },
-      { dcsynthBaseUrl: 'http://example.test' },
+      { providers: [{ id: 'pv_test', name: 'Test', baseUrl: 'http://example.test' }] },
       { phraseGapBeats: 0 },
     ]) {
       assert.throws(() => saveSettings(bad), (error) => error.code === 'invalid')

@@ -23,6 +23,7 @@ import { songView } from '../core/document.js'
 import { ERROR_CODES, svsError } from '../core/errors.js'
 import { getSong, listSongs, readConfig, removeSong } from '../core/library.js'
 import { publicConfig, saveSettings } from '../core/settings.js'
+import { connectionOf } from '../core/providers.js'
 
 async function stdinText() {
   if (process.stdin.isTTY) return ''
@@ -75,7 +76,12 @@ async function dispatch(svs, request) {
       return saveSettings(request.patch ?? {})
     case 'voicebanks': {
       const config = readConfig()
-      const base = String(config.dcsynthBaseUrl || 'https://dcsynth.coze.site').replace(/\/+$/, '')
+      const providerId = typeof request.providerId === 'string' && request.providerId !== '' ? request.providerId : undefined
+      const connection = connectionOf(config, providerId)
+      const base = String(connection.baseUrl || '').replace(/\/+$/, '')
+      if (base === '') {
+        throw svsError(ERROR_CODES.INVALID, `服务商「${connection.name}」还没有填写 API 基础地址`)
+      }
       const response = await fetch(`${base}/v1/voicebanks`, { signal: AbortSignal.timeout(10_000) })
       if (!response.ok) {
         throw svsError(ERROR_CODES.UPSTREAM, `DCsynth voicebank catalog returned HTTP ${response.status}`)

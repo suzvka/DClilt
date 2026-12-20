@@ -267,26 +267,30 @@ dsh plugin --profile web add dsh-dclilt
 Open **设置 → 歌声合成**. Choose **编辑** next to a song in **曲库**, or upload a score under **导入曲谱**
 and choose its melody. Configure the synth endpoint separately under **合成服务设置**.
 
-- **歌词行** lists each line with a lyric preview, start time, and how many notes have lyrics.
-- **整行填词** maps text to the selected line after its syllable count matches the note count. Han characters
-  can be entered together; separate other syllables with spaces. Edit or clear individual notes directly in
-  their lyric cells when the mapping needs adjustment.
-- **从此拆行** starts a new line at any note. The current line can also merge into the previous line, or its
-  starting boundary can move by one note. **按静音自动分行** previews the resulting line count before applying;
-  **撤销上次分行** restores the previous breaks.
-- **行内注释** adds a one-line hint to the active line. The kind is **演唱** (performance), **段落** (form) or
-  **注释** (anything else). The panel shows the hints under the line's notes; `lyrics show` prints them, so the
-  model reads them before choosing pinyin, breaths or a range. They are hints only and are never synthesized.
+- **工具栏** sits between the song info and the first lyric line, with **按静音自动分句** (opens the
+  silence threshold and a preview of the resulting line count before applying), **整篇填词** (maps one
+  whole lyric to every note after its syllable count matches the note count; Han characters can be
+  entered together and other syllables are separated with spaces) and **调整 BPM** (1–300). New imports
+  start as a single line instead of being split automatically; **撤销上次分句** restores the previous
+  breaks.
+- **歌词行** lists each line with a lyric preview, start time, and how many notes have lyrics. Edit or
+  clear individual notes directly in their lyric cells; **从此拆分** starts a new line at any note, and
+  the current line can also merge into the previous line or move its starting boundary by one note.
+- **行内注释** adds a one-line hint to the active line. The panel edits its text only (new hints are
+  stored as `sing`; existing `sing` / `section` / `general` values stay intact). The panel shows the
+  hints under the line's notes; `lyrics show` prints them, so the model reads them before choosing
+  pinyin, breaths or a range. They are hints only and are never synthesized.
 
-Lyrics stay attached to their notes when breaks change. **保存修改** (or **保存到曲库** for a new import) writes
-lyrics, breaks and annotations together. **There is no re-learn** — a learned line is edited, never imported over.
+Lyrics stay attached to their notes when breaks change. **保存修改** (or **保存到曲库** for a new import)
+writes lyrics, breaks, tempo, title, intro and annotations together. **There is no re-learn** — a learned
+line is edited, never imported over.
 
 The page is a client of the core edit: it posts
-`{ expectedUpdatedAt, breaks, syllableEdits, title, intro, annotations }` to `PATCH /svs/api/songs?id=…`, and
-`core/editing.js` validates the whole patch before writing once. The same breaks
-are editable from chat without a panel (`svs song breaks sq_1a2b3c 5,9`), so a base that never renders this page
-still owns the capability. The page itself lives in [`web/svs-panel.js`](web/svs-panel.js); `client.js` only mounts
-it.
+`{ expectedUpdatedAt, breaks, syllableEdits, tempo, title, intro, annotations }` to
+`PATCH /svs/api/songs?id=…`, and `core/editing.js` validates the whole patch before writing once. The
+same breaks are editable from chat without a panel (`svs song breaks sq_1a2b3c 5,9`), so a base that
+never renders this page still owns the capability. The page itself lives in
+[`web/svs-panel.js`](web/svs-panel.js); `client.js` only mounts it.
 
 From chat:
 
