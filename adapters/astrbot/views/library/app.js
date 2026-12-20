@@ -53,6 +53,8 @@ const transport = {
   getConfig: () => rpc('config.get'),
   saveConfig: (patch) => rpc('config.save', { patch }),
   listVoicebanks: (providerId) => rpc('voicebanks', providerId ? { providerId } : {}),
+  mediaUsage: () => rpc('media.usage'),
+  clearMediaCache: () => rpc('media.clear'),
 }
 
 const darkQuery = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null

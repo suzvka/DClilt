@@ -85,7 +85,9 @@ let config = {
       singer: 'bank', engine: 'diffsinger', speaker: '' },
   ],
   phraseGapBeats: 1.5,
+  mediaCacheLimitMB: 512,
 }
+let mediaCache = { count: 2, bytes: 2048 }
 const voicebanks = [{ id: 'bank', name: '测试声库', arch: 'diffsinger', speakers: ['默认', 'soft'], languages: ['zh', 'en'], singingLanguages: ['zh', 'en'] }]
 
 const summary = (entry) => ({
@@ -181,6 +183,16 @@ const transport = {
   },
   async listVoicebanks(providerId) {
     return { voicebanks }
+  },
+  async mediaUsage() {
+    calls.push({ name: 'mediaUsage' })
+    return { ...mediaCache }
+  },
+  async clearMediaCache() {
+    calls.push({ name: 'clearMediaCache' })
+    const result = { removed: mediaCache.count, freedBytes: mediaCache.bytes }
+    mediaCache = { count: 0, bytes: 0 }
+    return result
   },
 }
 
@@ -310,11 +322,21 @@ try {
 
   click(root.querySelector('nav button[aria-current]') ? root.querySelector('nav button:not([aria-current])') : root.querySelector('nav button'))
   await waitFor(() => root.querySelector('.preferences'), 'settings page')
+  await waitFor(() => root.textContent.includes('当前 2 个文件'), 'media cache usage')
+  click(button('清理缓存'))
+  const cacheDialog = await waitFor(() => root.querySelector('.svs-dialog'), 'cache clear confirmation')
+  click([...cacheDialog.querySelectorAll('button')].find((element) => element.textContent === '清理'))
+  await waitFor(() => calls.some((call) => call.name === 'clearMediaCache'), 'cache clear call')
+  await waitFor(() => root.textContent.includes('当前 0 个文件'), 'cache usage refreshed')
+  assert.equal(button('清理缓存').disabled, true, 'an empty cache disables the clear button')
+  const thresholdField = [...root.querySelectorAll('.pref-field')].find((element) => element.textContent.startsWith('自动清理阈值'))
+  type(thresholdField.querySelector('input'), '256')
   const token = root.querySelector('input[type=password]')
   type(token, 'secret-token')
   click([...root.querySelectorAll('button')].filter((element) => element.textContent === '保存设置')[0])
   await waitFor(() => calls.some((call) => call.name === 'saveConfig'), 'config saved')
   const configCall = calls.find((call) => call.name === 'saveConfig').args
+  assert.equal(configCall.mediaCacheLimitMB, 256)
   const builtinProvider = configCall.providers.find((p) => p.id === 'dcsynth')
   assert.equal(builtinProvider.token, 'secret-token')
   await waitFor(() => root.querySelector('input[type=password]').value === '', 'token cleared from the field')

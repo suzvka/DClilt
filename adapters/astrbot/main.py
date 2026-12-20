@@ -40,7 +40,7 @@ ROOT = Path(__file__).resolve().parent
 CLI = ROOT / 'vendor' / 'bin' / 'svs.mjs'
 API = ROOT / 'vendor' / 'bin' / 'svs-api.mjs'
 
-WRITE_OPS = frozenset({'edit', 'delete', 'create', 'config.save'})
+WRITE_OPS = frozenset({'edit', 'delete', 'create', 'config.save', 'media.clear'})
 
 # `svs` commands that never write the library. They skip the lock so a model's
 # parallel reads really run in parallel; everything else is serialized because
@@ -344,6 +344,10 @@ class SingingPlugin(Star):
             if isinstance(provider_id, str) and provider_id != '':
                 return await self._api('voicebanks', providerId=provider_id)
             return await self._api('voicebanks')
+        if op == 'media.usage':
+            return await self._api('media.usage')
+        if op == 'media.clear':
+            return await self._api('media.clear')
         raise BridgeError(f'未知操作 {op!r}。', 'invalid')
 
     async def web_rpc(self):

@@ -326,6 +326,15 @@ async def check(folder, port):
         cleared = await rpc(web, 'config.save', patch={'clearDcsynthToken': True})
         assert cleared['dcsynthTokenConfigured'] is False, cleared
 
+        # Audio cache: cap setting, usage and manual clear through the bridge.
+        capped = await rpc(web, 'config.save', patch={'mediaCacheLimitMB': 256})
+        assert capped['mediaCacheLimitMB'] == 256, capped
+        usage = await rpc(web, 'media.usage')
+        assert usage['count'] >= 1 and usage['bytes'] >= 12, usage
+        cleared_media = await rpc(web, 'media.clear')
+        assert cleared_media == {'removed': usage['count'], 'freedBytes': usage['bytes']}, cleared_media
+        assert (await rpc(web, 'media.usage')) == {'count': 0, 'bytes': 0}
+
         # Score upload: the page sends bytes through the bridge; Python saves a
         # temp file and the Node bridge analyzes it.
         proxy.uploaded = {'file': Upload('second.mid', midi.read_bytes())}
@@ -353,6 +362,11 @@ async def check(folder, port):
         proxy.json_payload = {'op': 'edit', 'id': song, 'patch': {'title': 'x'}}
         denied = await web.web_rpc()
         assert denied['ok'] is False and denied['error']['code'] == 'unauthorized', denied
+        proxy.json_payload = {'op': 'media.clear'}
+        denied_clear = await web.web_rpc()
+        assert denied_clear['ok'] is False and denied_clear['error']['code'] == 'unauthorized', denied_clear
+        proxy.json_payload = {'op': 'media.usage'}
+        assert (await web.web_rpc())['ok'] is True
         proxy.json_payload = {'op': 'songs'}
         assert (await web.web_rpc())['ok'] is True
         proxy.username = 'tester'

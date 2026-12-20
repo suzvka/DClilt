@@ -17,7 +17,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -2189,6 +2189,38 @@ try {
     assert.equal(res.statusCode, 200)
     assert.equal(res.headers['content-type'], 'audio/wav')
   })
+  await check('media cache reports usage, prunes the oldest past the cap and clears', () => {
+    library.clearMedia()
+    const previous = library.readConfig().mediaCacheLimitMB
+    library.writeConfig({ mediaCacheLimitMB: 0.001 })
+    try {
+      const first = library.putMedia(new Uint8Array(600).fill(1), 'wav')
+      const old = new Date(Date.now() - 60_000)
+      utimesSync(first.file, old, old)
+      const second = library.putMedia(new Uint8Array(600).fill(2), 'wav')
+      assert.equal(existsSync(first.file), false, 'the older file is pruned past the cap')
+      assert.equal(existsSync(second.file), true, 'the file just stored is kept')
+      assert.deepEqual(library.mediaUsage(), { count: 1, bytes: 600 })
+      const cleared = library.clearMedia()
+      assert.deepEqual(cleared, { removed: 1, freedBytes: 600 })
+      assert.deepEqual(library.mediaUsage(), { count: 0, bytes: 0 })
+    } finally {
+      library.writeConfig({ mediaCacheLimitMB: previous })
+      library.clearMedia()
+    }
+  })
+  await check('media cache routes report usage and clear it', async () => {
+    library.putMedia(new Uint8Array(32).fill(7), 'wav')
+    const before = await call(undefined, '/svs/api/media', 'GET')
+    assert.equal(before.status, 200)
+    assert.ok(before.json.count >= 1)
+    assert.ok(before.json.bytes >= 32)
+    const cleared = await call(undefined, '/svs/api/media', 'DELETE')
+    assert.equal(cleared.status, 200)
+    assert.ok(cleared.json.removed >= 1)
+    const after = await call(undefined, '/svs/api/media', 'GET')
+    assert.deepEqual(after.json, { count: 0, bytes: 0 })
+  })
   await check('serves the framework-free panel as a static asset', async () => {
     const res = fakeResponse()
     await routes[0].handler({ method: 'GET', url: '/svs/web/svs-panel.js', headers: { host: '127.0.0.1:3080' } }, res)
@@ -2340,6 +2372,13 @@ try {
     }
     saveSettings({ synthConcurrency: 3, synthRetries: 2 })
     assert.equal(library.readConfig().synthConcurrency, 3)
+  })
+  await check('saveSettings stores the media cache cap', () => {
+    const saved = saveSettings({ mediaCacheLimitMB: 256 })
+    assert.equal(saved.mediaCacheLimitMB, 256)
+    assert.throws(() => saveSettings({ mediaCacheLimitMB: 0 }), (error) => error.code === 'invalid')
+    saveSettings({ mediaCacheLimitMB: 512 })
+    assert.equal(library.readConfig().mediaCacheLimitMB, 512)
   })
   await check('config route maps a coded error onto HTTP 400', async () => {
     const bad = await call(JSON.stringify({ synthUrl: 'ftp://example.test' }), '/svs/api/config')

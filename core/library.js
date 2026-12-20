@@ -9,7 +9,8 @@
  *                      canonical ScoreDoc in `score` plus its line breaks
  *                      (`breaks`) (library version 6)
  * sources/<sha>.mid    immutable uploaded score bytes, content-addressed
- * media/<sha>.<ext>    rendered audio handed back by the synth service
+ * media/<sha>.<ext>    rendered audio cache, pruned oldest-first past
+ *                      `mediaCacheLimitMB`
  * ```
  *
  * Storing the original bytes content-addressed is what makes `pipelineVersion`
@@ -21,7 +22,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { breaksOfLines, createScoreDoc, ensureSongDocument, hydrateSong, persistedSong } from './document.js'
@@ -49,6 +50,8 @@ export const DEFAULT_CONFIG = {
   enableMockSynth: false,
   /** Deadline for one synth request. */
   timeoutMs: 120_000,
+  /** Cap for rendered audio cached under media/, in MiB; the oldest files are pruned past it. */
+  mediaCacheLimitMB: 512,
   /** How many phrases may be in flight at once. */
   synthConcurrency: 3,
   /** Extra attempts for one phrase whose failure looks transient. */
@@ -271,6 +274,9 @@ export function readSource(sha) {
 
 /**
  * Persist a rendered audio buffer under the media directory.
+ *
+ * The directory is a cache: once it grows past `mediaCacheLimitMB` the oldest
+ * files are removed, never the one just stored.
  * @param {Uint8Array} bytes
  * @param {string} format File extension without a dot.
  * @returns {{ name: string, file: string }} Route-relative name and absolute path.
@@ -282,6 +288,7 @@ export function putMedia(bytes, format) {
   const name = `${sha}.${safe}`
   const file = join(dir, name)
   if (!existsSync(file)) writeFileSync(file, bytes)
+  pruneMedia(readConfig().mediaCacheLimitMB * 1024 * 1024, { keep: name })
   return { name, file }
 }
 
@@ -290,6 +297,79 @@ export function mediaPath(name) {
   const safe = /^[a-z0-9.]{1,64}$/i.exec(name)
   if (safe === null) throw new Error('invalid media name')
   return join(svsHome(), 'media', safe[0])
+}
+
+/**
+ * How much rendered audio the media cache holds right now.
+ * @returns {{ count: number, bytes: number }}
+ */
+export function mediaUsage() {
+  const dir = join(svsHome(), 'media')
+  if (!existsSync(dir)) return { count: 0, bytes: 0 }
+  let count = 0
+  let bytes = 0
+  for (const name of readdirSync(dir)) {
+    const stat = statSync(join(dir, name), { throwIfNoEntry: false })
+    if (stat?.isFile() !== true) continue
+    count++
+    bytes += stat.size
+  }
+  return { count, bytes }
+}
+
+/**
+ * Delete the oldest cached audio until the directory fits `maxBytes`.
+ * @param {number} maxBytes
+ * @param {{ keep?: string }} [options] `keep` is never deleted (the file being stored).
+ * @returns {{ removed: number, freedBytes: number, remainingBytes: number, remainingCount: number }}
+ */
+export function pruneMedia(maxBytes, { keep } = {}) {
+  const dir = join(svsHome(), 'media')
+  if (!existsSync(dir)) return { removed: 0, freedBytes: 0, remainingBytes: 0, remainingCount: 0 }
+  const entries = []
+  let total = 0
+  for (const name of readdirSync(dir)) {
+    const stat = statSync(join(dir, name), { throwIfNoEntry: false })
+    if (stat?.isFile() !== true) continue
+    entries.push({ name, bytes: stat.size, mtimeMs: stat.mtimeMs })
+    total += stat.size
+  }
+  let removed = 0
+  let freedBytes = 0
+  let remainingCount = entries.length
+  if (total > maxBytes) {
+    entries.sort((a, b) => a.mtimeMs - b.mtimeMs)
+    for (const entry of entries) {
+      if (total <= maxBytes) break
+      if (entry.name === keep) continue
+      rmSync(join(dir, entry.name), { force: true })
+      total -= entry.bytes
+      freedBytes += entry.bytes
+      removed++
+      remainingCount--
+    }
+  }
+  return { removed, freedBytes, remainingBytes: total, remainingCount }
+}
+
+/**
+ * Delete every cached rendered audio file.
+ * @returns {{ removed: number, freedBytes: number }}
+ */
+export function clearMedia() {
+  const dir = join(svsHome(), 'media')
+  if (!existsSync(dir)) return { removed: 0, freedBytes: 0 }
+  let removed = 0
+  let freedBytes = 0
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name)
+    const stat = statSync(path, { throwIfNoEntry: false })
+    if (stat?.isFile() !== true) continue
+    rmSync(path, { force: true })
+    removed++
+    freedBytes += stat.size
+  }
+  return { removed, freedBytes }
 }
 
 /** @returns {object[]} Songs newest first by creation time. */

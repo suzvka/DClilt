@@ -17,7 +17,7 @@
  *   const panel = document.createElement('svs-panel')
  *   panel.transport = { capabilities, listSongs, getSong, analyze, preview,
  *                       createSong, updateSong, deleteSong, getConfig,
- *                       saveConfig, listVoicebanks }
+ *                       saveConfig, listVoicebanks, mediaUsage, clearMediaCache }
  *
  * Shadow DOM keeps the styles local; the host themes it by setting the
  * `--svs-*` custom properties documented in the `:host` rule below.
@@ -307,6 +307,19 @@ function fmt(value, digits) {
   return typeof value === 'number' ? value.toFixed(digits) : '-'
 }
 
+function fmtBytes(bytes) {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '-'
+  if (bytes < 1024) return `${bytes} B`
+  const units = ['KB', 'MB', 'GB']
+  let value = bytes / 1024
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit++
+  }
+  return `${value >= 100 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`
+}
+
 /** Hover details for one candidate row: the facts that do not fit in a column. */
 function candidateTitle(row) {
   const parts = [
@@ -497,6 +510,8 @@ export function httpTransport(base = '') {
     getConfig: () => get('/config'),
     saveConfig: (patch) => post('/config', patch),
     listVoicebanks: (providerId) => get(`/dcsynth/voicebanks${providerId ? `?providerId=${encodeURIComponent(providerId)}` : ''}`),
+    mediaUsage: () => get('/media'),
+    clearMediaCache: () => fetch(at('/media'), { method: 'DELETE', credentials: 'same-origin' }).then(read),
   }
 }
 
@@ -578,6 +593,8 @@ export class SvsPanel extends HTMLElement {
       bpmOpen: false,
       bpmDraft: '',
       settingsEdit: null,
+      mediaUsage: null,
+      mediaError: '',
       loading: true,
     }
   }
@@ -730,6 +747,7 @@ export class SvsPanel extends HTMLElement {
     this._resetLineTools()
     this._render()
     this._focusPage()
+    if (page === 'settings') void this._refreshMediaUsage()
   }
 
   _focusPage(songId) {
@@ -1234,6 +1252,7 @@ export class SvsPanel extends HTMLElement {
       ...providerCards,
       h('div', { class: 'pref-row' }, addProvider),
       voicebankCard,
+      this._renderMediaCacheCard(edit, locked, updateStatus, field),
       advanced,
       h('div', { class: 'pref-row' }, pending, save))
   }
@@ -1355,6 +1374,32 @@ export class SvsPanel extends HTMLElement {
     )
   }
 
+  _renderMediaCacheCard(edit, locked, updateStatus, field) {
+    const state = this._state
+    const usage = state.mediaUsage
+    const summary = state.mediaError !== ''
+      ? `读取失败：${state.mediaError}`
+      : usage === null ? '正在读取占用…' : `当前 ${usage.count} 个文件 · ${fmtBytes(usage.bytes)}`
+    return h('section', { class: 'pref-card pref-stack' },
+      h('div', { class: 'pref-row' },
+        h('strong', null, '音频缓存'),
+        h('span', { class: state.mediaError !== '' ? 'pref-status pref-status-warn' : 'pref-status' }, summary),
+        h('button', {
+          type: 'button', disabled: locked || usage === null || usage.count === 0,
+          onclick: async () => {
+            if (!(await this._confirm('清空本地全部已缓存的音频？已发送的音频不受影响，但旧的播放链接会失效。', { confirmLabel: '清理', danger: true }))) return
+            void this._clearMedia()
+          },
+        }, state.busy === 'cache' ? '清理中…' : '清理缓存')),
+      h('div', { class: 'pref-grid' },
+        field('自动清理阈值（MB）', h('input', {
+          type: 'number', min: 1, required: true, disabled: locked, value: edit.mediaCacheLimitMB,
+          oninput: (event) => { edit.mediaCacheLimitMB = event.target.value === '' ? '' : Number(event.target.value); updateStatus() },
+        }))),
+      h('span', { class: 'hint' }, '合成的音频缓存在本地 media 目录；占用超过阈值时自动删除最旧的文件。'),
+    )
+  }
+
   _ensureSettingsEdit() {
     const state = this._state
     if (state.settingsEdit !== null) return state.settingsEdit
@@ -1374,6 +1419,7 @@ export class SvsPanel extends HTMLElement {
       providers,
       synthConcurrency: config.synthConcurrency ?? 3,
       synthRetries: config.synthRetries ?? 2,
+      mediaCacheLimitMB: config.mediaCacheLimitMB ?? 512,
     }
   }
 
@@ -1398,6 +1444,7 @@ export class SvsPanel extends HTMLElement {
       providers,
       synthConcurrency: typeof edit.synthConcurrency === 'number' ? edit.synthConcurrency : undefined,
       synthRetries: typeof edit.synthRetries === 'number' ? edit.synthRetries : undefined,
+      mediaCacheLimitMB: typeof edit.mediaCacheLimitMB === 'number' ? edit.mediaCacheLimitMB : undefined,
     }
   }
 
@@ -2018,6 +2065,7 @@ export class SvsPanel extends HTMLElement {
     }
     if (typeof edit.synthConcurrency === 'number' && edit.synthConcurrency !== (config.synthConcurrency ?? 3)) return true
     if (typeof edit.synthRetries === 'number' && edit.synthRetries !== (config.synthRetries ?? 2)) return true
+    if (typeof edit.mediaCacheLimitMB === 'number' && edit.mediaCacheLimitMB !== (config.mediaCacheLimitMB ?? 512)) return true
     return false
   }
 
@@ -2045,6 +2093,44 @@ export class SvsPanel extends HTMLElement {
         if (this.isConnected && this._page === 'settings') this._render()
       }
     }
+  }
+
+  async _clearMedia() {
+    const state = this._state
+    if (state.busy) return
+    state.busy = 'cache'
+    state.error = ''
+    state.notice = ''
+    this._render()
+    try {
+      const result = await this._transportUsed.clearMediaCache()
+      if (state !== this._state) return
+      state.notice = `已清理 ${result?.removed ?? 0} 个缓存文件，释放 ${fmtBytes(result?.freedBytes ?? 0)}。`
+    } catch (error) {
+      state.error = messageOf(error)
+    } finally {
+      if (state === this._state) {
+        state.busy = ''
+        this._render()
+      }
+    }
+    if (state === this._state) void this._refreshMediaUsage()
+  }
+
+  async _refreshMediaUsage() {
+    const transport = this._transportUsed
+    if (typeof transport?.mediaUsage !== 'function') return
+    const state = this._state
+    try {
+      const usage = await transport.mediaUsage()
+      if (state !== this._state) return
+      state.mediaUsage = usage
+      state.mediaError = ''
+    } catch (error) {
+      if (state !== this._state) return
+      state.mediaError = messageOf(error)
+    }
+    if (this.isConnected && this._page === 'settings' && state.busy === '') this._render()
   }
 
   async _saveConfig() {

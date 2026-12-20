@@ -20,7 +20,7 @@ import {
 const STRING_KEYS = [
   'synthProvider', 'synthUrl', 'synthKeyEnv', 'defaultVoice',
 ]
-const NUMBER_KEYS = ['phraseGapBeats', 'maxMidiBytes', 'timeoutMs', 'singWaitMs']
+const NUMBER_KEYS = ['phraseGapBeats', 'maxMidiBytes', 'timeoutMs', 'singWaitMs', 'mediaCacheLimitMB']
 /** Whole numbers with a range; 0 is meaningful for the retry count. */
 const COUNT_KEYS = {
   synthConcurrency: { min: 1, max: 16 },

@@ -13,7 +13,7 @@
  * plugin, a shell script) can map the code instead of parsing stderr.
  *
  * Ops: capabilities, songs, song, edit, delete, analyze, preview, create,
- * config.get, config.save, voicebanks.
+ * config.get, config.save, voicebanks, media.usage, media.clear.
  */
 import { readFileSync } from 'node:fs'
 import { analyze, learn, preview, publicSong } from '../core/ingest.js'
@@ -21,7 +21,7 @@ import { createSvs } from '../core/index.js'
 import { editSong } from '../core/editing.js'
 import { songView } from '../core/document.js'
 import { ERROR_CODES, svsError } from '../core/errors.js'
-import { getSong, listSongs, readConfig, removeSong } from '../core/library.js'
+import { clearMedia, getSong, listSongs, mediaUsage, readConfig, removeSong } from '../core/library.js'
 import { publicConfig, saveSettings } from '../core/settings.js'
 import { connectionOf } from '../core/providers.js'
 
@@ -89,6 +89,10 @@ async function dispatch(svs, request) {
       const body = await response.json()
       return { voicebanks: Array.isArray(body.voicebanks) ? body.voicebanks : [] }
     }
+    case 'media.usage':
+      return mediaUsage()
+    case 'media.clear':
+      return clearMedia()
     default:
       throw svsError(ERROR_CODES.INVALID, `unknown api op ${JSON.stringify(request.op)}`)
   }

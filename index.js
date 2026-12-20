@@ -25,7 +25,7 @@ import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createSvs, editSong } from './core/index.js'
 import { songView } from './core/document.js'
-import { getSong, listSongs, mediaPath, readConfig, removeSong } from './core/library.js'
+import { clearMedia, getSong, listSongs, mediaPath, mediaUsage, readConfig, removeSong } from './core/library.js'
 import { toDshParameters, toDshSchema } from './dsh-schema.js'
 import { connectionOf } from './core/providers.js'
 
@@ -253,6 +253,11 @@ async function route(service, req, res) {
       sendJson(res, 200, saveSettings(body))
       return
     }
+  }
+
+  if (path === '/api/media') {
+    if (req.method === 'GET') { sendJson(res, 200, mediaUsage()); return }
+    if (req.method === 'DELETE') { sendJson(res, 200, clearMedia()); return }
   }
 
   if (path === '/api/dcsynth/voicebanks' && req.method === 'GET') {
