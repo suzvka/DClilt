@@ -732,7 +732,7 @@ try {
         ok: true, accountId: 'acc-1',
         plan: { id: 'free', name: '免费版' }, subscription: null,
         period: { start: '2026-12-19T20:00:00.000Z', end: '2026-12-20T20:00:00.000Z' },
-        quota: { unit: 'credit', unlimited: false, window: 'daily', credits: 10000, resetHour: 4, resetUtcOffsetMinutes: 480, usedCredits: 0, remainingCredits: 10000 },
+        quota: { unit: 'credit', unlimited: false, window: 'daily', credits: 10000, resetHour: 4, resetUtcOffsetMinutes: 480, usedCredits: 0, remainingCredits: 10000, grantCredits: 3000, grantExpiresAt: '2026-12-31T15:59:59.000Z' },
         usage: { calls: 0, ok: 0, failed: 0, cancelled: 0, credits: 0, taskSec: 0, audioMs: 0, gpuMs: 0 },
       })
     }
@@ -742,6 +742,7 @@ try {
       assert.equal(seen.url, 'https://example.test/v1/usage')
       assert.equal(seen.auth, 'Bearer tkn')
       assert.equal(usage.quota.remainingCredits, 10000)
+      assert.equal(usage.quota.grantCredits, 3000)
     } finally {
       globalThis.fetch = originalFetch
     }
@@ -2711,7 +2712,7 @@ try {
         plan: { id: 'free', name: '免费版' },
         subscription: { status: 'active', currentPeriodStart: '2026-12-19T20:00:00.000Z', currentPeriodEnd: null },
         period: { start: '2026-12-19T20:00:00.000Z', end: '2026-12-20T20:00:00.000Z' },
-        quota: { unit: 'credit', unlimited: false, window: 'daily', credits: 10000, resetHour: 4, resetUtcOffsetMinutes: 480, usedCredits: 1234, remainingCredits: 8766 },
+        quota: { unit: 'credit', unlimited: false, window: 'daily', credits: 10000, resetHour: 4, resetUtcOffsetMinutes: 480, usedCredits: 1234, remainingCredits: 8766, grantCredits: 3000, grantExpiresAt: '2026-12-31T15:59:59.000Z' },
         usage: { calls: 42, ok: 40, failed: 2, cancelled: 0, credits: 1234, taskSec: 12, audioMs: 192000, gpuMs: 66000 },
       }),
     }
@@ -2723,11 +2724,13 @@ try {
       assert.equal(value.plan, '免费版')
       assert.equal(value.window, 'daily')
       assert.equal(value.remainingCredits, 8766)
+      assert.equal(value.grantCredits, 3000)
+      assert.equal(value.grantExpiresAt, '2026-12-31T15:59:59.000Z')
       assert.equal(value.audioSeconds, 192)
       assert.equal(value.gpuSeconds, 66)
       const text = await run('usage')
       assert.match(text, /quota: daily 10,000 credit, resets 04:00 UTC\+08:00/)
-      assert.match(text, /used: 1,234 credit · remaining: 8,766 credit/)
+      assert.match(text, /used: 1,234 credit · remaining: 8,766 credit · grant: 3,000 credit \(expires 2026-12-31T15:59:59\.000Z\)/)
       assert.match(text, /this window: 42 calls \(40 ok, 2 failed\) · 3\.2 min audio · 1\.1 min gpu/)
     } finally {
       library.writeConfig({ synthProvider: previous })

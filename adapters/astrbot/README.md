@@ -144,7 +144,7 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 
 | 工具 | 作用 |
 |---|---|
-| `svs` | 曲库与音频命令行：`song brief`（演唱前的一屏）、`audio <jobId> [--mode voice\|file]`（按合成任务 ID 找回缓存音频并以语音或文件发送到当前会话）、`song list/show`、`lyrics show`、`notes show`、`annotations show`、`guide`（技能库：`guide list` 列内置+用户技能、`guide <name>` 读正文、`guide compose` 读内置作曲指南；写入模式下还可用 `guide install <目录\|SKILL.md\|URL> [--name N] [--force]`、`guide remove <name>`）、`usage`（查当前 DCsynth 账户的配额与用量：套餐、额度窗口与刷新时刻、已用/剩余 credits、本窗口调用数与音频/GPU 时长；只读）、`caps`、`help`；写入模式下还有 `import analyze/learn`（学习新曲）、`compose`（input 传 JSON 写谱）、`edit <id>`（input 或 `--ops` 传 ops JSON 建变体）、改名、简介、复制、断行、删除、注释增删改 |
+| `svs` | 曲库与音频命令行：`song brief`（演唱前的一屏）、`audio <jobId> [--mode voice\|file]`（按合成任务 ID 找回缓存音频并以语音或文件发送到当前会话）、`song list/show`、`lyrics show`、`notes show`、`annotations show`、`guide`（技能库：`guide list` 列内置+用户技能、`guide <name>` 读正文、`guide compose` 读内置作曲指南；写入模式下还可用 `guide install <目录\|SKILL.md\|URL> [--name N] [--force]`、`guide remove <name>`）、`usage`（查当前 DCsynth 账户的配额与用量：套餐、额度窗口与刷新时刻、已用/剩余 credits、兑换额度余额与到期时间、本窗口调用数与音频/GPU 时长；只读）、`caps`、`help`；写入模式下还有 `import analyze/learn`（学习新曲）、`compose`（input 传 JSON 写谱）、`edit <id>`（input 或 `--ops` 传 ops JSON 建变体）、改名、简介、复制、断行、删除、注释增删改 |
 | `svs_sing` | 异步提交演唱任务，必须带 `lines`（每行一项，每个音符一个发音音节）和 `language`（如 `zh`、`en`，须为声库支持的演唱语言），校验后立即返回 `jobId`，后台合成完成后自动唤醒模型，再由模型调用 `svs` 执行 `audio <jobId>`（可选 `--mode voice\|file`）发送音频；`songId` 可以直接写歌名 |
 
 插件 ZIP 把 core 默认的 `skills/compose/SKILL.md` 放在插件根 `skills/` 下，AstrBot 的 SkillManager 会自动把它列为插件技能 `compose`（只读、默认启用）；模型读到技能描述后，用 `svs` 的 `guide compose` 即可取到同一份正文，不依赖 Computer Use 或文件读取工具。用户在曲库数据目录 `/skills` 下通过 `guide install` 添加的自定义技能由 core 技能库统一管理，通过 `svs guide list` / `guide <name>` 读取；`guide install` 与 `guide remove` 属于写操作，受 `allow_writes` 限制。

@@ -51,6 +51,7 @@ export function createMockSynth() {
         quota: {
           unit: 'credit', unlimited: true, window: null, credits: null,
           resetHour: null, resetUtcOffsetMinutes: null, usedCredits: 0, remainingCredits: null,
+          grantCredits: 0, grantExpiresAt: null,
         },
         usage: { calls: 0, ok: 0, failed: 0, cancelled: 0, credits: 0, taskSec: 0, audioMs: 0, gpuMs: 0 },
       }

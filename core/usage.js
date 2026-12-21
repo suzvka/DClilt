@@ -52,6 +52,9 @@ export function projectUsage(providerId, payload) {
     if (Number.isInteger(quota.resetHour)) result.resetHour = quota.resetHour
     if (Number.isInteger(quota.resetUtcOffsetMinutes)) result.resetUtcOffsetMinutes = quota.resetUtcOffsetMinutes
   }
+  // 兑换码授予的额外额度（独立余额，与套餐窗口额度叠加）
+  if (Number.isFinite(quota.grantCredits)) result.grantCredits = quota.grantCredits
+  if (typeof quota.grantExpiresAt === 'string' && quota.grantExpiresAt !== '') result.grantExpiresAt = quota.grantExpiresAt
   if (typeof period.start === 'string') result.periodStart = period.start
   if (typeof period.end === 'string') result.periodEnd = period.end
   return result
@@ -69,11 +72,14 @@ export function renderUsage(value) {
     : `quota: ${value.window ?? 'period'} ${amount(value.credits)} ${value.unit}`
       + (value.resetHour === undefined ? '' : `, resets ${clock(value.resetHour, value.resetUtcOffsetMinutes)}`)
   const remaining = value.unlimited ? 'remaining: unlimited' : `remaining: ${amount(value.remainingCredits)} ${value.unit}`
+  const grant = typeof value.grantCredits === 'number' && value.grantCredits > 0
+    ? ` · grant: ${amount(value.grantCredits)} ${value.unit} (${value.grantExpiresAt === undefined ? 'never expires' : `expires ${value.grantExpiresAt}`})`
+    : ''
   const window = value.periodStart === undefined ? [] : [`window: ${value.periodStart}${value.periodEnd === undefined ? '' : ` → ${value.periodEnd}`}`]
   return [
     heading,
     limit,
-    `used: ${amount(value.usedCredits)} ${value.unit} · ${remaining}`,
+    `used: ${amount(value.usedCredits)} ${value.unit} · ${remaining}${grant}`,
     ...window,
     `this window: ${value.calls} call${value.calls === 1 ? '' : 's'} (${value.ok} ok, ${value.failed} failed) · ${minutes(value.audioSeconds)} audio · ${minutes(value.gpuSeconds)} gpu`,
   ].join('\n')
