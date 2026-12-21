@@ -368,6 +368,12 @@ not a `jobId`. See [installation, configuration and caveats](adapters/astrbot/RE
 └── media/<sha>.<ext>      audio the service returned inline
 ```
 
+Bundled example songs ship in the package's `examples/<name>/` folder: `song.json` is one stored
+record (canonical `score` + `breaks` + host metadata) and `source.mid` the original score bytes it
+names. A fresh data directory — no `library.json` yet — is seeded from them once on adapter/CLI
+start, so an installation opens with 《小星星》 (42 notes, 6 lines) already in its library. An
+existing library is never reseeded, so editing or deleting the example sticks.
+
 A song is a document. Its musical content lives in a canonical `score` — a neutral `ScoreDoc` from
 [`@yungui/omni-score`](https://www.npmjs.com/package/@yungui/omni-score):
 `{ version: 1, name, tempo, ticksPerBeat, notes: [{ id, start, length, midi, lyric, pinyin, groupId, phonemes? }] }`.

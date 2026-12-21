@@ -178,6 +178,17 @@ async def check(folder, port):
     def cli(*args):
         return json.loads(subprocess.check_output(['node', folder / 'vendor/bin/svs.mjs', '--data-dir', home, *args]))
 
+    seeded = cli('seed', '--json')
+    assert seeded['seeded'] == ['sq_2394ea7933'], seeded
+
+    # Plugin load seeds a fresh library before any tool call runs.
+    plugin_home = folder / 'plugin seeded'
+    seeded_bot = load(folder)(host({}), {'data_dir': str(plugin_home), 'wait_ms': 5000})
+    await seeded_bot.terminate()
+    listed = json.loads(subprocess.check_output([
+        'node', folder / 'vendor/bin/svs.mjs', '--data-dir', plugin_home, 'song', 'list', '--json']))
+    assert [entry['title'] for entry in listed['songs']] == ['小星星'], listed
+
     midi = folder / 'fixture.mid'
     midi.write_bytes(bytes.fromhex('4d546864000000060000000101e04d54726b0000001600903c608360803c0000903e608360803e0000ff2f00'))
     fixture = cli('import', 'analyze', str(midi), '--json')
@@ -300,7 +311,10 @@ async def check(folder, port):
         assert caps['importers'][0]['id'] == 'midi'
 
         songs = await rpc(web, 'songs')
-        assert [entry['id'] for entry in songs['songs']] == [song], songs
+        assert {entry['id'] for entry in songs['songs']} == {song, seeded['seeded'][0]}, songs
+        example = await rpc(web, 'song', id=seeded['seeded'][0])
+        assert example['song']['title'] == '小星星', example
+        assert len(example['song']['notes']) == 42 and len(example['song']['lines']) == 6, example
         full = await rpc(web, 'song', id=song)
         assert len(full['song']['notes']) == 2 and full['song']['updatedAt'], full
 
@@ -453,10 +467,12 @@ async def main():
     root = Path(__file__).resolve().parents[1]
     with zipfile.ZipFile(root / 'astrbot_plugin_dclilt.zip') as archive:
         names = set(archive.namelist())
-        required = {'main.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'INSTALL.md', 'logo.png',
+        required = {'main.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'INSTALL.md', 'CHANGELOG.md', 'logo.png',
                     'catalog.json', 'skills/compose/SKILL.md', 'vendor/skills/compose/SKILL.md',
                     'vendor/bin/svs.mjs', 'vendor/bin/svs-api.mjs',
-                    'vendor/core/index.js', 'views/library/index.html',
+                    'vendor/core/index.js', 'vendor/core/examples.js',
+                    'vendor/examples/xiaoxingxing/song.json', 'vendor/examples/xiaoxingxing/source.mid',
+                    'views/library/index.html',
                     'views/library/app.js', 'views/library/svs-panel.js',
                     '.astrbot-plugin/i18n/zh-CN.json'}
         assert required <= names, sorted(required - names)

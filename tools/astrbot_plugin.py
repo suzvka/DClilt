@@ -77,6 +77,8 @@ def entries(node='node'):
     built = [entry(name, (PLUGIN / name).read_bytes()) for name in PLUGIN_FILES]
     # The plugin branch is built from this zip and its README links to the install doc.
     built.append(entry('INSTALL.md', (ROOT / 'INSTALL.md').read_bytes()))
+    # The plugin market serves the root CHANGELOG.md of the mirrored plugin repo.
+    built.append(entry('CHANGELOG.md', (ROOT / 'CHANGELOG.md').read_bytes()))
     built.append(entry('catalog.json', catalog(node).encode('utf-8')))
     for path in [*sorted((ROOT / 'bin').glob('*.mjs')), *sorted((ROOT / 'core').rglob('*.js'))]:
         built.append(entry('vendor/' + path.relative_to(ROOT).as_posix(), path.read_bytes()))
@@ -89,6 +91,11 @@ def entries(node='node'):
             data = path.read_bytes()
             built.append(entry(rel, data))
             built.append(entry('vendor/' + rel, data))
+    # Bundled example songs live next to the vendored core so `seedExamples()`
+    # finds them at vendor/examples/ inside the unpacked plugin.
+    for path in sorted((ROOT / 'examples').rglob('*')):
+        if path.is_file():
+            built.append(entry('vendor/' + path.relative_to(ROOT).as_posix(), path.read_bytes()))
     built.append(entry('vendor/package.json', b'{"type":"module","license":"MIT"}'))
     built.extend(dependency_entries())
     for path in sorted((PLUGIN / 'views').rglob('*')):

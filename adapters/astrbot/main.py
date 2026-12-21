@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import json
+import subprocess
 import urllib.request
 import uuid
 from pathlib import Path
@@ -195,6 +196,7 @@ class SingingPlugin(Star):
         self.closed = False
         self.names = set()
         self.seen = set()
+        self._seed_examples()
 
         specs = json.loads((ROOT / 'catalog.json').read_text(encoding='utf-8'))
         tools = []
@@ -235,6 +237,22 @@ class SingingPlugin(Star):
         else:
             logger.info('SVS: plugin Web APIs are unavailable on this AstrBot; the library page is disabled')
         logger.info('SVS ready: %s tools, data %s, writes %s', len(tools), self.home, self.writes)
+
+    def _seed_examples(self):
+        """Install the bundled example songs into a fresh library before tools run.
+
+        `svs` also seeds on first use, but seeding once at plugin load keeps
+        that write ahead of the parallel read-only tool calls that skip the lock.
+        """
+        if (self.home / 'library.json').exists():
+            return
+        try:
+            subprocess.run(
+                [self.node, str(CLI), '--data-dir', str(self.home), 'seed'],
+                capture_output=True, timeout=60, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning('SVS: example seeding skipped (%s)', type(exc).__name__)
 
     @staticmethod
     def _clamp(value, fallback, low, high):

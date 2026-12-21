@@ -158,8 +158,9 @@ export function breathSlots(notes, { first = 1, cuts = [], maxRestBeats = Number
  * A rest then ends its segment when the caller names the note before it in
  * `splitAfter` (the last note of a line) or when it is at least `maxRestBeats`
  * long. A named position with no rest is not a cut: lines whose notes run on
- * are sung as one phrase. A breath asked for at a cut opens the next segment,
- * so it is sung with the phrase it leads into.
+ * are sung as one phrase. A breath asked for at a cut belongs to the next
+ * segment: it follows that segment's lead rest and sits right before its
+ * first note, so it is sung with the phrase it leads into.
  *
  * @param {import('./contracts.js').SongNote[]} notes Notes that already carry their syllables, in any order.
  * @param {object} [options]
@@ -237,17 +238,19 @@ export function compileScore(notes, {
     const cut = cuts.has(number) || gap >= maxRestBeats
 
     if (cut && breaths.has(number)) {
-      // A breath at a cut goes right after the phrase it follows: a service
-      // renders a breath that comes after singing, but a breath that opens a
-      // request is silent. The next phrase must still get a lead of its own:
-      // asked without one, the service starts its first note at the request's
-      // very first sample and squeezes the onset into the note (see timeline.js
-      // and the V10 measurement). So the lead comes out of the gap first and
-      // the breath takes what is left — the lead is what keeps the singing
-      // right, the breath is what can be given up. A breath shorter than
-      // MIN_BREATH_SECONDS would sit in the voicebank's noise floor anyway, and
-      // such a breath was already refused above, so only a rounding difference
-      // between `breathRoom` and this arithmetic can reach the warning here.
+      // At a cut the gap is split into the rest between the phrases, the lead
+      // the next phrase needs and the breath. The next phrase's request opens
+      // with that lead rest and then the breath, so the breath sits right
+      // before the phrase's first note instead of at the end of the phrase
+      // that just ended. The lead stays first: asked without one, the service
+      // starts its first note at the request's very first sample and squeezes
+      // the onset into the note (see timeline.js and the V10 measurement), and
+      // a breath cannot take the lead's place (V11). The breath takes what is
+      // left — the lead is what keeps the singing right, the breath is what
+      // can be given up. A breath shorter than MIN_BREATH_SECONDS would sit in
+      // the voicebank's noise floor anyway, and such a breath was already
+      // refused above, so only a rounding difference between `breathRoom` and
+      // this arithmetic can reach the warning here.
       let leadBeats = round(Math.min(leadBeatsOf, gap))
       let left = round(gap - leadBeats)
       breathBeats = left >= minBreathBeats ? round(Math.min(breathBeatsOf, left)) : 0
@@ -258,12 +261,8 @@ export function compileScore(notes, {
         else leadBeats = round(leadBeats + middleBeats)
         middleBeats = 0
       }
-      if (breathBeats === 0) {
-        warnings.push(`note ${number}: the ${round(gap * secondsPerBeat)} s of silence after it fits neither a breath nor the lead the next phrase needs, so no breath was placed there`)
-      } else {
-        out.push({ midi: note.midi, pitch: note.pitch, dur: breathBeats, syllable: BREATH, role: 'breath' })
-        timing.breaths += 1
-      }
+      // The previous phrase ends at its last sung note: the rest that
+      // separates the phrases belongs to neither of them.
       segments.push({ first: segmentFirst, last: out.length - 1 })
       segmentFirst = out.length
       if (middleBeats >= MIN_REST_BEATS) {
@@ -275,6 +274,12 @@ export function compileScore(notes, {
       if (leadBeats >= MIN_REST_BEATS) {
         out.push({ midi: next.midi, pitch: next.pitch, dur: leadBeats, syllable: REST, role: 'rest' })
         timing.rests += 1
+      }
+      if (breathBeats === 0) {
+        warnings.push(`note ${number}: the ${round(gap * secondsPerBeat)} s of silence after it fits neither a breath nor the lead the next phrase needs, so no breath was placed there`)
+      } else {
+        out.push({ midi: next.midi, pitch: next.pitch, dur: breathBeats, syllable: BREATH, role: 'breath' })
+        timing.breaths += 1
       }
       continue
     }

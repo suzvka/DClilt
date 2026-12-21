@@ -18,6 +18,7 @@
 import { readFileSync } from 'node:fs'
 import { analyze, learn, preview, publicSong } from '../core/ingest.js'
 import { createSvs } from '../core/index.js'
+import { seedExamples } from '../core/examples.js'
 import { editSong } from '../core/editing.js'
 import { songView } from '../core/document.js'
 import { ERROR_CODES, svsError } from '../core/errors.js'
@@ -110,6 +111,7 @@ for (let index = 0; index < argv.length; index++) {
 let svs
 try {
   svs = createSvs(dataDir === undefined ? {} : { dataDir })
+  seedExamples()
   const input = await stdinText()
   let request
   try {

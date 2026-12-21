@@ -58,11 +58,13 @@
     "bin/",
     "core/",
     "skills/",
+    "examples/",
     "web/",
     "adapters/",
     "tools/",
     "README.md",
     "INSTALL.md",
+    "CHANGELOG.md",
     "AGENTS.md"
   ],
   "scripts": {

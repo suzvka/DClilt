@@ -23,7 +23,7 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { createSvs, editSong } from './core/index.js'
+import { createSvs, editSong, seedExamples } from './core/index.js'
 import { songView } from './core/document.js'
 import { clearMedia, getSong, listSongs, mediaPath, mediaUsage, readConfig, removeSong } from './core/library.js'
 import { toDshParameters, toDshSchema } from './dsh-schema.js'
@@ -63,6 +63,7 @@ export function apply(ctx) {
     mediaUrl: (name) => `${publicBase}/svs/media/${name}`,
     effect: (fn) => ctx.effect(fn, 'dclilt registration'),
   })
+  seedExamples()
 
   ctx.provide('svs', svs.service)
   ctx.effect(() => () => svs.dispose(), 'dclilt: core lifetime')

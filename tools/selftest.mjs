@@ -17,6 +17,7 @@
  */
 
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -497,10 +498,11 @@ try {
   })
   await check('puts a breath in the silence a line boundary leaves', () => {
     const request = score.singPayload(song, song.notes, song.lines, { lyrics: lineEntries(), breatheAfter: [8] })
-    // The breath follows the phrase; the rest of the gap is written locally,
-    // and the next phrase keeps a lead of its own.
-    assert.deepEqual(request.notes.slice(8, 11).map((note) => [note.syllable, note.start, note.dur, note.role]), [['AP', 8, 1, 'breath'], ['SP', 9, 0.4, 'rest'], ['SP', 9.4, 0.6, 'rest']])
-    assert.deepEqual(request.segments, [{ first: 0, last: 8 }, { first: 10, last: 14 }])
+    // The next phrase opens with its lead rest and then the breath, so the
+    // breath sits right before the phrase's first note; the rest of the gap is
+    // written locally and the previous phrase ends at its last note.
+    assert.deepEqual(request.notes.slice(8, 12).map((note) => [note.syllable, note.start, note.dur, note.role]), [['SP', 8, 0.4, 'rest'], ['SP', 8.4, 0.6, 'rest'], ['AP', 9, 1, 'breath'], ['la', 10, 1, 'sing']])
+    assert.deepEqual(request.segments, [{ first: 0, last: 7 }, { first: 9, last: 14 }])
     assert.equal(request.timing.breaths, 1)
     assert.equal(request.timing.rests, 2)
     // Nothing moves: 14 beats of music either way.
@@ -550,11 +552,13 @@ try {
   await check('gives the lead the next phrase needs before a breath at a cut', () => {
     // 1 beat of silence at 120 BPM is 0.5 s: the lead (0.3 s) comes out of it
     // first, the breath takes the rest. Giving the breath first would leave the
-    // next phrase without a lead and its first note gets squeezed.
-    const { notes, timing, warnings } = compileScore(line([[0, 1], [1, 1], [2, 1], [4, 1]]), {
+    // next phrase without a lead and its first note gets squeezed; the breath
+    // follows the lead, right before the next phrase's first note.
+    const { notes, segments, timing, warnings } = compileScore(line([[0, 1], [1, 1], [2, 1], [4, 1]]), {
       first: 1, splitAfter: [3], breatheAfter: [3], bpm: 120,
     })
-    assert.deepEqual(shape(notes), ['la:1@0', 'la:1@1', 'la:1@2', 'AP:0.4@3', 'SP:0.6@3.4', 'la:1@4'])
+    assert.deepEqual(shape(notes), ['la:1@0', 'la:1@1', 'la:1@2', 'SP:0.6@3', 'AP:0.4@3.6', 'la:1@4'])
+    assert.deepEqual(segments, [{ first: 0, last: 2 }, { first: 3, last: 5 }])
     assert.deepEqual(timing, { rests: 1, breaths: 1, shortened: 0 })
     assert.deepEqual(warnings, [])
   })
@@ -629,11 +633,11 @@ try {
     assert.throws(() => compileScore(line([[0, 1], [1, 1]]), { breatheAfter: [1] }), /only 0 s of silence follows note 1, but a breath needs 0\.15 s; the notes that can hold a breath are none/)
   })
   await check('folds a leftover sliver of rest into a breath at a cut', () => {
-    // 1.62 beats: the 1-beat breath and the 0.6-beat lead leave 0.02 beats,
-    // which is too short to stand as a rest, so the breath keeps it.
+    // 1.62 beats: the 0.6-beat lead comes first and the 1-beat breath leaves
+    // 0.02 beats, which is too short to stand as a rest, so the breath keeps it.
     const { notes, segments, timing } = compileScore(line([[0, 1], [2.62, 1]]), { splitAfter: [1], breatheAfter: [1], bpm: 120 })
-    assert.deepEqual(shape(notes), ['la:1@0', 'AP:1.02@1', 'SP:0.6@2.02', 'la:1@2.62'])
-    assert.deepEqual(segments, [{ first: 0, last: 1 }, { first: 2, last: 3 }])
+    assert.deepEqual(shape(notes), ['la:1@0', 'SP:0.6@1', 'AP:1.02@1.6', 'la:1@2.62'])
+    assert.deepEqual(segments, [{ first: 0, last: 0 }, { first: 1, last: 3 }])
     assert.deepEqual(timing, { rests: 1, breaths: 1, shortened: 0 })
   })
   await check('refuses a breath after the last note of the music', () => {
@@ -950,15 +954,15 @@ try {
     await assert.rejects(renderTimeline(provider, whole, controller.signal), /the caller left/)
     assert.equal(provider.calls.length, 0)
   })
-  await check('sings a breath right after the phrase it follows', async () => {
+  await check('sings a breath before the first note of the phrase it leads into', async () => {
     const provider = levels()
     const request = score.singPayload(song, song.notes, song.lines, { lyrics: lineEntries(), breatheAfter: [8] })
     const { sampleRate, samples } = decodeWav((await renderTimeline(provider, request)).bytes)
     assert.equal(samples.length, 7600)
-    // The breath closes phrase 1; phrase 2 opens with the lead the compiler gave it.
-    assert.equal(provider.calls[0].notes.at(-1).syllable, 'AP')
-    assert.deepEqual(provider.calls[1].notes.slice(0, 2).map((note) => [note.syllable, note.start, note.dur]), [['SP', 0, 0.6], ['la', 0.6, 1]])
-    assert.deepEqual(levelsAt(samples, sampleRate, [4.2, 4.7, 4.9, 7.2]), [0.1, 0.1, 0, 0.2])
+    // The breath belongs to phrase 2, right after its lead rest and before its first note.
+    assert.equal(provider.calls[0].notes.at(-1).syllable, 'la')
+    assert.deepEqual(provider.calls[1].notes.slice(0, 3).map((note) => [note.syllable, note.start, note.dur]), [['SP', 0, 0.6], ['AP', 0.6, 1], ['la', 1.6, 1]])
+    assert.deepEqual(levelsAt(samples, sampleRate, [4.2, 4.4, 4.7, 7.2]), [0.1, 0, 0.2, 0.2])
   })
   await check('sends at most the configured number of phrases at once', async () => {
     const request = { ...compileScore(line([[0, 1], [2, 1], [4, 1], [6, 1]]), { splitAfter: [1, 2, 3], bpm: 120 }), bpm: 120, meter: [4, 4] }
@@ -2716,6 +2720,38 @@ try {
     }
     await run('guide remove remote-skill')
     assert.deepEqual(JSON.parse(await run('guide list --json')).guides.map((guide) => guide.name), ['compose'])
+  })
+
+  console.log('\nseed examples')
+  const freshLibrary = join(tempHome, 'seed-fresh')
+  const cli = (...args) => {
+    const done = spawnSync(process.execPath, [join(root, 'bin', 'svs.mjs'), '--data-dir', freshLibrary, ...args], { encoding: 'utf8' })
+    assert.equal(done.status, 0, done.stderr || done.stdout)
+    return done.stdout
+  }
+  await check('the first start seeds the bundled 小星星 into a fresh library', () => {
+    assert.deepEqual(JSON.parse(cli('seed')), { seeded: ['sq_2394ea7933'] })
+    const raw = JSON.parse(readFileSync(join(freshLibrary, 'library.json'), 'utf8'))
+    assert.equal(raw.version, 6)
+    assert.equal(raw.songs.length, 1)
+    const stored = raw.songs[0]
+    assert.equal(stored.title, '小星星')
+    assert.equal(stored.score.tempo, 120)
+    assert.equal(stored.score.ticksPerBeat, 1000)
+    assert.equal(stored.score.notes.length, 42)
+    assert.deepEqual(stored.breaks, [7, 14, 21, 28, 35])
+    assert.equal(stored.durationSec, 24)
+    assert.equal(stored.source.sha256, '4d1b0c0b18bb232515e019ff055e410f932031cac4bfce3aa37b74dbfe5cc4d7')
+    assert.equal(existsSync(join(freshLibrary, 'sources', `${stored.source.sha256}.mid`)), true)
+    const brief = cli('song', 'brief', '小星星')
+    assert.match(brief, /6 lines · 42 notes · 24\.0s · bpm 120 · 4\/4/)
+    assert.match(brief, /sing: range "p1\.\.p6"/)
+  })
+  await check('an existing library is never reseeded', () => {
+    assert.deepEqual(JSON.parse(cli('seed')), { seeded: [] })
+    cli('song', 'delete', '小星星', '--yes', '--json')
+    assert.deepEqual(JSON.parse(cli('seed')), { seeded: [] })
+    assert.deepEqual(JSON.parse(readFileSync(join(freshLibrary, 'library.json'), 'utf8')).songs, [])
   })
 
   console.log(failures === 0 ? '\nall checks passed\n' : `\n${failures} check(s) failed\n`)

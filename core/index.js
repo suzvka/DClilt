@@ -25,6 +25,7 @@ import { createTools, dispatch } from './tools.js'
 export { applyEdit, editSong } from './editing.js'
 export { publicConfig, saveSettings } from './settings.js'
 export { listSkills, readSkill } from './skills.js'
+export { seedExamples } from './examples.js'
 export { ERROR_CODES, svsError } from './errors.js'
 
 /**
