@@ -123,7 +123,7 @@ const transport = {
     return {
       importers: [{ id: 'midi', label: 'MIDI', extensions: ['.mid'] }],
       operations: [],
-      synths: [{ id: 'dcsynth', label: 'DCSVS协议', selected: true }],
+      synths: [{ id: 'dcsynth', label: 'DCSVS', selected: true }],
       songEditor: { syllableEdits: true, annotations: true },
     }
   },
@@ -211,7 +211,8 @@ const click = (element) => {
   assert.ok(element, 'button exists')
   element.click()
 }
-const field = (index) => root.querySelector(`.note-cell input[aria-label^="音符 ${index}（"]`)
+const charButton = (index) => root.querySelector(`.phrase-strip button[aria-label*="音符 ${index}，"]`)
+const charInput = (index) => root.querySelector(`.phrase-strip input[aria-label^="音符 ${index}（"]`)
 const type = (element, value) => {
   const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
   setter.call(element, value)
@@ -234,10 +235,64 @@ try {
   assert.equal(toolbar.compareDocumentPosition(firstLine) & Node.DOCUMENT_POSITION_FOLLOWING, Node.DOCUMENT_POSITION_FOLLOWING,
     'toolbar comes before the first lyric line')
   assert.equal(root.querySelectorAll('.line-choice').length, 2)
-  assert.equal(root.querySelectorAll('.note-cell').length, 4)
-  assert.equal(field(1).value, '晚')
+  assert.equal(root.querySelector('.phrase-lyrics'), null, '"修改歌词" section is removed')
+  assert.equal(root.querySelectorAll('.note-cell').length, 0, 'note grid is removed')
+  assert.equal(root.querySelectorAll('.phrase-strip button').length, 4)
+  assert.equal(charButton(1).textContent, '晚')
+  assert.equal(charButton(1).disabled, false, 'first note in phrase is clickable for inline edit')
+  const phraseRow = root.querySelector('.phrase-row')
+  assert.ok(phraseRow, 'phrase row wraps strip and line fill button')
+  assert.equal(phraseRow.lastElementChild.textContent, '整行填词', 'line fill button sits on the right of the lyric row')
   assert.equal(root.querySelector('input[aria-label="注释 an_demo0001 内容"]').value, '轻声')
   assert.equal(root.querySelector('.annotation-row select'), null, 'annotation kind dropdown removed')
+
+  // Clicking the expanded line label collapses it; clicking again expands it.
+  click(root.querySelectorAll('.line-choice')[0])
+  await waitFor(() => root.querySelector('#svs-current-phrase') === null, 'active line collapses on second click')
+  assert.equal(root.querySelectorAll('.line-choice[aria-expanded="true"]').length, 0)
+  assert.equal(root.querySelectorAll('.line-choice').length, 2, 'collapsing keeps the line list visible')
+  click(root.querySelectorAll('.line-choice')[0])
+  await waitFor(() => root.querySelector('#svs-current-phrase') !== null, 'collapsed line expands again')
+
+  // Clicking a focused/selected character again edits its single-note lyric inline (including line start).
+  click(charButton(1))
+  assert.equal(charButton(1).getAttribute('aria-pressed'), 'true')
+  assert.equal(button('确认拆分').disabled, true, 'first note cannot split the line')
+  click(charButton(1))
+  const firstInput = await waitFor(() => charInput(1), 'inline edit opens on second click of focused char')
+  assert.equal(firstInput.value, '晚')
+  type(firstInput, '晨')
+  assert.equal([...root.querySelectorAll('.line-preview')][0].textContent, '晨风轻轻')
+  firstInput.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+  await waitFor(() => charButton(1) !== null, 'Escape cancels inline edit')
+  assert.equal(charButton(1).textContent, '晚', 'Escape reverts lyric change')
+  click(charButton(1))
+  const firstInput2 = await waitFor(() => charInput(1), 'inline edit reopens')
+  type(firstInput2, '清')
+  firstInput2.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+  await waitFor(() => charButton(1) !== null, 'Enter commits inline edit')
+  assert.equal(charButton(1).textContent, '清')
+  assert.equal([...root.querySelectorAll('.line-preview')][0].textContent, '清风轻轻')
+
+  // Save remains enabled even when all lines are collapsed.
+  click(root.querySelectorAll('.line-choice')[0])
+  await waitFor(() => root.querySelector('#svs-current-phrase') === null, 'collapse after edit')
+  assert.equal(button('保存修改').disabled, false, 'save stays enabled while all lines are collapsed')
+  click(root.querySelectorAll('.line-choice')[0])
+  await waitFor(() => root.querySelector('#svs-current-phrase') !== null, 're-expand line 1')
+
+  // Line-level batch fill edits only the active phrase.
+  click(button('整行填词'))
+  const lineComposer = await waitFor(() => root.querySelector('.line-composer input'), 'line composer')
+  type(lineComposer, '太短')
+  assert.equal(button('套用到本句').disabled, true, 'mismatched line syllable count disables apply')
+  type(lineComposer, '一二三四')
+  assert.equal(button('套用到本句').disabled, false)
+  assert.equal(button('保存修改').disabled, true, 'a pending line batch blocks saving')
+  click(button('套用到本句'))
+  await waitFor(() => charButton(1)?.textContent === '一', 'line batch applied')
+  assert.deepEqual([1, 2, 3, 4].map((index) => charButton(index).textContent), ['一', '二', '三', '四'])
+  assert.equal([...root.querySelectorAll('.line-preview')][1].textContent, '未填歌词', 'other lines remain untouched')
 
   click(button('添加注释'))
   await waitFor(() => root.querySelectorAll('.annotation-row').length === 2, 'annotation row added')
@@ -251,8 +306,8 @@ try {
   assert.equal(button('套用到全曲').disabled, false)
   assert.equal(button('保存修改').disabled, true, 'a pending batch blocks saving')
   click(button('套用到全曲'))
-  await waitFor(() => field(1).value === '新', 'batch applied')
-  assert.deepEqual([1, 2, 3, 4].map((index) => field(index).value), ['新', '词', '四', '个'])
+  await waitFor(() => charButton(1)?.textContent === '新', 'batch applied')
+  assert.deepEqual([1, 2, 3, 4].map((index) => charButton(index).textContent), ['新', '词', '四', '个'])
   assert.equal([...root.querySelectorAll('.line-preview')][1].textContent, '字再来四')
 
   click(button('按静音自动分句'))
@@ -271,22 +326,30 @@ try {
   click(root.querySelector('[aria-label^="从此拆分，音符 3"]'))
   click(button('确认拆分'))
   await waitFor(() => root.querySelectorAll('.line-choice').length === 3, 'split creates a line')
-  assert.equal(field(3).value, '四')
+  assert.equal(charButton(3).textContent, '四')
   assert.equal(root.querySelector('h4').textContent, '第 2 句')
 
   click(button('合并到上一句'))
   await waitFor(() => root.querySelectorAll('.line-choice').length === 2, 'merge removes the break')
-  assert.equal(field(3).value, '四')
+  assert.equal(charButton(3).textContent, '四')
 
   click(button('撤销上次分句'))
   await waitFor(() => root.querySelectorAll('.line-choice').length === 3, 'undo restores the break')
+  assert.equal(root.querySelector('h4').textContent, '第 2 句', 'undo keeps line 2 expanded')
 
+  click([...root.querySelectorAll('.line-choice')][0])
+  await waitFor(() => root.querySelector('h4').textContent === '第 1 句', 'select line 1')
   click([...root.querySelectorAll('.line-choice')][1])
   await waitFor(() => root.querySelector('h4').textContent === '第 2 句', 'select line 2')
   click(button('句首后移'))
   await waitFor(() => root.querySelectorAll('.line-choice').length === 3, 'shift keeps three lines')
   assert.equal(root.querySelector('h4').textContent, '第 2 句')
-  type(field(4), '啦')
+  click(charButton(4))
+  click(charButton(4))
+  const note4Input = await waitFor(() => charInput(4), 'inline edit note 4')
+  type(note4Input, '啦')
+  note4Input.dispatchEvent(new window.Event('blur'))
+  await waitFor(() => charButton(4)?.textContent === '啦', 'blur commits inline edit')
   assert.equal([...root.querySelectorAll('.line-preview')][1].textContent, '啦')
 
   click(button('保存修改'))
@@ -309,14 +372,14 @@ try {
 
   click(root.querySelector('.open-song'))
   await waitFor(() => root.querySelector('.editor'), 'reopen')
-  assert.equal(field(1).value, '新')
+  assert.equal(charButton(1).textContent, '新')
   assert.match(root.querySelector('.editor-head').textContent, /96 BPM/)
   assert.equal(root.querySelectorAll('.annotation-row').length, 2)
   assert.equal(root.querySelector('.annotation-row select'), null)
   assert.equal(root.querySelector('input[aria-label="注释 an_demo0001 内容"]').value, '轻声')
   click([...root.querySelectorAll('.line-choice')][1])
   await waitFor(() => root.querySelector('h4').textContent === '第 2 句', 'reopen line 2')
-  assert.equal(field(4).value, '啦')
+  assert.equal(charButton(4).textContent, '啦')
   click(button('关闭'))
   await waitFor(() => root.querySelector('.editor') === null, 'close editor')
 
