@@ -1,18 +1,33 @@
-# Publish dsh-dclilt to npm when a v* tag is pushed (or from the Actions tab).
+# Keep the npm package in sync with the release version in
+# adapters/astrbot/metadata.yaml.
 #
-# Auth: repository secret NPM_TOKEN (npm token with publish permission for
-# `dsh-dclilt`). Provenance is requested through GitHub OIDC, so the repository
-# must stay public.
+# Every push to main (and a manual run from the Actions tab):
+#   1. sync package.json's version from metadata.yaml, and commit the bump if needed;
+#   2. run the test suite;
+#   3. publish dsh-dclilt@<version> when that version is not on npm yet.
+#
+# A version bump therefore reaches npm — and the community catalogs that read the
+# npm registry — without a separate release step. Pushes made with GITHUB_TOKEN do
+# not trigger another workflow run, so the bot's version commit cannot loop.
+#
+# Auth: repository secret NPM_TOKEN. Use a Granular Access Token scoped to the
+# `dsh-dclilt` package with read-write access and "Bypass two-factor
+# authentication" enabled (interactive 2FA cannot be answered unattended).
+# Provenance is requested through GitHub OIDC, so the repository must stay public.
 name: Publish npm package
 
 on:
   push:
-    tags: ['v*']
+    branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   id-token: write
+
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
 
 jobs:
   publish:
@@ -28,15 +43,51 @@ jobs:
       - name: Install dependencies
         run: npm install --no-package-lock --no-audit --no-fund
 
-      - name: Check tag matches package version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Sync package.json version
+        id: version
         run: |
-          node -e "const v = require('./package.json').version; const want = 'v' + v; if (process.env.GITHUB_REF_NAME !== want) { console.error('tag ' + process.env.GITHUB_REF_NAME + ' does not match package.json version ' + v); process.exit(1) }"
+          set -euo pipefail
+          node tools/sync-version.mjs
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Test
         run: node tools/selftest.mjs
 
-      - name: Publish
-        run: npm publish --provenance --access public
+      - name: Commit version sync
+        if: github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- package.json; then
+            echo "package.json is already in sync"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add package.json
+          git commit -m "chore(release): sync dsh-dclilt version to ${{ steps.version.outputs.version }}"
+          git push origin HEAD:main
+
+      - name: Check whether the version is already on npm
+        id: published
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          if npm view "dsh-dclilt@$VERSION" version >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "dsh-dclilt@$VERSION is already published"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to npm
+        if: steps.published.outputs.exists != 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::error::NPM_TOKEN secret is not set. Add a granular npm token scoped to dsh-dclilt, or configure npm Trusted Publishing for this workflow."
+            exit 1
+          fi
+          npm publish --provenance --access public

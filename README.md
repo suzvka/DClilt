@@ -254,6 +254,8 @@ is the reference non-HTTP host: it bridges the same component to `bin/svs-api.mj
 
 ## Install and use (DeepSeek Harness)
 
+> 收录声明：本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
+
 The package supports DeepSeek Harness 0.2.x and 0.3.x (`engines.dsh` in `package.json`). On 0.3.x the WebServer
 admits routes through `webserver/authorize` before dispatch and defaults them to authenticated access: the `/svs`
 route declares an explicit auth rule so loopback stays anonymous (the connection's origin fence still applies) while
