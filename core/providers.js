@@ -13,7 +13,7 @@
 import { randomBytes } from 'node:crypto'
 
 export const DCSVS_PROTOCOL = 'dcsvs'
-export const DCSVS_PROTOCOL_LABEL = 'DCSVS协议'
+export const DCSVS_PROTOCOL_LABEL = 'DCSVS'
 export const BUILTIN_PROVIDER_ID = 'dcsynth'
 export const BUILTIN_PROVIDER_NAME = 'DCsynth'
 export const DEFAULT_DCSYNTH_BASE_URL = 'https://dcsynth.coze.site'

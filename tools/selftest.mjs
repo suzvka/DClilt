@@ -783,6 +783,7 @@ try {
       const result = await provider.synthesize({ notes: [{ midi: 72, start: 0, dur: 1, syllable: 'wan' }], lyrics: 'wan', bpm: 120, meter: [4, 4] }, new AbortController().signal)
       assert.equal(sent.url, 'https://example.test/v1/diffsinger/synth')
       assert.equal(sent.authorization, 'Bearer test-token')
+      assert.equal(sent.body.audioFormat, 'wav')
       assert.deepEqual(sent.body.notes, [{ lyric: 'wan', midi: 72, duration: 0.5 }])
       assert.equal(sent.body.speaker, 'voice-a')
       assert.equal(result.format, 'wav')
@@ -792,6 +793,30 @@ try {
       globalThis.fetch = originalFetch
       if (previous === undefined) delete process.env.TEST_DCSYNTH_TOKEN
       else process.env.TEST_DCSYNTH_TOKEN = previous
+    }
+  })
+  await check('DCsynth accepts compact base64 WAV payload and rejects malformed WAV', async () => {
+    const previous = process.env.TEST_DCSYNTH_TOKEN_WAV
+    process.env.TEST_DCSYNTH_TOKEN_WAV = 'test-token'
+    const originalFetch = globalThis.fetch
+    const wavBytes = encodeWav([0, 0.5, -0.5, 0.25], 8000)
+    const wavBase64 = Buffer.from(wavBytes).toString('base64')
+    let reply = { type: 'result', audio: { sampleRate: 8000, channels: 1, format: 'wav', data: wavBase64 } }
+    globalThis.fetch = async () => new Response(`${JSON.stringify({ type: 'progress', status: 'executing' })}\n${JSON.stringify(reply)}\n`, { headers: { 'content-type': 'application/x-ndjson' } })
+    try {
+      const provider = createDcsynthSynth(() => ({ dcsynthBaseUrl: 'https://example.test', dcsynthSinger: 'bank-id', synthKeyEnv: 'TEST_DCSYNTH_TOKEN_WAV' }))
+      const result = await provider.synthesize({ notes: [{ midi: 72, start: 0, dur: 1, syllable: 'wan' }], lyrics: 'wan', bpm: 120, meter: [4, 4] }, new AbortController().signal)
+      assert.equal(result.format, 'wav')
+      assert.deepEqual(Array.from(result.bytes), Array.from(wavBytes))
+      reply = { type: 'result', audio: { sampleRate: 8000, channels: 1, format: 'wav', data: Buffer.from('not-a-wav').toString('base64') } }
+      await assert.rejects(
+        provider.synthesize({ notes: [{ midi: 72, start: 0, dur: 1, syllable: 'wan' }], lyrics: 'wan', bpm: 120, meter: [4, 4] }, new AbortController().signal),
+        /无效的 WAV/,
+      )
+    } finally {
+      globalThis.fetch = originalFetch
+      if (previous === undefined) delete process.env.TEST_DCSYNTH_TOKEN_WAV
+      else process.env.TEST_DCSYNTH_TOKEN_WAV = previous
     }
   })
   await check('DCsynth forwards the explicit lyric language and omits it when unset', async () => {

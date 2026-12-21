@@ -1,7 +1,7 @@
 /** DCsynth v1 minimal score synthesis provider (synth + account usage). */
 
 import { assertSequential } from '../compile.js'
-import { encodeWav } from '../wav.js'
+import { decodeWav, encodeWav } from '../wav.js'
 import { activeConnection, DEFAULT_DCSYNTH_BASE_URL } from '../providers.js'
 
 export { encodeWav } from '../wav.js'
@@ -75,7 +75,7 @@ function prepareRequest(readConfig, request) {
 export function createDcsynthSynth(readConfig) {
   return {
     id: 'dcsynth',
-    label: 'DCSVS协议',
+    label: 'DCSVS',
     capabilities() {
       const connection = activeConnection(readConfig())
       return {
@@ -98,6 +98,7 @@ export function createDcsynthSynth(readConfig) {
       const payload = {
         version: 1,
         singer,
+        audioFormat: 'wav',
         ...(connection.speaker ? { speaker: connection.speaker } : {}),
         ...(language === '' ? {} : { language }),
         notes: request.notes.map((note) => ({
@@ -139,10 +140,28 @@ export function createDcsynthSynth(readConfig) {
         throw new Error(`DCsynth 合成失败${problem.code ? ` (${problem.code})` : ''}：${problem.message ?? problem.detail ?? '未知错误'}`)
       }
       const audio = result?.audio
-      if (!audio || !Number.isInteger(audio.sampleRate) || audio.sampleRate <= 0 || !Array.isArray(audio.samples) || audio.samples.length === 0) {
-        throw new Error('DCsynth 响应缺少有效的 result.audio PCM 样本。')
+      if (!audio || !Number.isInteger(audio.sampleRate) || audio.sampleRate <= 0) {
+        throw new Error('DCsynth 响应缺少有效的 result.audio 音频载荷。')
       }
       if (audio.channels !== 1) throw new Error(`DCsynth 返回 ${audio.channels} 声道；当前 provider 只支持单声道 PCM。`)
+      if (audio.format === 'wav') {
+        if (typeof audio.data !== 'string' || audio.data.length === 0) {
+          throw new Error('DCsynth 返回了空的 WAV 音频数据。')
+        }
+        const raw = Buffer.from(audio.data, 'base64')
+        const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+        let decoded
+        try {
+          decoded = decodeWav(bytes)
+        } catch (error) {
+          throw new Error(`DCsynth 返回了无效的 WAV 音频数据：${error instanceof Error ? error.message : String(error)}`)
+        }
+        if (decoded.samples.length === 0) throw new Error('DCsynth 返回了空的 WAV 波形。')
+        return { bytes, format: 'wav', seconds: round(decoded.samples.length / decoded.sampleRate * 10) / 10 }
+      }
+      if (!Array.isArray(audio.samples) || audio.samples.length === 0) {
+        throw new Error('DCsynth 响应缺少有效的 result.audio PCM 样本。')
+      }
       const samples = audio.samples
       for (let i = 0; i < samples.length; i++) {
         if (typeof samples[i] !== 'number' || !Number.isFinite(samples[i])) throw new Error(`DCsynth 返回了无效 PCM 样本（索引 ${i}）。`)
