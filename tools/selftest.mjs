@@ -1394,9 +1394,9 @@ try {
   apply(ctx)
   const published = provided.get('svs')
   const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]))
-  await check('provides ctx.svs and registers six tools', () => {
+  await check('provides ctx.svs and registers five tools', () => {
     assert.ok(published instanceof SvsService)
-    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['svs', 'svs_audio', 'svs_compose', 'svs_edit', 'svs_sing', 'svs_usage'])
+    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['svs', 'svs_compose', 'svs_edit', 'svs_sing', 'svs_usage'])
   })
   await check('registers the /svs route', () => {
     assert.equal(routes.length, 1)
@@ -1619,12 +1619,16 @@ try {
     assert.equal(value.variantId, 'v2')
     assert.equal(library.getSong(song.id).variants.length, 2)
   })
+  const fetchAudio = async (jobId, mode) => {
+    const modeFlag = mode === undefined ? '' : ` --mode ${mode}`
+    return JSON.parse(await run(`audio ${jobId}${modeFlag} --json`))
+  }
   const settleAudio = async (submitted) => {
     if (submitted.status === 'ready' || submitted.status === 'failed') return submitted
     assert.equal(submitted.status, 'pending')
     assert.match(submitted.jobId, /^j_[a-z0-9]+_[0-9a-f]{8}$/)
     for (let i = 0; i < 100; i++) {
-      const value = await byName.svs_audio.execute({ jobId: submitted.jobId }, {})
+      const value = await fetchAudio(submitted.jobId)
       if (value.status !== 'pending') return value
       await new Promise((resolve) => setTimeout(resolve, 10))
     }
@@ -1869,11 +1873,15 @@ try {
     assert.ok(JSON.stringify(steers[0]).includes(pendingJobId))
     assert.equal(typeof steers[0].id, 'string')
   })
-  await check('svs_audio collects the audio by jobId', async () => {
-    const value = await byName.svs_audio.execute({ jobId: pendingJobId }, {})
+  await check('svs audio collects the audio by jobId', async () => {
+    const value = await fetchAudio(pendingJobId)
     assert.equal(value.status, 'ready')
     assert.equal(value.jobId, pendingJobId)
     assert.equal(value.url, 'https://example.test/gated.mp3')
+    const text = await run(`audio ${pendingJobId}`)
+    assert.match(text, /Cached audio/)
+    assert.ok(text.includes(pendingJobId))
+    assert.ok(text.includes('https://example.test/gated.mp3'))
   })
   await check('a settled render is reused instead of rendered again', async () => {
     const value = await byName.svs_sing.execute({ songId: song.id, lines: lineEntries(), language: 'zh' }, { signal: openSignal() })
@@ -1896,12 +1904,12 @@ try {
     assert.notEqual(value.jobId, pendingJobId)
     openGate()
   })
-  await check('svs_audio reports missing for an unknown job id', async () => {
-    const value = await byName.svs_audio.execute({ jobId: 'j_missing_00000000' }, {})
+  await check('svs audio reports missing for an unknown job id', async () => {
+    const value = await fetchAudio('j_missing_00000000')
     assert.equal(value.status, 'missing')
     assert.match(value.error, /未在缓存中找到/)
   })
-  await check('a provider failure wakes the dsh agent and surfaces via svs_audio', async () => {
+  await check('a provider failure wakes the dsh agent and surfaces via svs audio', async () => {
     library.writeConfig({ synthProvider: 'broken' })
     /** @type {any[]} */ const steers = []
     const submitted = await byName.svs_sing.execute({ songId: song.id, lines: lineEntries(), language: 'zh' }, {
@@ -1912,7 +1920,7 @@ try {
     await settleWithin(() => steers.length > 0, 'the failure steer')
     assert.match(JSON.stringify(steers[0]), /synth exploded/)
     assert.ok(JSON.stringify(steers[0]).includes(submitted.jobId))
-    const fetched = await byName.svs_audio.execute({ jobId: submitted.jobId }, {})
+    const fetched = await fetchAudio(submitted.jobId)
     assert.equal(fetched.status, 'failed')
     assert.match(fetched.error, /synth exploded/)
   })
@@ -2044,11 +2052,12 @@ try {
     assert.equal(announced[0].jobId, value.jobId)
     assert.equal(announced[0].url, 'https://example.test/gated.mp3')
   })
-  await check('svs_audio finds cached audio on disk across a fresh core instance', async () => {
+  await check('svs audio finds cached audio on disk across a fresh core instance', async () => {
     const saved = library.putMedia(new Uint8Array([82, 73, 70, 70, 1, 2, 3, 4]), 'wav', 'j_disk_12345678')
     const fresh = createSvs({ dataDir: join(tempHome, 'svs'), mediaUrl: (name) => `http://127.0.0.1:3080/svs/media/${name}` })
     try {
-      const found = await fresh.invoke('svs_audio', { jobId: 'j_disk_12345678', mode: 'file' })
+      const { output } = await fresh.invoke('svs', { command: 'audio j_disk_12345678 --mode file --json' })
+      const found = JSON.parse(output)
       assert.equal(found.status, 'ready')
       assert.equal(found.jobId, 'j_disk_12345678')
       assert.equal(found.mode, 'file')

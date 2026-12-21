@@ -217,7 +217,7 @@ async def check(folder, port):
     cli('config', 'set', 'synthKeyEnv', 'SVS_EMPTY_TEST_ENV')
     cli('config', 'set', 'synthUrl', f'http://127.0.0.1:{port}/')
 
-    # 4.30 layout: read-only by default, async svs_sing + svs_audio delivery tool.
+    # 4.30 layout: read-only by default, async svs_sing + `svs` CLI `audio` subcommand.
     tools = {}
     wakeups = []
     service = host(tools)
@@ -228,25 +228,25 @@ async def check(folder, port):
     event = SimpleNamespace(unified_msg_origin='test:group:42', role='admin')
     ctx = SimpleNamespace(context=SimpleNamespace(event=event, agent_session=session_ref))
     sing = tools['svs_sing']
-    audio = tools['svs_audio']
-    assert set(tools) == {'svs', 'svs_sing', 'svs_audio', 'svs_usage'}, tools
+    svs_cli = tools['svs']
+    assert set(tools) == {'svs', 'svs_sing', 'svs_usage'}, tools
     assert 'jobId' not in sing.parameters['properties']
     assert 'lines' in sing.parameters['properties'], sing.parameters
     assert sing.parameters['required'] == ['songId', 'lines', 'language']
-    assert 'jobId' in audio.parameters['properties'] and 'mode' in audio.parameters['properties']
-    assert sing.execution_timeout == 60 and tools['svs'].execution_timeout == 60
-    assert song in await tools['svs'].call(ctx, command='song list')
-    assert 'sing: range' in await tools['svs'].call(ctx, command=f'song brief {song}')
-    assert await tools['svs'].call(ctx, command=f'annotations show {song}')  # a read, not a write
-    assert await tools['svs'].call(ctx, command='guide compose')
-    assert 'compose' in await tools['svs'].call(ctx, command='guide list')
-    assert 'Read-only' in await tools['svs'].call(ctx, command='guide remove compose')
-    assert 'Read-only' in await tools['svs'].call(ctx, command='guide install "C:/tmp/nowhere"')
-    assert 'Read-only' in await tools['svs'].call(ctx, command=f'song delete {song} --yes')
+    assert sing.execution_timeout == 60 and svs_cli.execution_timeout == 60
+    assert song in await svs_cli.call(ctx, command='song list')
+    assert 'sing: range' in await svs_cli.call(ctx, command=f'song brief {song}')
+    assert await svs_cli.call(ctx, command=f'annotations show {song}')  # a read, not a write
+    assert await svs_cli.call(ctx, command='guide compose')
+    assert 'compose' in await svs_cli.call(ctx, command='guide list')
+    assert 'Read-only' in await svs_cli.call(ctx, command='guide remove compose')
+    assert 'Read-only' in await svs_cli.call(ctx, command='guide install "C:/tmp/nowhere"')
+    assert 'Read-only' in await svs_cli.call(ctx, command=f'song delete {song} --yes')
     # Reads skip the lock, writes keep it.
     is_read = type(bot).__init__.__globals__['_is_read_command']
     assert is_read(f'song brief {song}')
     assert is_read('annotations show sq_1')
+    assert is_read('audio j_12345678 --mode file')
     assert is_read('guide compose')
     assert is_read('guide list')
     assert not is_read('guide install "C:/tmp/nowhere"')
@@ -266,7 +266,7 @@ async def check(folder, port):
     assert match is not None, submitted
     job_id = match.group(1)
     assert service.send_message.await_count == 0
-    assert '仍在后台合成中' in await audio.call(ctx, jobId=job_id)
+    assert '仍在后台合成中' in await svs_cli.call(ctx, command=f'audio {job_id}')
 
     # Background render settles, caches media/<jobId>.wav, and wakes main agent.
     for _ in range(100):
@@ -284,11 +284,11 @@ async def check(folder, port):
     assert woke_kwargs['agent_session'] is session_ref
     assert woke_kwargs['stop_signal'] is not None
     woke_prompt = woke_kwargs['user_prompt']
-    assert job_id in woke_prompt and 'svs_audio' in woke_prompt and '第 1 行' in woke_prompt, woke_prompt
+    assert job_id in woke_prompt and f'audio {job_id}' in woke_prompt and '第 1 行' in woke_prompt, woke_prompt
     assert service.send_message.await_count == 0, 'delivery must be decided by the woken model'
 
     # Woken model sends voice first, then sends file on later user request.
-    sent_voice = await audio.call(ctx, jobId=job_id, mode='voice')
+    sent_voice = await svs_cli.call(ctx, command=f'audio {job_id} --mode voice')
     assert '已以语音形式发送' in sent_voice and job_id in sent_voice, sent_voice
     assert service.send_message.await_count == 1
     destination, chain = service.send_message.await_args.args
@@ -301,30 +301,32 @@ async def check(folder, port):
     fresh_tools = {}
     fresh_service = host(fresh_tools)
     fresh = load(folder)(fresh_service, {'data_dir': str(home), 'wait_ms': 5000})
-    sent_file = await fresh_tools['svs_audio'].call(ctx, jobId=job_id, mode='file')
+    sent_file = await fresh_tools['svs'].call(ctx, command=f'audio {job_id} --mode=file')
     assert '已以音频文件形式发送' in sent_file and job_id in sent_file, sent_file
     assert fresh_service.send_message.await_count == 1
     _, file_chain = fresh_service.send_message.await_args.args
     assert isinstance(file_chain.chain[0], File)
     assert file_chain.chain[0].name == f'{job_id}.wav'
     assert Path(file_chain.chain[0].file).read_bytes() == b'RIFF1234WAVE'
-    assert '未在缓存中找到' in await fresh_tools['svs_audio'].call(ctx, jobId='j_missing_00000000')
+    assert '未在缓存中找到' in await fresh_tools['svs'].call(ctx, command='audio j_missing_00000000')
+    assert '需要 jobId' in await fresh_tools['svs'].call(ctx, command='audio')
+    assert '只支持' in await fresh_tools['svs'].call(ctx, command=f'audio {job_id} --mode bogus')
     await fresh.terminate()
 
     # Delivery permission and platform refusal are reported without raising.
     ctx.context.send_to_user = False
     assert '禁止发送音频' in await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh')
-    assert '禁止发送音频' in await audio.call(ctx, jobId=job_id, mode='file')
+    assert '禁止发送音频' in await svs_cli.call(ctx, command=f'audio {job_id} --mode file')
     ctx.context.send_to_user = True
     service.send_message = AsyncMock(return_value=False)
-    assert '未接受发送' in await audio.call(ctx, jobId=job_id, mode='file')
+    assert '未接受发送' in await svs_cli.call(ctx, command=f'audio {job_id} --mode file')
 
     # Files outside <data_dir>/media are refused even if the router reports them.
     outside = folder / 'outside.wav'
     outside.write_bytes(b'RIFF0000WAVE')
     guarded = load(folder)(host({}), {'data_dir': str(home), 'wait_ms': 5000})
-    guarded.run = AsyncMock(return_value={'status': 'ready', 'jobId': 'j_evil_12345678', 'file': str(outside)})
-    assert '无效的音频路径' in await guarded.invoke('svs_audio', {'jobId': 'j_evil_12345678', 'mode': 'file'}, ctx.context)
+    guarded.run = AsyncMock(return_value={'output': json.dumps({'status': 'ready', 'jobId': 'j_evil_12345678', 'file': str(outside)})})
+    assert '无效的音频路径' in await guarded.invoke('svs', {'command': 'audio j_evil_12345678 --mode file'}, ctx.context)
     await guarded.terminate()
 
     # A render that misses the deadline wakes the agent with failure, and the child is gone.
@@ -339,22 +341,22 @@ async def check(folder, port):
         await asyncio.sleep(0.02)
     assert len(wakeups) == 1
     assert '合成失败' in wakeups[0][1]['user_prompt'] and 'timed out' in wakeups[0][1]['user_prompt'], wakeups[0][1]
-    assert '合成失败' in await audio.call(ctx, jobId=timed_id)
+    assert '合成失败' in await svs_cli.call(ctx, command=f'audio {timed_id}')
     assert not bot.active
     await bot.terminate()
 
-    # The 4.29 import fallback waits inline and still lets the model deliver via svs_audio.
+    # The 4.29 import fallback waits inline and still lets the model deliver via `svs audio`.
     old_tools = {}
     old_service = host(old_tools)
     old = load(folder, legacy=True)(old_service, {'data_dir': str(home), 'wait_ms': 5000})
     assert [r.route for r in old_service.routes] == [
         f'/{PLUGIN_NAME}/rpc', f'/{PLUGIN_NAME}/analyze'], old_service.routes
-    assert set(old_tools) == {'svs', 'svs_sing', 'svs_audio', 'svs_usage'}
+    assert set(old_tools) == {'svs', 'svs_sing', 'svs_usage'}
     old_res = await old_tools['svs_sing'].call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh')
-    assert '合成完成' in old_res and 'svs_audio' in old_res, old_res
+    assert '合成完成' in old_res and 'audio ' in old_res, old_res
     assert old_service.send_message.await_count == 0
     old_id = re.search(r'jobId:\s*(j_[a-z0-9]+_[0-9a-f]{8})', old_res).group(1)
-    assert '已以音频文件形式发送' in await old_tools['svs_audio'].call(ctx, jobId=old_id, mode='file')
+    assert '已以音频文件形式发送' in await old_tools['svs'].call(ctx, command=f'audio {old_id} --mode file')
     assert old_service.send_message.await_count == 1
     await old.terminate()
     default_tools = {}
@@ -365,7 +367,7 @@ async def check(folder, port):
     # allow_writes adds the edit and compose tools and unlocks the library.
     write_tools = {}
     writer = load(folder)(host(write_tools), {'data_dir': str(home), 'allow_writes': True, 'wait_ms': 5000})
-    assert set(write_tools) == {'svs', 'svs_audio', 'svs_compose', 'svs_edit', 'svs_sing', 'svs_usage'}, write_tools
+    assert set(write_tools) == {'svs', 'svs_compose', 'svs_edit', 'svs_sing', 'svs_usage'}, write_tools
     edit = await write_tools['svs_edit'].call(ctx, songId=song, ops=[{'kind': 'transpose', 'range': 'p1', 'semitones': 1}])
     assert json.loads(edit)['variantId'] == 'v1', edit
     composed = json.loads(await write_tools['svs_compose'].call(
@@ -572,7 +574,7 @@ async def main():
         allowed = {'string', 'text', 'int', 'float', 'bool', 'list', 'file', 'object', 'template_list', 'dict'}
         assert all(item['type'] in allowed and item.get('description') for item in schema.values()), schema
         catalog = json.loads(archive.read('catalog.json'))
-        assert [tool['name'] for tool in catalog] == ['svs', 'svs_edit', 'svs_sing', 'svs_audio', 'svs_compose', 'svs_usage'], catalog
+        assert [tool['name'] for tool in catalog] == ['svs', 'svs_edit', 'svs_sing', 'svs_compose', 'svs_usage'], catalog
         assert all({'name', 'description', 'parameters'} <= set(tool) for tool in catalog)
         panel = archive.read('views/library/svs-panel.js').decode('utf-8')
         assert "customElements.define('svs-panel'" in panel

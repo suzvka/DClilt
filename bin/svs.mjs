@@ -4,7 +4,7 @@ import { resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { createSvs } from '../core/index.js'
 import { seedExamples } from '../core/examples.js'
-import { runArgv, parseTokens, tokenize } from '../core/cli.js'
+import { runArgv, parseTokens, tokenize, lookupAudio } from '../core/cli.js'
 import { DEFAULT_CONFIG, readConfig, svsHome } from '../core/library.js'
 import { publicConfig, saveSettings } from '../core/settings.js'
 
@@ -39,18 +39,16 @@ async function execute(svs, [verb, ...args]) {
   if (verb === 'config') return config(args.filter(x => x !== '--json'))
   const { values: opt, positionals: [id, ...extra] } = parseArgs({ args, allowPositionals: true, options: {
     'read-only': { type: 'boolean' }, json: { type: 'boolean' }, async: { type: 'boolean' },
-    ...Object.fromEntries('range voice variant wait ops name args syllables language job-id mode'.split(' ').map(k => [k, { type: 'string' }]))
+    ...Object.fromEntries('range voice variant wait ops name args syllables language job-id'.split(' ').map(k => [k, { type: 'string' }]))
   } })
   if (!id || extra.length) throw Error('Expected one song id or tool name')
   const tool = verb === 'tool' ? id : 'svs_' + verb
   const input = verb === 'tool' ? JSON.parse(opt.args ?? await stdin()) : verb === 'edit'
     ? { songId: id, ops: JSON.parse(opt.ops ?? await stdin()), name: opt.name }
-    : verb === 'audio'
-      ? { jobId: id, ...(opt.mode ? { mode: opt.mode } : {}) }
-      : { songId: id, variantId: opt.variant, range: opt.range, voice: opt.voice, language: opt.language, syllables: opt.syllables }
-  if (opt['read-only'] && tool !== 'svs_sing' && tool !== 'svs_audio' && tool !== 'svs_usage') {
+    : { songId: id, variantId: opt.variant, range: opt.range, voice: opt.voice, language: opt.language, syllables: opt.syllables }
+  if (opt['read-only'] && tool !== 'svs_sing' && tool !== 'svs_usage') {
     const [group, action] = parseTokens(tokenize(String(input.command ?? ''))).positional
-    const readable = group === 'help' || group === 'caps' ||
+    const readable = group === 'help' || group === 'caps' || group === 'audio' ||
       (group === 'guide' && action !== 'install' && action !== 'remove') ||
       (group === 'song' && (action === 'list' || action === 'brief')) ||
       (group === 'lyrics' && action === 'show') ||
@@ -68,7 +66,7 @@ async function execute(svs, [verb, ...args]) {
     if (result.status === 'pending') {
       const done = await svs.jobs.get(result.jobId).wait({ signal })
       const finalResult = done
-        ? await svs.invoke('svs_audio', { jobId: result.jobId })
+        ? lookupAudio({ jobId: result.jobId, jobs: svs.jobs })
         : { status: 'failed', jobId: result.jobId, error: 'Render timed out' }
       process.stdout.write(JSON.stringify(finalResult) + '\n')
       if (finalResult.status === 'failed') process.exitCode = 1
@@ -80,7 +78,7 @@ async function execute(svs, [verb, ...args]) {
   if (tool === 'svs_sing' && result.status === 'pending') {
     const done = await svs.jobs.get(result.jobId).wait({ signal })
     result = done
-      ? await svs.invoke('svs_audio', { jobId: result.jobId })
+      ? lookupAudio({ jobId: result.jobId, jobs: svs.jobs })
       : { status: 'failed', jobId: result.jobId, error: 'Render timed out' }
   }
   if (result.status === 'failed') process.exitCode = 1
@@ -94,13 +92,13 @@ try {
   if (!dir) throw Error('Missing data directory')
   svs = createSvs({ dataDir: resolve(dir) })
   seedExamples()
-  if (['catalog', 'config', 'tool', 'edit', 'sing', 'audio'].includes(argv[0])) {
+  if (['catalog', 'config', 'tool', 'edit', 'sing'].includes(argv[0])) {
     const out = await execute(svs, argv)
     if (out !== STREAMED) console.log(JSON.stringify(out))
   } else {
     const input = argv[0] === 'compose' || argv.includes('update') ? await stdin() : undefined
-    console.log((await runArgv(argv, input, { service: svs.service })).output)
-    if (!argv.length || argv[0] === 'help') console.log('Local only: [--data-dir DIR] config get/set/unset | compose < score.json | edit ID --ops JSON | sing ID --language zh --syllables "wan feng ..." [--wait MS] [--async] | audio JOB_ID | tool NAME --args JSON')
+    console.log((await runArgv(argv, input, { service: svs.service, jobs: svs.jobs })).output)
+    if (!argv.length || argv[0] === 'help') console.log('Local only: [--data-dir DIR] config get/set/unset | compose < score.json | edit ID --ops JSON | sing ID --language zh --syllables "wan feng ..." [--wait MS] [--async] | tool NAME --args JSON')
   }
 } catch (error) {
   console.error('svs: ' + error.message)

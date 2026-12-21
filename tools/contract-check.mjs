@@ -129,17 +129,22 @@ const singLines = song.lines.map((line, index) => ({
 }))
 const submitted = await byName.svs_sing.execute({ songId: song.id, lines: singLines, language: 'zh' }, { signal })
 contract(byName.svs_sing, submitted)
-let audio = await byName.svs_audio.execute({ jobId: submitted.jobId, mode: 'file' }, {})
+let audioOut = await run(`audio ${submitted.jobId} --mode file --json`)
+contract(byName.svs, audioOut)
+let audio = JSON.parse(audioOut.output)
 for (let i = 0; i < 100 && audio.status === 'pending'; i++) {
   await new Promise((resolve) => setTimeout(resolve, 10))
-  audio = await byName.svs_audio.execute({ jobId: submitted.jobId, mode: 'file' }, {})
+  audioOut = await run(`audio ${submitted.jobId} --mode file --json`)
+  contract(byName.svs, audioOut)
+  audio = JSON.parse(audioOut.output)
 }
-contract(byName.svs_audio, audio)
 assert.equal(audio.status, 'ready')
-contract(byName.svs_audio, await byName.svs_audio.execute({ jobId: 'j_missing_00000000' }, {}))
+const missingOut = await run('audio j_missing_00000000 --json')
+contract(byName.svs, missingOut)
+assert.equal(JSON.parse(missingOut.output).status, 'missing')
 contract(byName.svs_usage, await byName.svs_usage.execute({}, {}))
 
-// The other branches of the svs_sing and svs_audio unions.
+// The other branches of the svs_sing union.
 for (const shape of [
   { status: 'ready', jobId: 'j_1_abcdef01', title: 'Contract Song', notes: 4, seconds: 2.5, provider: 'mock', url: 'http://127.0.0.1/svs/media/j_1_abcdef01.wav' },
   { status: 'pending', jobId: 'j_1_abcdef01', etaSeconds: 12, hint: 'still rendering' },
@@ -148,14 +153,6 @@ for (const shape of [
 ]) {
   const violations = validateJsonSchemaValue(byName.svs_sing.output.schema, shape, '')
   assert.deepEqual(violations, [], `svs_sing ${shape.status} shape violates its schema: ${violations.join('; ')}`)
-}
-for (const shape of [
-  { status: 'pending', jobId: 'j_1_abcdef01', hint: 'still rendering' },
-  { status: 'failed', jobId: 'j_2_abcdef02', error: 'the synth service answered 500' },
-  { status: 'missing', jobId: 'j_3_abcdef03', error: 'not found' },
-]) {
-  const violations = validateJsonSchemaValue(byName.svs_audio.output.schema, shape, '')
-  assert.deepEqual(violations, [], `svs_audio ${shape.status} shape violates its schema: ${violations.join('; ')}`)
 }
 
 // A route round trip, so the panel path is covered too.

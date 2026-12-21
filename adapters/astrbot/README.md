@@ -3,7 +3,7 @@
 ![SVS 歌声合成](https://cdn.jsdelivr.net/gh/suzvka/astrbot_plugin_dclilt@main/logo.png)
 
 把 dclilt 的曲库、变调和歌声合成接到 AstrBot 上。插件把共享的 `svs` 路由注册成 LLM 工具；
-`svs_sing` 在合成完成后直接把音频发进当前会话，不需要模型轮询 jobId。
+`svs_sing` 异步提交合成并在完成后唤醒模型，再由模型通过 `svs` 的 `audio <jobId>` 子命令决定发语音还是音频文件。
 
 - 适用：AstrBot 4.29.x / 4.30.x（4.x），Node.js >= 22.19。
 - 曲库在插件内是**共享**的：所有会话看到同一批歌曲和变体。
@@ -144,9 +144,9 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 
 | 工具 | 作用 |
 |---|---|
-| `svs` | 曲库命令行：`song brief`（演唱前的一屏）、`song list/show`、`lyrics show`、`notes show`、`annotations show`、`guide`（技能库：`guide list` 列内置+用户技能、`guide <name>` 读正文、`guide compose` 读内置作曲指南；写入模式下还可用 `guide install <目录|SKILL.md|URL> [--name N] [--force]`、`guide remove <name>`）、`caps`、`help`；写入模式下还有 `import analyze/learn`（学习新曲）、`compose`（stdin JSON 写谱）、改名、简介、复制、断行、删除、注释增删改 |
+| `svs` | 曲库与音频命令行：`song brief`（演唱前的一屏）、`audio <jobId> [--mode voice\|file]`（按合成任务 ID 找回缓存音频并以语音或文件发送到当前会话）、`song list/show`、`lyrics show`、`notes show`、`annotations show`、`guide`（技能库：`guide list` 列内置+用户技能、`guide <name>` 读正文、`guide compose` 读内置作曲指南；写入模式下还可用 `guide install <目录\|SKILL.md\|URL> [--name N] [--force]`、`guide remove <name>`）、`caps`、`help`；写入模式下还有 `import analyze/learn`（学习新曲）、`compose`（stdin JSON 写谱）、改名、简介、复制、断行、删除、注释增删改 |
 | `svs_compose` | 直接写谱新建曲目：每行一串 `音高:拍数` token（`C4:1 F#4:0.5 R:1`）+ 可选歌词（省略则该行每个音符默认“呐”），返回 songId；仅在 `allow_writes=true` 时注册 |
-| `svs_sing` | 演唱歌曲或变体，必须带 `lines`（每行一项，每个音符一个发音音节）和 `language`（如 `zh`、`en`，须为声库支持的演唱语言），阻塞等待合成，并把音频直接发进当前会话；`songId` 可以直接写歌名 |
+| `svs_sing` | 异步提交演唱任务，必须带 `lines`（每行一项，每个音符一个发音音节）和 `language`（如 `zh`、`en`，须为声库支持的演唱语言），校验后立即返回 `jobId`，后台合成完成后自动唤醒模型，再由模型调用 `svs` 执行 `audio <jobId>`（可选 `--mode voice\|file`）发送音频；`songId` 可以直接写歌名 |
 | `svs_edit` | 按行区间创建变体（变调、移位、删音、改词）；仅在 `allow_writes=true` 时注册 |
 | `svs_usage` | 查当前 DCsynth 账户的配额与用量：套餐、额度窗口与刷新时刻、已用/剩余 credits、本窗口调用数与音频/GPU 时长；只读，不消耗额度 |
 
@@ -187,13 +187,13 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 
 ## 发送行为
 
-- `.wav` 走语音消息；其他本地格式走文件消息；合成服务若只返回远程地址，则回复链接。
-- 成功的回执带上渲染事实（`已发送《晚风》到当前会话：第 1–3 行，21 个音符，20.4s 音频。`），
+- `.wav` 在 `--mode voice`（默认）下走语音消息，`--mode file` 或其他本地格式走文件消息；合成服务若只返回远程地址，则回复链接。
+- 成功的回执带上渲染事实（`已以语音形式发送《晚风》到当前会话（jobId: ...）：第 1–3 行，21 个音符，20.4s 音频。`），
   模型据此确认音频真的生成了、范围与音符数对得上；音频短于谱面时再附加一行提示。
 - 平台必须支持对应的消息类型和**主动发送**。`Context.send_message` 不支持 QQ 官方 API 平台；
   语音/文件在 OneBot、Telegram 等适配器上的支持程度也不同。
 - 每次唱歌启动一个独立 Node 进程，不跨调用去重；同一时间可以有多次合成。曲库命令里只有写操作串行
-  （`song list/brief/show`、`lyrics show`、`notes show`、`annotations show`、`caps` 不加锁），
+  （`audio`、`song list/brief/show`、`lyrics show`、`notes show`、`annotations show`、`caps` 不加锁），
   所以模型一轮内并发读谱是真的并发，写曲库仍然一条一条来，`library.json` 不会被两个进程互相覆盖。
 - 合成失败、平台拒收、路径越界都会以一条文字结果返回，不会让整轮对话报错。
 

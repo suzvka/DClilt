@@ -12,8 +12,7 @@
  * @module svs/core/tools
  */
 
-import { existsSync } from 'node:fs'
-import { runCli } from './cli.js'
+import { readyOf, runCli } from './cli.js'
 import { compose, composeSummary, renderComposed } from './compose.js'
 import * as store from './library.js'
 import { createPhraseCache } from './phrase-cache.js'
@@ -32,10 +31,9 @@ export { MAX_TITLE } from './library.js'
  */
 export function createTools({ service, jobs, mediaUrl, phrases = createPhraseCache() }) {
   return [
-    cliTool(service),
+    cliTool({ service, jobs, mediaUrl }),
     editTool(service),
     singTool({ service, jobs, mediaUrl, phrases }),
-    audioTool({ jobs, mediaUrl }),
     composeTool(),
     usageTool(service),
   ]
@@ -59,11 +57,12 @@ export function dispatch(tools, name, args, context = {}) {
 
 /* ---------------------------------------------------------------------- svs */
 
-function cliTool(service) {
+function cliTool({ service, jobs, mediaUrl }) {
   return {
     name: 'svs',
     description: `歌曲库命令行。command = 单行命令（无 "svs" 前缀）；完整语法：svs help。
 唱一首歌：先 "song brief <id 或歌名>" —— 一屏给出每行歌词/音符数/静音/标注，以及 svs_sing 要的 range、每行音节数与可换气的音符号；然后直接调 svs_sing，其余命令不必先查。
+音频缓存与发送：合成完成唤醒后或用户索要音频时，用 "audio <jobId>"（可选 --mode voice 发语音消息或 --mode file 发音频文件）找回或发送已合成的音频。
 id 处可以直接写歌名（精确或不歧义的前缀），只有重名/多义时才会让你在候选里挑。
 改曲库（改词/分行/标注/简介/改名/删除）才用 song·lyrics·annotations 的其它动词。
 notes show 是音高视图：只在用户问音高、时序时用，演唱不需要。
@@ -74,7 +73,7 @@ notes show 是音高视图：只在用户问音高、时序时用，演唱不需
     parameters: {
       type: 'object', additionalProperties: false, required: ['command'],
       properties: {
-        command: { type: 'string', description: '如 "song brief sq_1a2b3c"、"guide compose"、"song list"、"lyrics update sq_1a2b3c"。' },
+        command: { type: 'string', description: '如 "song brief sq_1a2b3c"、"audio j_xxx --mode voice"、"guide compose"、"song list"、"lyrics update sq_1a2b3c"。' },
         input: { type: 'string', description: '"lyrics update" 的 stdin：每行一个 "# START_UPDATE <line>" … "# END_UPDATE" 块；"compose" 的 stdin：整份 JSON 谱面（与 svs_compose 参数相同）。' },
       },
     },
@@ -83,7 +82,7 @@ notes show 是音高视图：只在用户问音高、时序时用，演唱不需
       properties: { output: { type: 'string' } },
     },
     execute(args) {
-      return runCli(String(args.command ?? ''), typeof args.input === 'string' ? args.input : undefined, { service })
+      return runCli(String(args.command ?? ''), typeof args.input === 'string' ? args.input : undefined, { service, jobs, mediaUrl })
     },
     render: (value) => value.output,
   }
@@ -138,7 +137,7 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
 zh 写无声调拼音（如 "wan feng chuan guo"，汉字被拒），en 写英文音节（一音符一音节，多音节词拆开填写，如 "hel lo"），其他语言同理。syllables 由调用方转写，合成 API 原样接收、不转汉字。
 行号、每行音符数与 range 见 "svs song brief <songId>"（变体加 --variant <variantId>）。
 标注仅供参考（拼音/气口/音域），不发给合成服务；变体无自有标注，演唱前不带 --variant 读原曲标注。
-校验通过后立即返回 pending 与 jobId（即缓存索引），后台合成完成或失败时宿主会主动唤醒通知，请勿循环轮询；音频文件通过 svs_audio 按 jobId 获取或发送。`,
+校验通过后立即返回 pending 与 jobId（即缓存索引），后台合成完成或失败时宿主会主动唤醒通知，请勿循环轮询；音频文件通过 svs 的 "audio <jobId>"（可选 --mode voice|file）获取或发送。`,
     parameters: {
       type: 'object', additionalProperties: false, required: ['songId', 'lines', 'language'],
       properties: {
@@ -280,118 +279,10 @@ zh 写无声调拼音（如 "wan feng chuan guo"，汉字被拒），en 写英�
         ...(meta.rests ? { rests: meta.rests } : {}),
         ...(meta.breaths ? { breaths: meta.breaths } : {}),
         etaSeconds: meta.etaSeconds,
-        hint: '合成任务已提交，完成后会主动通知并给出缓存索引 jobId；请勿轮询，完成后再用 svs_audio 决定发送方式。',
+        hint: '合成任务已提交，完成后会主动通知并给出缓存索引 jobId；请勿轮询，完成后再用 svs 的 "audio <jobId>" 决定发送方式。',
       }
     },
     render: renderSing,
-  }
-}
-
-/* -------------------------------------------------------------------- audio */
-
-function audioTool({ jobs, mediaUrl }) {
-  return {
-    name: 'svs_audio',
-    description: `按 jobId 从缓存查找或发送已合成的音频。
-合成完成收到唤醒通知后，或用户后续索要音频文件时调用。
-mode 可选 "voice"（语音消息，默认）或 "file"（音频文件）：在聊天平台宿主按所选方式直接发到当前会话；在带 Web 链接的宿主返回音频访问地址与缓存文件路径。`,
-    parameters: {
-      type: 'object', additionalProperties: false, required: ['jobId'],
-      properties: {
-        jobId: { type: 'string', description: '合成任务 id（svs_sing 返回的 jobId，即缓存文件索引）。' },
-        mode: { type: 'string', enum: ['voice', 'file'], description: '发送方式："voice" 发语音消息（默认），"file" 发音频文件。' },
-      },
-    },
-    output: {
-      oneOf: [
-        {
-          type: 'object', additionalProperties: false, required: ['status', 'jobId'],
-          properties: {
-            status: { type: 'string', const: 'ready' },
-            jobId: { type: 'string' },
-            mode: { type: 'string', enum: ['voice', 'file'] },
-            title: { type: 'string' },
-            notes: { type: 'integer' },
-            seconds: { type: 'number' },
-            provider: { type: 'string' },
-            rests: { type: 'integer' },
-            breaths: { type: 'integer' },
-            format: { type: 'string' },
-            bytes: { type: 'integer' },
-            warning: { type: 'string' },
-            url: { type: 'string' },
-            file: { type: 'string' },
-          },
-        },
-        {
-          type: 'object', additionalProperties: false, required: ['status', 'jobId'],
-          properties: {
-            status: { type: 'string', const: 'pending' },
-            jobId: { type: 'string' },
-            hint: { type: 'string' },
-          },
-        },
-        {
-          type: 'object', additionalProperties: false, required: ['status', 'jobId', 'error'],
-          properties: {
-            status: { type: 'string', const: 'failed' },
-            jobId: { type: 'string' },
-            title: { type: 'string' },
-            error: { type: 'string' },
-          },
-        },
-        {
-          type: 'object', additionalProperties: false, required: ['status', 'jobId', 'error'],
-          properties: {
-            status: { type: 'string', const: 'missing' },
-            jobId: { type: 'string' },
-            error: { type: 'string' },
-          },
-        },
-      ],
-    },
-    async execute(args) {
-      if (typeof args.jobId !== 'string' || args.jobId.trim() === '') {
-        throw new Error('svs_audio 需要 jobId')
-      }
-      const jobId = args.jobId.trim()
-      const mode = args.mode === 'file' ? 'file' : args.mode === 'voice' ? 'voice' : undefined
-      const job = jobs.get(jobId)
-      if (job !== undefined) {
-        if (job.status === 'running') {
-          return { status: 'pending', jobId: job.id, hint: '仍在后台合成中，完成后会主动通知，请勿轮询。' }
-        }
-        if (job.status === 'failed') {
-          return { status: 'failed', jobId: job.id, error: job.error?.message ?? 'render failed' }
-        }
-        if (job.status === 'ready') {
-          const ready = readyOf(job.value, job.id)
-          if (ready.file === undefined || existsSync(ready.file)) {
-            return { ...ready, ...(mode === undefined ? {} : { mode }) }
-          }
-        }
-      }
-
-      const cached = store.findMedia(jobId)
-      if (cached !== undefined) {
-        return {
-          status: 'ready',
-          jobId,
-          ...(mode === undefined ? {} : { mode }),
-          format: cached.format,
-          bytes: cached.bytes,
-          file: cached.file,
-          ...(mediaUrl === undefined ? {} : { url: mediaUrl(cached.name) }),
-        }
-      }
-
-      return {
-        status: 'missing',
-        jobId,
-        error: `未在缓存中找到任务 ${jobId} 对应的音频文件（可能不存在或已被清理）。`,
-      }
-    },
-    render: renderAudio,
   }
 }
 
@@ -413,28 +304,6 @@ function spokenRange(range, lines) {
   const first = Math.min(...numbers)
   const last = Math.max(...numbers)
   return first === last ? `p${first}` : `p${first}..p${last}`
-}
-
-/**
- * @param {object} job The render result: title, notes, rests, breaths, etaSeconds, warnings and the synth output.
- * @param {string} [fallbackId]
- * @returns {object} Ready result without the internal estimate.
- */
-function readyOf(job, fallbackId) {
-  const jobId = job.jobId ?? fallbackId
-  return {
-    status: 'ready',
-    ...(jobId === undefined ? {} : { jobId }),
-    title: job.title,
-    notes: job.notes,
-    seconds: job.seconds,
-    provider: job.provider,
-    ...(job.rests ? { rests: job.rests } : {}),
-    ...(job.breaths ? { breaths: job.breaths } : {}),
-    ...(job.warning === undefined ? {} : { warning: job.warning }),
-    ...(job.url === undefined ? {} : { url: job.url }),
-    ...(job.file === undefined ? {} : { file: job.file }),
-  }
 }
 
 /**
@@ -735,28 +604,4 @@ function renderSing(value) {
   }
   const id = value.jobId === undefined ? '' : ` (jobId: ${value.jobId})`
   return `Rendering failed${id}: ${value.error}`
-}
-
-/**
- * @param {any} value
- * @returns {string}
- */
-function renderAudio(value) {
-  if (value.status === 'ready') {
-    const where = value.url === undefined ? (value.file === undefined ? '' : ` (${value.file})`) : `: ${value.url}`
-    const detail = value.title !== undefined && value.seconds !== undefined
-      ? `${value.title} — ${value.seconds.toFixed(1)}s`
-      : value.format !== undefined && value.bytes !== undefined
-        ? `${value.format.toUpperCase()} (${value.bytes} bytes)`
-        : 'audio'
-    const warning = value.warning === undefined ? '' : `\nWarning: ${value.warning}`
-    return `Cached audio [jobId: ${value.jobId}] — ${detail}${where}${warning}`
-  }
-  if (value.status === 'pending') {
-    return `Audio [jobId: ${value.jobId}] is still rendering; it will be announced when ready.`
-  }
-  if (value.status === 'failed') {
-    return `Render failed [jobId: ${value.jobId}]: ${value.error}`
-  }
-  return `Cached audio missing [jobId: ${value.jobId}]: ${value.error}`
 }

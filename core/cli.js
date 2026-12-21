@@ -22,9 +22,9 @@
  * @module svs/core/cli
  */
 
-import { readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename } from 'node:path'
-import { readConfig, readSource } from './library.js'
+import { findMedia, readConfig, readSource } from './library.js'
 import {
   copySong, findVariant, listSongs, removeSong, requireSong, updateSong, MAX_INTRO, MAX_TITLE,
 } from './library.js'
@@ -136,22 +136,22 @@ export function parseTokens(tokens) {
  *
  * @param {string} command
  * @param {string | undefined} input stdin (only `lyrics update` reads it)
- * @param {{ service: import('./service.js').SvsService }} options
+ * @param {{ service?: import('./service.js').SvsService, jobs?: ReturnType<typeof import('./jobs.js').createJobs>, mediaUrl?: (name: string) => string }} [options]
  * @returns {Promise<{ output: string }>} Text ready for a model or a terminal.
  * @throws {Error} On a usage error or a rule the command breaks.
  */
-export async function runCli(command, input, { service }) {
-  return runArgv(tokenize(command), input, { service })
+export async function runCli(command, input, { service, jobs, mediaUrl } = {}) {
+  return runArgv(tokenize(command), input, { service, jobs, mediaUrl })
 }
 
 /**
  * Run already-split arguments — what a real shell process hands over.
  * @param {string[]} tokens
  * @param {string | undefined} input
- * @param {{ service: import('./service.js').SvsService }} options
+ * @param {{ service?: import('./service.js').SvsService, jobs?: ReturnType<typeof import('./jobs.js').createJobs>, mediaUrl?: (name: string) => string }} [options]
  * @returns {Promise<{ output: string }>}
  */
-export async function runArgv(tokens, input, { service }) {
+export async function runArgv(tokens, input, { service, jobs, mediaUrl } = {}) {
   if (tokens.length === 0) return { output: helpText() }
   const { positional, flags } = parseTokens(tokens)
   const [group, verb, ...rest] = positional
@@ -161,6 +161,10 @@ export async function runArgv(tokens, input, { service }) {
   if (group === 'caps') {
     if (service === undefined) throw new Error('caps needs the service')
     return { output: renderCaps(service) }
+  }
+
+  if (group === 'audio') {
+    return { output: audioCommand(verb, rest, flags, { jobs, mediaUrl }) }
   }
 
   if (group === 'guide') {
@@ -225,6 +229,118 @@ export async function runArgv(tokens, input, { service }) {
 }
 
 /* ------------------------------------------------------------------ commands */
+
+/**
+ * @param {object} job The render result: title, notes, rests, breaths, etaSeconds, warnings and the synth output.
+ * @param {string} [fallbackId]
+ * @returns {object} Ready result without the internal estimate.
+ */
+export function readyOf(job, fallbackId) {
+  const jobId = job.jobId ?? fallbackId
+  return {
+    status: 'ready',
+    ...(jobId === undefined ? {} : { jobId }),
+    title: job.title,
+    notes: job.notes,
+    seconds: job.seconds,
+    provider: job.provider,
+    ...(job.rests ? { rests: job.rests } : {}),
+    ...(job.breaths ? { breaths: job.breaths } : {}),
+    ...(job.warning === undefined ? {} : { warning: job.warning }),
+    ...(job.url === undefined ? {} : { url: job.url }),
+    ...(job.file === undefined ? {} : { file: job.file }),
+  }
+}
+
+/**
+ * Resolve one render job from memory or the local media cache.
+ * @param {{ jobId: string, mode?: 'voice' | 'file', jobs?: ReturnType<typeof import('./jobs.js').createJobs>, mediaUrl?: (name: string) => string }} options
+ * @returns {object}
+ */
+export function lookupAudio({ jobId, mode, jobs, mediaUrl }) {
+  const id = typeof jobId === 'string' ? jobId.trim() : ''
+  if (id === '') throw new Error('audio 需要 jobId')
+  const normalizedMode = mode === 'file' ? 'file' : mode === 'voice' ? 'voice' : undefined
+  const job = jobs?.get(id)
+  if (job !== undefined) {
+    if (job.status === 'running') {
+      return { status: 'pending', jobId: job.id, hint: '仍在后台合成中，完成后会主动通知，请勿轮询。' }
+    }
+    if (job.status === 'failed') {
+      return { status: 'failed', jobId: job.id, error: job.error?.message ?? 'render failed' }
+    }
+    if (job.status === 'ready') {
+      const ready = readyOf(job.value, job.id)
+      if (ready.file === undefined || existsSync(ready.file)) {
+        return { ...ready, ...(normalizedMode === undefined ? {} : { mode: normalizedMode }) }
+      }
+    }
+  }
+
+  const cached = findMedia(id)
+  if (cached !== undefined) {
+    return {
+      status: 'ready',
+      jobId: id,
+      ...(normalizedMode === undefined ? {} : { mode: normalizedMode }),
+      format: cached.format,
+      bytes: cached.bytes,
+      file: cached.file,
+      ...(mediaUrl === undefined ? {} : { url: mediaUrl(cached.name) }),
+    }
+  }
+
+  return {
+    status: 'missing',
+    jobId: id,
+    error: `未在缓存中找到任务 ${id} 对应的音频文件（可能不存在或已被清理）。`,
+  }
+}
+
+/**
+ * @param {any} value
+ * @returns {string}
+ */
+export function renderAudio(value) {
+  if (value.status === 'ready') {
+    const where = value.url === undefined ? (value.file === undefined ? '' : ` (${value.file})`) : `: ${value.url}`
+    const detail = value.title !== undefined && value.seconds !== undefined
+      ? `${value.title} — ${value.seconds.toFixed(1)}s`
+      : value.format !== undefined && value.bytes !== undefined
+        ? `${value.format.toUpperCase()} (${value.bytes} bytes)`
+        : 'audio'
+    const warning = value.warning === undefined ? '' : `\nWarning: ${value.warning}`
+    return `Cached audio [jobId: ${value.jobId}] — ${detail}${where}${warning}`
+  }
+  if (value.status === 'pending') {
+    return `Audio [jobId: ${value.jobId}] is still rendering; it will be announced when ready.`
+  }
+  if (value.status === 'failed') {
+    return `Render failed [jobId: ${value.jobId}]: ${value.error}`
+  }
+  return `Cached audio missing [jobId: ${value.jobId}]: ${value.error}`
+}
+
+/**
+ * Fetch cached audio status/location for a finished render job.
+ * @param {string | undefined} jobId
+ * @param {string[]} rest
+ * @param {Map<string, any>} flags
+ * @param {{ jobs?: ReturnType<typeof import('./jobs.js').createJobs>, mediaUrl?: (name: string) => string }} context
+ * @returns {string}
+ */
+function audioCommand(jobId, rest, flags, { jobs, mediaUrl }) {
+  if (jobId === undefined || jobId.trim() === '' || rest.length > 0) {
+    throw new Error('usage: svs audio <jobId> [--mode voice|file] [--json]')
+  }
+  const rawMode = flags.get('mode')
+  if (rawMode !== undefined && rawMode !== 'voice' && rawMode !== 'file') {
+    throw new Error('--mode must be "voice" or "file"')
+  }
+  const result = lookupAudio({ jobId, mode: rawMode, jobs, mediaUrl })
+  if (jsonWanted(flags)) return json(result)
+  return renderAudio(result)
+}
 
 /**
  * The core skill inventory: list, read, install and remove SKILL.md guides.
@@ -1305,6 +1421,7 @@ export function helpText() {
     '',
     '## 命令（输出类命令支持 --json：单行 JSON 替代表格）',
     'caps | help',
+    'svs audio <jobId> [--mode voice|file] [--json]（按合成任务 id 找回或发送已缓存音频；voice=语音消息，file=音频文件）',
     'svs guide [list|<name>] [--json]（技能库：内置+用户技能；guide compose=作曲/写谱流程，写新歌前先读）',
     'svs guide install <目录|SKILL.md|URL> [--name N] [--force] | remove <name>（添加/删除用户技能；URL 须指向原始 SKILL.md 文本）',
     'svs compose（stdin 读 JSON 谱面写新歌：{"title","bpm","lines":[{"notes":"E4:0.5 G4:0.5 A4:1","lyrics":"晚 风 轻"}]}；返回 songId）',

@@ -1,6 +1,8 @@
 import asyncio
 import inspect
 import json
+import re
+import shlex
 import subprocess
 import urllib.request
 import uuid
@@ -64,14 +66,64 @@ READ_COMMANDS = frozenset({
 })
 
 
+JOB_ID_RE = re.compile(r'^[A-Za-z0-9_-]+$')
+
+
 def _is_read_command(command):
     """True when a `svs` command string cannot write the library."""
     parts = str(command or '').split()
     if not parts or parts[0].startswith('-'):
         return True  # an empty command prints help
+    if parts[0] == 'audio':
+        return True
     if parts[0] == 'guide':
         return len(parts) < 2 or parts[1] not in ('install', 'remove')
     return (parts[0], parts[1] if len(parts) > 1 else '') in READ_COMMANDS
+
+
+def _parse_audio_command(command):
+    """Parse an `svs` CLI command if it invokes `audio`; else return None."""
+    text = str(command or '').strip()
+    if not text:
+        return None
+    try:
+        tokens = shlex.split(text)
+    except ValueError as exc:
+        if text.split(None, 1)[0] == 'audio':
+            return f'svs audio 命令格式错误：{exc}'
+        return None
+    if not tokens or tokens[0] != 'audio':
+        return None
+    positionals = []
+    mode = 'voice'
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token == '--':
+            positionals.extend(tokens[index + 1:])
+            break
+        if token == '--json':
+            index += 1
+            continue
+        if token == '--mode':
+            if index + 1 >= len(tokens):
+                return 'svs audio --mode 需要值："voice" 或 "file"。'
+            mode = tokens[index + 1]
+            index += 2
+            continue
+        if token.startswith('--mode='):
+            mode = token.split('=', 1)[1]
+            index += 1
+            continue
+        if token.startswith('--'):
+            return f'svs audio 不支持参数 {token}；用法：audio <jobId> [--mode voice|file]'
+        positionals.append(token)
+        index += 1
+    if mode not in ('voice', 'file'):
+        return 'svs audio --mode 只支持 "voice" 或 "file"。'
+    if len(positionals) > 1:
+        return '用法：audio <jobId> [--mode voice|file]'
+    return {'jobId': positionals[0] if positionals else '', 'mode': mode}
 
 
 # A score the chat flow can learn: same extensions the importer claims.
@@ -189,7 +241,7 @@ class SingingPlugin(Star):
 
     `svs_sing` validates synchronously, returns a registered `jobId` immediately,
     renders in the background into `media/<jobId>.<ext>`, and wakes the main
-    agent when settled so the model decides how to deliver via `svs_audio`.
+    agent when settled so the model decides how to deliver via `svs` (`audio <jobId>`).
     """
 
     def __init__(self, context, config=None):
@@ -226,18 +278,13 @@ class SingingPlugin(Star):
                     '休止写 SP、呼吸写 AP。'
                     '行号、每行音符数与 range 取自 svs 的 "song brief <id 或歌名>"；不传 range 时按 lines 覆盖的行推断。'
                     '可选 breatheAfter 只取 brief 末行 breathe 列出的音符号（行末静音要先让 0.3 秒给下一句，不可用的位置会被拒绝）。'
-                    '校验通过后立即返回已提交与 jobId（即缓存索引），后台合成完成后会自动唤醒你，届时请由你调用 svs_audio 决定发送语音或音频文件；请勿轮询或重复提交。'
-                )
-            elif name == 'svs_audio':
-                spec['description'] = (
-                    '按 jobId 从缓存查找并将已合成的音频发送到当前会话。'
-                    '合成完成唤醒后，或用户后续索要音频文件时调用：'
-                    'mode="voice"（默认）发送语音消息，mode="file" 发送音频文件。'
+                    '校验通过后立即返回已提交与 jobId（即缓存索引），后台合成完成后会自动唤醒你，届时请调用 svs（command="audio <jobId>"，可选 --mode voice 或 --mode file）决定发送语音或音频文件；请勿轮询或重复提交。'
                 )
             elif name == 'svs' and not self.writes:
                 spec['description'] = (
-                    '只读曲库。唱一首歌：先 "song brief <id 或歌名>" 一屏看全（每行歌词/音符数/静音/标注 + range 与每行音节数），'
-                    '再交给 svs_sing。notes show 是音高视图，演唱不需要。'
+                    '只读曲库与音频发送。唱一首歌：先 "song brief <id 或歌名>" 一屏看全（每行歌词/音符数/静音/标注 + range 与每行音节数），'
+                    '再交给 svs_sing。合成完成唤醒后或用户索要音频时，用 "audio <jobId>"（默认发语音，加 --mode file 发音频文件）将缓存音频发送到当前会话。'
+                    'notes show 是音高视图，演唱不需要。'
                 )
             if name in ('svs_edit', 'svs_compose') and not self.writes:
                 continue
@@ -662,8 +709,8 @@ class SingingPlugin(Star):
         if data.get('file'):
             return (
                 f'[SVS] 《{title}》合成完成（jobId: {job_id}{tail}）{note}。'
-                '音频已存入缓存。请由你决定如何回复用户，并调用 svs_audio '
-                f'（jobId="{job_id}"，mode="voice" 发语音消息或 mode="file" 发音频文件）将音频发送给用户。'
+                '音频已存入缓存。请由你决定如何回复用户，并调用 svs 工具执行 '
+                f'command="audio {job_id}"（发语音消息）或 command="audio {job_id} --mode file"（发音频文件）将音频发送给用户。'
             )
         if data.get('url'):
             return (
@@ -756,7 +803,7 @@ class SingingPlugin(Star):
             eta_part = f'，预计约 {eta}s' if isinstance(eta, (int, float)) else ''
             return (
                 f'已提交《{title}》合成任务（jobId: {job_id}{eta_part}）。'
-                '后台合成完成后会自动唤醒你并提供缓存索引，届时请调用 svs_audio 决定发送语音或音频文件；请勿轮询。'
+                '后台合成完成后会自动唤醒你并提供缓存索引，届时请调用 svs 工具执行 "audio <jobId>"（可选 --mode file）决定发送语音或音频文件；请勿轮询。'
             )
 
         # Fallback for AstrBot < 4.30 (no wake_main_agent): wait for the second line
@@ -780,7 +827,9 @@ class SingingPlugin(Star):
             return '当前会话禁止发送音频。'
         job_id = str(args.get('jobId') or '').strip()
         if not job_id:
-            return 'svs_audio 需要 jobId。'
+            return 'svs audio 需要 jobId。'
+        if not JOB_ID_RE.fullmatch(job_id):
+            return f'未在缓存中找到任务 {job_id} 对应的音频文件。'
         mode = 'file' if args.get('mode') == 'file' else 'voice'
         tracked = self.jobs.get(job_id)
         if tracked is not None:
@@ -789,7 +838,16 @@ class SingingPlugin(Star):
             if tracked.get('status') == 'failed':
                 return f'任务 {job_id} 合成失败：' + str(tracked.get('error') or '未知错误')[:300]
 
-        data = await self.run('svs_audio', {'jobId': job_id, 'mode': mode})
+        raw = await self.run('svs', {'command': f'audio {job_id} --mode {mode} --json'})
+        if isinstance(raw, dict) and isinstance(raw.get('output'), str):
+            try:
+                data = json.loads(raw['output'])
+            except json.JSONDecodeError:
+                return '音频缓存查询返回了无法解析的结果。'
+        elif isinstance(raw, dict) and 'status' in raw:
+            data = raw
+        else:
+            return '音频缓存查询返回了无法解析的结果。'
         status = data.get('status')
         if status == 'pending':
             return f'任务 {job_id} 仍在后台合成中，完成后会自动唤醒你，请勿轮询。'
@@ -832,8 +890,12 @@ class SingingPlugin(Star):
                 return 'SVS: 未知工具。'
             if name == 'svs_sing':
                 return await self._submit_sing(args, agent)
-            if name == 'svs_audio':
-                return await self._deliver_audio(args, agent)
+            if name == 'svs':
+                audio_args = _parse_audio_command(args.get('command'))
+                if audio_args is not None:
+                    if isinstance(audio_args, str):
+                        return audio_args
+                    return await self._deliver_audio(audio_args, agent)
             # Usage is a read too: it must not wait for a library write.
             if name == 'svs_usage' or (name == 'svs' and _is_read_command(args.get('command'))):
                 data = await self.run(name, args)

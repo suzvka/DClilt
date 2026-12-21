@@ -159,7 +159,7 @@ def verify(plugin_dir, node):
     if code != 0:
         raise RuntimeError('打包后的 CLI 无法运行: ' + (stderr.strip() or f'exit {code}'))
     tools = sorted(tool['name'] for tool in json.loads(stdout))
-    if tools != ['svs', 'svs_compose', 'svs_edit', 'svs_sing']:
+    if tools != ['svs', 'svs_compose', 'svs_edit', 'svs_sing', 'svs_usage']:
         raise RuntimeError(f'工具目录异常: {tools}')
     return tools
 

@@ -15,7 +15,7 @@ PLUGIN = ROOT / 'adapters' / 'astrbot'
 OUT = ROOT / 'astrbot_plugin_dclilt.zip'
 FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 PLUGIN_FILES = ['main.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'logo.png']
-TOOL_NAMES = {'svs', 'svs_edit', 'svs_sing', 'svs_audio', 'svs_compose', 'svs_usage'}
+TOOL_NAMES = {'svs', 'svs_edit', 'svs_sing', 'svs_compose', 'svs_usage'}
 
 # Runtime dependencies of the shared core. The AstrBot ZIP is extracted
 # straight into the plugin directory without npm, so the packages the core
@@ -48,9 +48,6 @@ def catalog(node='node'):
     sing = next(tool for tool in tools if tool['name'] == 'svs_sing')
     if 'lines' not in sing['parameters']['properties']:
         raise SystemExit('catalog is missing the svs_sing lines field')
-    audio = next(tool for tool in tools if tool['name'] == 'svs_audio')
-    if 'jobId' not in audio['parameters']['properties']:
-        raise SystemExit('catalog is missing the svs_audio jobId field')
     return json.dumps(tools, ensure_ascii=False)
 
 
