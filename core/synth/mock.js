@@ -38,7 +38,7 @@ export function createMockSynth() {
     },
 
     /**
-     * A canned account so `svs_usage` can be exercised without a service: no
+     * A canned account so `svs usage` can be exercised without a service: no
      * plan, no cap, nothing spent. It reports the same shape `/v1/usage` does.
      * @returns {Promise<object>}
      */

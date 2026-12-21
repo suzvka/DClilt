@@ -121,8 +121,8 @@ assert.match((await run('help')).output, /import learn/)
 contract(byName.svs, await run(`import analyze ${sha}`))
 contract(byName.svs, await run(`import analyze ${sha} --json`))
 contract(byName.svs, await run(`import learn ${sha} ${imported.candidates[0].id} --title "Contract Import" --json`))
-contract(byName.svs_edit, await byName.svs_edit.execute({ songId: song.id, ops: [{ kind: 'transpose', range: 'all', semitones: 2 }], name: 'high' }, {}))
-contract(byName.svs_compose, await byName.svs_compose.execute({ title: 'Contract Compose', bpm: 96, lines: [{ notes: 'C4:1 D4:1 E4:2', lyrics: '啦 啦 啦' }] }, {}))
+contract(byName.svs, await run(`edit ${song.id} --name high --json`, JSON.stringify([{ kind: 'transpose', range: 'all', semitones: 2 }])))
+contract(byName.svs, await run('compose --json', JSON.stringify({ title: 'Contract Compose', bpm: 96, lines: [{ notes: 'C4:1 D4:1 E4:2', lyrics: '啦 啦 啦' }] })))
 const singLines = song.lines.map((line, index) => ({
   line: index + 1,
   syllables: Array.from({ length: line.last - line.first + 1 }, () => 'la').join(' '),
@@ -142,7 +142,8 @@ assert.equal(audio.status, 'ready')
 const missingOut = await run('audio j_missing_00000000 --json')
 contract(byName.svs, missingOut)
 assert.equal(JSON.parse(missingOut.output).status, 'missing')
-contract(byName.svs_usage, await byName.svs_usage.execute({}, {}))
+contract(byName.svs, await run('usage --json'))
+contract(byName.svs, await run('usage'))
 
 // The other branches of the svs_sing union.
 for (const shape of [

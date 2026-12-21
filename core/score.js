@@ -67,12 +67,11 @@ export function withDefaultLyrics(notes, fallback = DEFAULT_LYRIC) {
  * @param {number[]} [input.breaks] Note indices that begin a new line — what the panel edits.
  * @param {number} [input.phraseGapBeats] Silence in beats that starts a new line when no line choice is given.
  * @param {number} [input.tempo] BPM chosen for the song, overriding the imported tempo.
- * @param {string} [input.voice] Voicebank requested for this song.
  * @param {string} [input.intro] One-paragraph description shown by `svs song list`.
  * @returns {{ song: object, diagnostics: string[] }}
  * @throws {Error} When the candidate yields no singable note or the lines are not a partition.
  */
-export function buildSong({ id, title, source, imported, candidateId, transpose = 0, lines: givenLines, breaks: givenBreaks, phraseGapBeats = 1.5, tempo: givenTempo, voice, intro = '' }) {
+export function buildSong({ id, title, source, imported, candidateId, transpose = 0, lines: givenLines, breaks: givenBreaks, phraseGapBeats = 1.5, tempo: givenTempo, intro = '' }) {
   const candidate = imported.candidates.find((entry) => entry.id === candidateId)
   if (candidate === undefined) {
     throw new Error(`this file has no line ${JSON.stringify(candidateId)}; candidates are ${imported.candidates.map((entry) => entry.id).join(', ')}`)
@@ -122,7 +121,6 @@ export function buildSong({ id, title, source, imported, candidateId, transpose 
         gapBeats: phraseGapBeats,
         at: now,
       },
-      ...(voice === undefined || voice === '' ? {} : { voice }),
       ingest: { pipelineVersion: PIPELINE_VERSION, transpose, phraseGapBeats, createdAt: now },
       createdAt: now,
       updatedAt: now,

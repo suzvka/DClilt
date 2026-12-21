@@ -138,17 +138,14 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 
 写操作要求请求带登录用户名；如果 AstrBot 关闭了 WebUI 鉴权（或 4.29 的 Quart 兼容层拿不到用户名），
 页面会显示只读提示，此时可以在插件配置里打开 `allow_writes` 作为管理开关——注意它同时会放开聊天工具的
-写权限。读取和唱歌不受影响。聊天工具的 `allow_writes` 与页面登录是“或”的关系。
+写权限（`svs` 的 `compose` / `edit` / 曲库写动词）。读取和唱歌不受影响。聊天工具的 `allow_writes` 与页面登录是“或”的关系。
 
 ## 模型工具
 
 | 工具 | 作用 |
 |---|---|
-| `svs` | 曲库与音频命令行：`song brief`（演唱前的一屏）、`audio <jobId> [--mode voice\|file]`（按合成任务 ID 找回缓存音频并以语音或文件发送到当前会话）、`song list/show`、`lyrics show`、`notes show`、`annotations show`、`guide`（技能库：`guide list` 列内置+用户技能、`guide <name>` 读正文、`guide compose` 读内置作曲指南；写入模式下还可用 `guide install <目录\|SKILL.md\|URL> [--name N] [--force]`、`guide remove <name>`）、`caps`、`help`；写入模式下还有 `import analyze/learn`（学习新曲）、`compose`（stdin JSON 写谱）、改名、简介、复制、断行、删除、注释增删改 |
-| `svs_compose` | 直接写谱新建曲目：每行一串 `音高:拍数` token（`C4:1 F#4:0.5 R:1`）+ 可选歌词（省略则该行每个音符默认“呐”），返回 songId；仅在 `allow_writes=true` 时注册 |
+| `svs` | 曲库与音频命令行：`song brief`（演唱前的一屏）、`audio <jobId> [--mode voice\|file]`（按合成任务 ID 找回缓存音频并以语音或文件发送到当前会话）、`song list/show`、`lyrics show`、`notes show`、`annotations show`、`guide`（技能库：`guide list` 列内置+用户技能、`guide <name>` 读正文、`guide compose` 读内置作曲指南；写入模式下还可用 `guide install <目录\|SKILL.md\|URL> [--name N] [--force]`、`guide remove <name>`）、`usage`（查当前 DCsynth 账户的配额与用量：套餐、额度窗口与刷新时刻、已用/剩余 credits、本窗口调用数与音频/GPU 时长；只读）、`caps`、`help`；写入模式下还有 `import analyze/learn`（学习新曲）、`compose`（input 传 JSON 写谱）、`edit <id>`（input 或 `--ops` 传 ops JSON 建变体）、改名、简介、复制、断行、删除、注释增删改 |
 | `svs_sing` | 异步提交演唱任务，必须带 `lines`（每行一项，每个音符一个发音音节）和 `language`（如 `zh`、`en`，须为声库支持的演唱语言），校验后立即返回 `jobId`，后台合成完成后自动唤醒模型，再由模型调用 `svs` 执行 `audio <jobId>`（可选 `--mode voice\|file`）发送音频；`songId` 可以直接写歌名 |
-| `svs_edit` | 按行区间创建变体（变调、移位、删音、改词）；仅在 `allow_writes=true` 时注册 |
-| `svs_usage` | 查当前 DCsynth 账户的配额与用量：套餐、额度窗口与刷新时刻、已用/剩余 credits、本窗口调用数与音频/GPU 时长；只读，不消耗额度 |
 
 插件 ZIP 把 core 默认的 `skills/compose/SKILL.md` 放在插件根 `skills/` 下，AstrBot 的 SkillManager 会自动把它列为插件技能 `compose`（只读、默认启用）；模型读到技能描述后，用 `svs` 的 `guide compose` 即可取到同一份正文，不依赖 Computer Use 或文件读取工具。用户在曲库数据目录 `/skills` 下通过 `guide install` 添加的自定义技能由 core 技能库统一管理，通过 `svs guide list` / `guide <name>` 读取；`guide install` 与 `guide remove` 属于写操作，受 `allow_writes` 限制。
 
@@ -171,8 +168,11 @@ AstrBot 的「SVS 曲库」页面走的是同一份 `core/editing.js`，没有�
 → svs lyrics update sq_1a2b3c   (input: # START_UPDATE 2 / 晚风轻轻吹过 / # END_UPDATE)
 
 把副歌降两个半音再唱一遍
-→ svs_edit songId=sq_1a2b3c ops=[{"kind":"transpose","range":"p5..p8","semitones":-2}]
+→ svs edit sq_1a2b3c  (input: [{"kind":"transpose","range":"p5..p8","semitones":-2}])
 → svs_sing songId=sq_1a2b3c variantId=v1 range=p5..p8 language=zh lines=[{"line":5,"syllables":"wan feng qing qing chui guo …"}]
+
+还剩多少额度
+→ svs usage（或 svs usage --json）
 ```
 
 `svs_sing` 按行提交歌词：`lines` 每项对应一行，`syllables` 里每个音符一个发音音节、空格分隔，休止写

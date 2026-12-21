@@ -229,7 +229,7 @@ async def check(folder, port):
     ctx = SimpleNamespace(context=SimpleNamespace(event=event, agent_session=session_ref))
     sing = tools['svs_sing']
     svs_cli = tools['svs']
-    assert set(tools) == {'svs', 'svs_sing', 'svs_usage'}, tools
+    assert set(tools) == {'svs', 'svs_sing'}, tools
     assert 'jobId' not in sing.parameters['properties']
     assert 'lines' in sing.parameters['properties'], sing.parameters
     assert sing.parameters['required'] == ['songId', 'lines', 'language']
@@ -247,6 +247,10 @@ async def check(folder, port):
     assert is_read(f'song brief {song}')
     assert is_read('annotations show sq_1')
     assert is_read('audio j_12345678 --mode file')
+    assert is_read('usage')
+    assert is_read('usage --json')
+    assert not is_read('edit sq_1 --ops []')
+    assert not is_read('compose')
     assert is_read('guide compose')
     assert is_read('guide list')
     assert not is_read('guide install "C:/tmp/nowhere"')
@@ -351,7 +355,7 @@ async def check(folder, port):
     old = load(folder, legacy=True)(old_service, {'data_dir': str(home), 'wait_ms': 5000})
     assert [r.route for r in old_service.routes] == [
         f'/{PLUGIN_NAME}/rpc', f'/{PLUGIN_NAME}/analyze'], old_service.routes
-    assert set(old_tools) == {'svs', 'svs_sing', 'svs_usage'}
+    assert set(old_tools) == {'svs', 'svs_sing'}
     old_res = await old_tools['svs_sing'].call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh')
     assert '合成完成' in old_res and 'audio ' in old_res, old_res
     assert old_service.send_message.await_count == 0
@@ -364,14 +368,17 @@ async def check(folder, port):
     assert default.home == (folder / 'plugin_data' / PLUGIN_NAME / 'svs').resolve()
     await default.terminate()
 
-    # allow_writes adds the edit and compose tools and unlocks the library.
+    # allow_writes unlocks the library's write verbs through svs.
     write_tools = {}
     writer = load(folder)(host(write_tools), {'data_dir': str(home), 'allow_writes': True, 'wait_ms': 5000})
-    assert set(write_tools) == {'svs', 'svs_compose', 'svs_edit', 'svs_sing', 'svs_usage'}, write_tools
-    edit = await write_tools['svs_edit'].call(ctx, songId=song, ops=[{'kind': 'transpose', 'range': 'p1', 'semitones': 1}])
-    assert json.loads(edit)['variantId'] == 'v1', edit
-    composed = json.loads(await write_tools['svs_compose'].call(
-        ctx, title='写谱测试', lines=[{'notes': 'C4:1 D4:1', 'lyrics': '啦 啦'}]))
+    assert set(write_tools) == {'svs', 'svs_sing'}, write_tools
+    edit = json.loads(await write_tools['svs'].call(
+        ctx, command=f'edit {song} --name high --json',
+        input=json.dumps([{'kind': 'transpose', 'range': 'p1', 'semitones': 1}])))
+    assert edit['variantId'] == 'v1', edit
+    composed = json.loads(await write_tools['svs'].call(
+        ctx, command='compose --json',
+        input=json.dumps({'title': '写谱测试', 'lines': [{'notes': 'C4:1 D4:1', 'lyrics': '啦 啦'}]})))
     assert composed['created'] is True and composed['songId'].startswith('sq_'), composed
     await write_tools['svs'].call(ctx, command=f"song delete {composed['songId']} --yes")
     skill_dir = home / 'fixture-skill'
@@ -574,7 +581,7 @@ async def main():
         allowed = {'string', 'text', 'int', 'float', 'bool', 'list', 'file', 'object', 'template_list', 'dict'}
         assert all(item['type'] in allowed and item.get('description') for item in schema.values()), schema
         catalog = json.loads(archive.read('catalog.json'))
-        assert [tool['name'] for tool in catalog] == ['svs', 'svs_edit', 'svs_sing', 'svs_compose', 'svs_usage'], catalog
+        assert [tool['name'] for tool in catalog] == ['svs', 'svs_sing'], catalog
         assert all({'name', 'description', 'parameters'} <= set(tool) for tool in catalog)
         panel = archive.read('views/library/svs-panel.js').decode('utf-8')
         assert "customElements.define('svs-panel'" in panel

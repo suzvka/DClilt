@@ -1394,9 +1394,9 @@ try {
   apply(ctx)
   const published = provided.get('svs')
   const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]))
-  await check('provides ctx.svs and registers five tools', () => {
+  await check('provides ctx.svs and registers two tools', () => {
     assert.ok(published instanceof SvsService)
-    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['svs', 'svs_compose', 'svs_edit', 'svs_sing', 'svs_usage'])
+    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['svs', 'svs_sing'])
   })
   await check('registers the /svs route', () => {
     assert.equal(routes.length, 1)
@@ -1614,8 +1614,8 @@ try {
     )
     assert.deepEqual(library.getSong(song.id).lines.map((phrase) => phrase.lyric), before)
   })
-  await check('svs_edit stores a variant', async () => {
-    const value = await byName.svs_edit.execute({ songId: song.id, ops: [{ kind: 'transpose', range: 'p2', semitones: 2 }], name: 'high' }, {})
+  await check('svs edit stores a variant', async () => {
+    const value = JSON.parse(await run(`edit ${song.id} --name high --json`, JSON.stringify([{ kind: 'transpose', range: 'p2', semitones: 2 }])))
     assert.equal(value.variantId, 'v2')
     assert.equal(library.getSong(song.id).variants.length, 2)
   })
@@ -1689,10 +1689,53 @@ try {
   })
   await check('svs_sing passes on a note the compiler had to shorten', async () => {
     const variantId = `v${library.getSong(song.id).variants.length + 1}`
-    const variant = await byName.svs_edit.execute({ songId: song.id, ops: [{ kind: 'shift', range: 'p2', beats: -2.5 }], name: 'early' }, {})
+    const variant = JSON.parse(await run(`edit ${song.id} --name early --json`, JSON.stringify([{ kind: 'shift', range: 'p2', beats: -2.5 }])))
     assert.equal(variant.variantId, variantId)
     const value = await singAndCollect({ songId: song.id, variantId, lines: [{ line: 1, syllables: syllablesOf(song.notes.length) }], language: 'zh' })
     assert.match(value.warning, /note 8 was shortened by 0\.5 beat\(s\) because note 9 starts before it ends/)
+  })
+  await check('svs_sing treats an empty variantId as the original score', async () => {
+    const value = await singAndCollect({
+      songId: song.id,
+      variantId: '',
+      range: 'p1',
+      lines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }],
+      language: 'zh',
+    })
+    assert.equal(value.status, 'ready')
+    assert.equal(value.notes, 8)
+    assert.equal(Object.hasOwn(byName.svs_sing.parameters.properties, 'voice'), false)
+  })
+  await check('an unknown variantId names the variants a song has', async () => {
+    await assert.rejects(
+      () => byName.svs_sing.execute({
+        songId: song.id,
+        variantId: 'v99',
+        range: 'p1',
+        lines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }],
+        language: 'zh',
+      }, { signal: new AbortController().signal }),
+      /available variants: v\d+/,
+    )
+    const bare = library.copySong(song.id, { title: '无变体检查曲' })
+    library.updateSong(bare.id, (record) => { record.variants = [] })
+    try {
+      await assert.rejects(
+        () => byName.svs_sing.execute({
+          songId: bare.id,
+          variantId: 'v1',
+          range: 'p1',
+          lines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }],
+          language: 'zh',
+        }, { signal: new AbortController().signal }),
+        /has no variants; omit variantId/,
+      )
+      assert.match(await run(`song show ${bare.id}`), /variants: \(none\)/)
+      assert.match(await run(`song brief ${bare.id}`), /variants \(none\)/)
+      await assert.rejects(() => run(`song brief ${bare.id} --variant v1`), /has no variants; omit --variant/)
+    } finally {
+      library.removeSong(bare.id)
+    }
   })
   await check('svs_sing validates provider rules synchronously before submitting', async () => {
     const prev = library.readConfig()
@@ -1795,7 +1838,7 @@ try {
   await check('a new operation becomes usable and advertised', async () => {
     const capabilities = await run('caps')
     assert.match(capabilities, /harmonize/)
-    const value = await byName.svs_edit.execute({ songId: song.id, ops: [{ kind: 'harmonize', range: 'p1' }], name: 'harmony' }, {})
+    const value = JSON.parse(await run(`edit ${song.id} --name harmony --json`, JSON.stringify([{ kind: 'harmonize', range: 'p1' }])))
     assert.ok(value.notes > 12)
   })
   await check('selecting a new provider routes singing through it', async () => {
@@ -2038,7 +2081,7 @@ try {
     assert.match(value.output, /importers: midi/)
   })
   await check('invoke rejects an unknown tool with the available names', async () => {
-    await assert.rejects(() => embedded.invoke('svs_nope', {}), /unknown svs tool .*svs, svs_edit, svs_sing/)
+    await assert.rejects(() => embedded.invoke('svs_nope', {}), /unknown svs tool .*svs, svs_sing/)
   })
   await check('invoke reports a finished render through the settle hook', async () => {
     library.writeConfig({ synthProvider: 'gated' })
@@ -2523,6 +2566,7 @@ try {
     ],
   }
   let composedId = ''
+  const composeViaCli = async (payload) => JSON.parse(await run('compose --json', JSON.stringify(payload)))
   await check('compose tokens read fractions, default beats and MIDI numbers', () => {
     assert.deepEqual(composeModule.parseNoteTokens('C4 D4:1/2 R:1 60:0.25', 'line 1'), [
       { kind: 'note', midi: 60, beats: 1 },
@@ -2531,8 +2575,8 @@ try {
       { kind: 'note', midi: 60, beats: 0.25 },
     ])
   })
-  await check('svs_compose writes an ordinary singable song with explicit lines', async () => {
-    const value = await byName.svs_compose.execute(composedPayload, {})
+  await check('svs compose writes an ordinary singable song with explicit lines', async () => {
+    const value = await composeViaCli(composedPayload)
     assert.equal(value.created, true)
     assert.match(value.songId, /^sq_[0-9a-f]{10}$/)
     assert.equal(value.lines, 2)
@@ -2577,10 +2621,10 @@ try {
     })
     assert.equal(sung.status, 'ready')
     assert.equal(sung.notes, 6)
-    const edited = await byName.svs_edit.execute({ songId: composedId, ops: [{ kind: 'transpose', range: 'p2', semitones: 2 }], name: 'high' }, {})
+    const edited = JSON.parse(await run(`edit ${composedId} --name high --json`, JSON.stringify([{ kind: 'transpose', range: 'p2', semitones: 2 }])))
     assert.equal(edited.variantId, 'v1')
   })
-  await check('svs_compose fills missing lyrics with the default syllable', () => {
+  await check('compose fills missing lyrics with the default syllable', () => {
     const built = composeModule.buildComposedSong({
       title: '默认歌词测试',
       lines: [
@@ -2603,30 +2647,30 @@ try {
     })
     assert.equal(allDefault.record.id, explicit.record.id)
   })
-  await check('svs_compose returns the existing song for the same score', async () => {
-    const again = await byName.svs_compose.execute({ ...composedPayload, intro: '另一个简介' }, {})
+  await check('svs compose returns the existing song for the same score', async () => {
+    const again = await composeViaCli({ ...composedPayload, intro: '另一个简介' })
     assert.equal(again.created, false)
     assert.equal(again.songId, composedId)
     assert.equal(library.getSong(composedId).intro, '模型写的曲')
   })
-  await check('svs_compose validates lyrics, tokens, rests and limits', async () => {
+  await check('svs compose validates lyrics, tokens, rests and limits', async () => {
     const base = { title: '错误测试' }
     // defineTool's execute is async in DSH (both 0.2 and 0.3), so rejections
     // arrive as rejected promises when the real tool SDK is in use.
-    await assert.rejects(async () => byName.svs_compose.execute({ ...base, lines: [{ notes: 'C4:1 D4:1', lyrics: '晚' }] }, {}), /line 1 has 2 note\(s\).*1 syllable/)
-    await assert.rejects(async () => byName.svs_compose.execute({ ...base, lines: [{ notes: 'H9:1' }] }, {}), /not a pitch/)
-    await assert.rejects(async () => byName.svs_compose.execute({ ...base, lines: [{ notes: 'SP' }] }, {}), /singing token for svs_sing/)
-    await assert.rejects(async () => byName.svs_compose.execute({ ...base, lines: [{ notes: 'R:1 C4:1' }] }, {}), /line 1 starts with a rest/)
-    await assert.rejects(async () => byName.svs_compose.execute({ ...base, lines: [{ notes: 'C4:1 R:1' }] }, {}), /last line ends with a rest/)
-    await assert.rejects(async () => byName.svs_compose.execute({ ...base, lines: [{ notes: 'C4:3/0' }] }, {}), /zero denominator/)
-    await assert.rejects(async () => byName.svs_compose.execute({ ...base, bpm: 400, lines: [{ notes: 'C4:1' }] }, {}), /bpm must be/)
-    await assert.rejects(async () => byName.svs_compose.execute({ title: ' ', lines: [{ notes: 'C4:1' }] }, {}), /non-empty title/)
-    await assert.rejects(async () => byName.svs_compose.execute({ ...base, lines: [] }, {}), /at least one/)
-    await assert.rejects(async () => byName.svs_compose.execute({ ...base, lines: [{ notes: 'C4:1' }], meter: '4' }, {}), /meter/)
+    await assert.rejects(async () => composeViaCli({ ...base, lines: [{ notes: 'C4:1 D4:1', lyrics: '晚' }] }), /line 1 has 2 note\(s\).*1 syllable/)
+    await assert.rejects(async () => composeViaCli({ ...base, lines: [{ notes: 'H9:1' }] }), /not a pitch/)
+    await assert.rejects(async () => composeViaCli({ ...base, lines: [{ notes: 'SP' }] }), /singing token for svs_sing/)
+    await assert.rejects(async () => composeViaCli({ ...base, lines: [{ notes: 'R:1 C4:1' }] }), /line 1 starts with a rest/)
+    await assert.rejects(async () => composeViaCli({ ...base, lines: [{ notes: 'C4:1 R:1' }] }), /last line ends with a rest/)
+    await assert.rejects(async () => composeViaCli({ ...base, lines: [{ notes: 'C4:3/0' }] }), /zero denominator/)
+    await assert.rejects(async () => composeViaCli({ ...base, bpm: 400, lines: [{ notes: 'C4:1' }] }), /bpm must be/)
+    await assert.rejects(async () => composeViaCli({ title: ' ', lines: [{ notes: 'C4:1' }] }), /non-empty title/)
+    await assert.rejects(async () => composeViaCli({ ...base, lines: [] }), /at least one/)
+    await assert.rejects(async () => composeViaCli({ ...base, lines: [{ notes: 'C4:1' }], meter: '4' }), /meter/)
     assert.equal(library.listSongs().filter((entry) => entry.title === '错误测试').length, 0)
   })
-  await check('svs_compose warns on an out-of-voice range and a sub-sixteenth rest', async () => {
-    const value = await byName.svs_compose.execute({ title: '低音测试', lines: [{ notes: 'B1:1 R:0.05 C2:1' }] }, {})
+  await check('svs compose warns on an out-of-voice range and a sub-sixteenth rest', async () => {
+    const value = await composeViaCli({ title: '低音测试', lines: [{ notes: 'B1:1 R:0.05 C2:1' }] })
     assert.equal(value.created, true)
     assert.match(value.warning, /range B1–C2 is outside a typical singing voice/)
     assert.match(value.warning, /shorter than a sixteenth/)
@@ -2651,14 +2695,14 @@ try {
   if (composedId !== '') library.removeSong(composedId)
 
   console.log('\nusage')
-  await check('svs_usage reports the mock account as unlimited', async () => {
-    const value = await byName.svs_usage.execute({}, {})
+  await check('svs usage reports the mock account as unlimited', async () => {
+    const value = JSON.parse(await run('usage --json'))
     assert.equal(value.provider, 'mock')
     assert.equal(value.unlimited, true)
     assert.equal(value.usedCredits, 0)
-    assert.match(byName.svs_usage.output.render({}, value)[0].text, /remaining: unlimited/)
+    assert.match(await run('usage'), /remaining: unlimited/)
   })
-  await check('svs_usage projects a limited plan and renders the window', async () => {
+  await check('svs usage projects a limited plan and renders the window', async () => {
     const provider = {
       id: 'quota-stub',
       label: 'Quota stub',
@@ -2675,13 +2719,13 @@ try {
     const previous = library.readConfig().synthProvider
     library.writeConfig({ synthProvider: 'quota-stub' })
     try {
-      const value = await byName.svs_usage.execute({}, {})
+      const value = JSON.parse(await run('usage --json'))
       assert.equal(value.plan, '免费版')
       assert.equal(value.window, 'daily')
       assert.equal(value.remainingCredits, 8766)
       assert.equal(value.audioSeconds, 192)
       assert.equal(value.gpuSeconds, 66)
-      const text = byName.svs_usage.output.render({}, value)[0].text
+      const text = await run('usage')
       assert.match(text, /quota: daily 10,000 credit, resets 04:00 UTC\+08:00/)
       assert.match(text, /used: 1,234 credit · remaining: 8,766 credit/)
       assert.match(text, /this window: 42 calls \(40 ok, 2 failed\) · 3\.2 min audio · 1\.1 min gpu/)
@@ -2690,11 +2734,11 @@ try {
       dispose()
     }
   })
-  await check('svs_usage names a provider that cannot report usage', async () => {
+  await check('svs usage names a provider that cannot report usage', async () => {
     const previous = library.readConfig().synthProvider
     library.writeConfig({ synthProvider: 'http' })
     try {
-      await assert.rejects(() => byName.svs_usage.execute({}, {}), /不提供配额查询/)
+      await assert.rejects(() => run('usage'), /不提供配额查询/)
     } finally {
       library.writeConfig({ synthProvider: previous })
     }

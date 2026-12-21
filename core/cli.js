@@ -26,8 +26,9 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename } from 'node:path'
 import { findMedia, readConfig, readSource } from './library.js'
 import {
-  copySong, findVariant, listSongs, removeSong, requireSong, updateSong, MAX_INTRO, MAX_TITLE,
+  addVariant, copySong, findVariant, listSongs, removeSong, requireSong, updateSong, MAX_INTRO, MAX_TITLE,
 } from './library.js'
+import { readUsage, renderUsage } from './usage.js'
 import { analyze, learn } from './ingest.js'
 import { applyOps, durationSeconds, notesOfLine, parseLines, splitSyllables, breakPositionsAtGaps, buildLines } from './score.js'
 import { compose, composeSummary, renderComposed } from './compose.js'
@@ -173,6 +174,14 @@ export async function runArgv(tokens, input, { service, jobs, mediaUrl } = {}) {
 
   if (group === 'compose') {
     return { output: composeCommand(input, flags) }
+  }
+
+  if (group === 'edit') {
+    return { output: editCommand(verb, flags, input, service) }
+  }
+
+  if (group === 'usage') {
+    return { output: await usageCommand(flags, service) }
   }
 
   if (group === 'import') {
@@ -416,7 +425,7 @@ async function guideCommand(verb, rest, flags) {
 /**
  * Write a new song from one JSON score on stdin.
  *
- * The payload is the same object `svs_compose` takes, so a shell, a script or
+ * The payload is the same object the compose tool takes, so a shell, a script or
  * a base without a panel has the exact same capability as the model tool:
  * `svs compose < score.json`.
  *
@@ -438,6 +447,53 @@ function composeCommand(input, flags) {
   }
   const summary = composeSummary(compose(payload))
   return jsonWanted(flags) ? json(summary) : renderComposed(summary)
+}
+
+/**
+ * Build a variant from an ordered ops list. The ops JSON comes from `--ops`
+ * or stdin, so a shell, a script and the model's `svs` tool share one path.
+ *
+ * @param {string | undefined} id
+ * @param {Map<string, any>} flags
+ * @param {string | undefined} input
+ * @param {import('./service.js').SvsService | undefined} service
+ * @returns {string}
+ */
+function editCommand(id, flags, input, service) {
+  if (service === undefined) throw new Error('edit needs the service')
+  const song = requireSong(needId(id, 'edit <id> [--name N] [--ops JSON]'))
+  const raw = textFlag(flags, 'ops') ?? (typeof input === 'string' ? input.trim() : '')
+  if (raw === '') {
+    throw new Error('edit reads one ops JSON array from --ops or stdin, like [{"kind":"transpose","range":"p2","semitones":-2}]')
+  }
+  let ops
+  try {
+    ops = JSON.parse(raw)
+  } catch {
+    throw new Error('edit ops is not valid JSON; pass an array like [{"kind":"transpose","range":"p2","semitones":-2}]')
+  }
+  if (!Array.isArray(ops) || ops.length === 0) throw new Error('ops must contain at least one operation')
+  const edited = applyOps(service, song, ops)
+  const variantId = `v${(song.variants ?? []).length + 1}`
+  const rawName = flags.get('name')
+  const name = typeof rawName === 'string' && rawName.trim() !== '' ? rawName.trim().slice(0, MAX_TITLE) : variantId
+  addVariant(song.id, { id: variantId, name, ops, createdAt: new Date().toISOString() })
+  const value = { variantId, name, notes: edited.notes.length, lines: edited.lines.length }
+  return jsonWanted(flags)
+    ? json(value)
+    : `Variant ${variantId} "${name}" created (${value.notes} notes, ${value.lines} lines).`
+}
+
+/**
+ * The synth account's quota and usage, as text or `--json`.
+ * @param {Map<string, any>} flags
+ * @param {import('./service.js').SvsService | undefined} service
+ * @returns {Promise<string>}
+ */
+async function usageCommand(flags, service) {
+  if (service === undefined) throw new Error('usage needs the service')
+  const value = await readUsage(service, readConfig)
+  return jsonWanted(flags) ? json(value) : renderUsage(value)
 }
 
 /** @param {Map<string, any>} flags */
@@ -492,7 +548,7 @@ function songShow(id, flags) {
     ...(song.annotations ?? []).map((annotation) => (
       `    line ${annotation.line} [${annotationKindLabel(annotation.kind)}] ${truncate(annotation.text, 80)}`
     )),
-    ...(Array.isArray(song.variants) && song.variants.length === 0 ? [] : [`  variants: ${(song.variants ?? []).map((variant) => variant.id).join(', ')}`]),
+    `  variants: ${(song.variants ?? []).map((variant) => variant.id).join(', ') || '(none)'}`,
   ].join('\n')
 }
 
@@ -535,7 +591,7 @@ function songBrief(id, flags, service) {
     `${durationSeconds(notes, song.bpm).toFixed(1)}s`,
     `bpm ${song.bpm}`,
     `${song.meter.join('/')}`,
-    ...(variantId === undefined && variants.length > 0 ? [`variants ${variants.join(' ')}`] : []),
+    ...(variantId === undefined ? [`variants ${variants.length > 0 ? variants.join(' ') : '(none)'}`] : []),
   ].join(' · ')
   // A variant is re-segmented by its own edits, so base-song hints would point
   // at the wrong music; they stay on the base document (same rule as `lyrics show`).
@@ -905,9 +961,14 @@ function notesShow(id, flags, service) {
  * @throws {Error} On an unknown variant.
  */
 function scoreOf(song, variantId, service) {
-  if (variantId === undefined) return { notes: song.notes, lines: song.lines }
-  const variant = findVariant(song, variantId)
-  if (variant === undefined) throw new Error(`song ${song.id} has no variant ${JSON.stringify(variantId)}; "svs song show ${song.id}" lists them`)
+  const wanted = typeof variantId === 'string' && variantId.trim() !== '' ? variantId.trim() : undefined
+  if (wanted === undefined) return { notes: song.notes, lines: song.lines }
+  const variant = findVariant(song, wanted)
+  if (variant === undefined) {
+    const available = (song.variants ?? []).map((entry) => entry.id)
+    if (available.length === 0) throw new Error(`song ${song.id} has no variants; omit --variant to read the original score`)
+    throw new Error(`song ${song.id} has no variant ${JSON.stringify(wanted)}; available variants: ${available.join(', ')}`)
+  }
   if (service === undefined) throw new Error('reading a variant needs the service')
   const edited = applyOps(service, song, variant.ops)
   return { notes: edited.notes, lines: edited.lines }
@@ -1425,6 +1486,8 @@ export function helpText() {
     'svs guide [list|<name>] [--json]（技能库：内置+用户技能；guide compose=作曲/写谱流程，写新歌前先读）',
     'svs guide install <目录|SKILL.md|URL> [--name N] [--force] | remove <name>（添加/删除用户技能；URL 须指向原始 SKILL.md 文本）',
     'svs compose（stdin 读 JSON 谱面写新歌：{"title","bpm","lines":[{"notes":"E4:0.5 G4:0.5 A4:1","lyrics":"晚 风 轻"}]}；返回 songId）',
+    'svs edit <id> [--name N] [--ops JSON]（--ops 或 stdin 读 ops JSON 数组建变体；ops 见 caps，例 [{"kind":"transpose","range":"p4..p7","semitones":-2}]）',
+    'svs usage [--json]（查合成账户配额与用量：套餐、窗口、已用/剩余 credits、调用与音频/GPU 时长；只读）',
     'svs import analyze <file|sha256> | learn <sha256> <candId> [--title T] [--name F] [--transpose N]',
     'svs song brief <id|歌名> [--variant v2]（演唱前看这一屏：每行歌词/音符数/静音/标注 + range 与每行音节数）',
     'svs song list [--limit N] | show <id> | rename <id> <title> | intro <id> [<txt>（省略=清空）] | copy <id> [--title T]',

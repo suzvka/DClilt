@@ -95,7 +95,6 @@ export function learn(service, body) {
     ...(body.tempo === undefined ? {} : { tempo: Number(body.tempo) }),
     ...(Array.isArray(body.breaks) ? { breaks: body.breaks } : Array.isArray(body.lines) ? { lines: body.lines } : {}),
     phraseGapBeats: config.phraseGapBeats,
-    voice: typeof body.voice === 'string' ? body.voice : undefined,
   })
   applySyllableEdits(built.song, body.syllableEdits)
   if (body.annotations !== undefined) {

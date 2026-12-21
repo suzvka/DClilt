@@ -60,7 +60,7 @@ WRITE_OPS = frozenset({'edit', 'delete', 'create', 'config.save', 'media.clear'}
 # parallel reads really run in parallel; everything else is serialized because
 # two `svs` processes rewriting library.json at once would lose one edit.
 READ_COMMANDS = frozenset({
-    ('help', ''), ('caps', ''),
+    ('help', ''), ('caps', ''), ('usage', ''),
     ('song', 'list'), ('song', 'show'), ('song', 'brief'),
     ('lyrics', 'show'), ('notes', 'show'), ('annotations', 'show'),
 })
@@ -71,8 +71,8 @@ JOB_ID_RE = re.compile(r'^[A-Za-z0-9_-]+$')
 
 def _is_read_command(command):
     """True when a `svs` command string cannot write the library."""
-    parts = str(command or '').split()
-    if not parts or parts[0].startswith('-'):
+    parts = [part for part in str(command or '').split() if not part.startswith('-')]
+    if not parts:
         return True  # an empty command prints help
     if parts[0] == 'audio':
         return True
@@ -286,8 +286,6 @@ class SingingPlugin(Star):
                     '再交给 svs_sing。合成完成唤醒后或用户索要音频时，用 "audio <jobId>"（默认发语音，加 --mode file 发音频文件）将缓存音频发送到当前会话。'
                     'notes show 是音高视图，演唱不需要。'
                 )
-            if name in ('svs_edit', 'svs_compose') and not self.writes:
-                continue
             timeout = 60 if (name != 'svs_sing' or wake_main_agent is not None) else self.wait / 1000 + 15
             tools.append(SvsTool(name=name, description=spec['description'],
                                  parameters=spec['parameters'], plugin=self,
@@ -897,7 +895,7 @@ class SingingPlugin(Star):
                         return audio_args
                     return await self._deliver_audio(audio_args, agent)
             # Usage is a read too: it must not wait for a library write.
-            if name == 'svs_usage' or (name == 'svs' and _is_read_command(args.get('command'))):
+            if name == 'svs' and _is_read_command(args.get('command')):
                 data = await self.run(name, args)
             else:
                 async with self.lock:

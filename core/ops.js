@@ -4,7 +4,7 @@
  * Each one is an ordinary object satisfying {@link import('./contracts.js').EditOperation}:
  * it validates its own parameters, throws a message the model can act on, and
  * returns a new note array. Registering another operation elsewhere (a plugin
- * calling `ctx.svs.registerOperation(...)`) makes it available to `svs_edit`
+ * calling `ctx.svs.registerOperation(...)`) makes it available to `svs edit`
  * with no change here.
  *
  * @module svs/core/ops

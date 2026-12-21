@@ -49,18 +49,17 @@ the model discovers operations instead of matching schemas.
 
 | Tool | Purpose |
 |---|---|
-| `svs` | the song library: import (learn a score), list / show / rename / intro / copy / breaks / delete, lyrics and notes by line, line annotations, `guide` (read bundled core skills) |
-| `svs_compose` | write a new song directly from `pitch:beats` tokens per line (optionally with lyrics and per-line hints) |
-| `svs_edit` | build a variant from operations over line ranges |
+| `svs` | the whole library command line: import (learn a score) / compose a song, build a variant (`edit`), list / show / rename / intro / copy / breaks / delete, lyrics and notes by line, line annotations, quota `usage`, `audio`, `guide` (read bundled core skills) |
 | `svs_sing` | render a song or variant from per-note syllables and an explicit language (zh pinyin; other languages follow the voicebank), one entry per line — **waits for a real singing protocol** |
-| `svs_usage` | the synth account's quota and usage: plan, quota window, credits spent and left, plus the window's calls and audio/GPU seconds |
 
 ```
 svs caps
 svs guide [list|<name>] [--json]  # skill inventory + read one SKILL.md guide
 svs guide install <folder|file.md|url> [--name N] [--force]  # add a user skill (URL = raw SKILL.md)
 svs guide remove <name>            # remove a user skill; bundled skills stay
-svs compose                        # reads one JSON score from stdin (same payload as svs_compose)
+svs compose                        # reads one JSON score from stdin
+svs edit <id> [--name N] [--ops JSON]   # reads one ops JSON array from stdin or --ops; builds a variant
+svs usage [--json]                 # the synth account's quota and usage
 svs import analyze <file|sha256> [--json]
 svs import learn <sha256> <candidateId> [--title T] [--name FILE] [--transpose N] [--json]
 svs song brief <id|title> [--variant v2]   # what one singing call needs, on one screen
@@ -88,15 +87,15 @@ melody is the one judgement the importers deliberately never make, so the model 
 note created without a lyric — an imported line with no lyric event, or a composed line without `lyrics` — gets
 the default lyric `呐`, so a newly stored score always carries one syllable per note.
 
-A song can also be **written directly** instead of imported: `svs_compose` (or `svs compose` reading the same JSON
-on stdin) takes a title, tempo and explicit `lines`. Each line's `notes` is a whitespace-separated run of
+A song can also be **written directly** instead of imported: `svs compose` (one JSON score on stdin) takes a title,
+tempo and explicit `lines`. Each line's `notes` is a whitespace-separated run of
 `pitch:beats` tokens — `E4:1 G4:1 A4:0.5 R:1`; a pitch is a scientific name (`C4`, `F#4`, `Bb3`) or a MIDI number
 (`60`), `R` is a rest (it advances time without sounding), and `beats` may be a decimal or a fraction (`1/2`),
 defaulting to 1. Notes are laid end to end on one monophonic timeline, so no caller computes `start`; a line's
 optional `lyrics` must give exactly one syllable per note of that line (omitting it fills every note of the line
 with `呐`; optional `annotation` becomes a `sing` hint). The written song is an ordinary record — canonical
 `score` plus explicit `breaks` set by the line entries —
-so `song brief`, `lyrics`, `breaks`, `annotations`, `svs_edit` and `svs_sing` all apply. The same title/score
+so `song brief`, `lyrics`, `breaks`, `annotations`, `svs edit` and `svs_sing` all apply. The same title/score
 returns the existing song instead of storing a copy; a rest before the first note or after the last one is refused.
 
 The craft of composing lives in a bundled core skill, `skills/compose/SKILL.md`, not in the tool description: tempo,
@@ -174,7 +173,9 @@ pinyin and refuses a hanzi anywhere in the tokens, because the service's own dic
 other languages write one syllable per note in that language — English is one note per syllable, so split
 multi-syllable words (`hel lo`). Those tokens go out verbatim as `notes[].lyric`. `svs song brief` prints each
 line's note count and the `range` to sing (`--variant` reads a variant's lines); translate the text into the
-singing language yourself — the stored lyric lines stay display text. The whole sequence in one string is still
+singing language yourself — the stored lyric lines stay display text. `variantId` may be left out or empty to
+sing the original score; an unknown id is refused with the ids the song has (and a song without variants says so).
+The whole sequence in one string is still
 accepted when a caller already has it. `range` may be left out: the lines a caller names *are* the range it wants,
 so `lines: 1…11` sings the verse of a seventeen-line song instead of being refused for the lines it left out.
 
@@ -313,11 +314,11 @@ Annotations are hints the model reads before singing:
 → svs lyrics show sq_1a2b3c
 ```
 
-Singing and variants use the DCsynth v1 score synthesis API. Configure a voicebank and paste the Bearer credential in **合成服务设置**. The credential is a core setting (`core/settings.js`): the panel is one editor, `svs config set dcsynthToken --stdin` is another, and both validate and write the same file. It is saved only in the local dclilt config file; public config responses report `dcsynthTokenConfigured` and never return the value. Every note must have a lyric, and every `svs_sing` call must carry an explicit `language` plus one syllable per note in `syllables` (zh: toneless pinyin; other languages follow the voicebank's supported `singingLanguages`); use `SP` for rests and `AP` for breaths. The same credential reads the account's side of the deal: `svs_usage` asks `GET /v1/usage` for the plan, the quota window, the credits spent and left and the window's counters (calls, audio, GPU time), so a model can say how much room is left before a long render or after a 429. It only counts, so asking never spends anything. The call must name the language itself — there is no saved language setting and no server-side guess. An environment variable named by `synthKeyEnv` (default `DCSYNTH_API_TOKEN`) remains available as a server-side fallback.
+Singing and variants use the DCsynth v1 score synthesis API. Configure a voicebank and paste the Bearer credential in **合成服务设置**. The credential is a core setting (`core/settings.js`): the panel is one editor, `svs config set dcsynthToken --stdin` is another, and both validate and write the same file. It is saved only in the local dclilt config file; public config responses report `dcsynthTokenConfigured` and never return the value. Every note must have a lyric, and every `svs_sing` call must carry an explicit `language` plus one syllable per note in `syllables` (zh: toneless pinyin; other languages follow the voicebank's supported `singingLanguages`); use `SP` for rests and `AP` for breaths. The same credential reads the account's side of the deal: `svs usage` asks `GET /v1/usage` for the plan, the quota window, the credits spent and left and the window's counters (calls, audio, GPU time), so a model can say how much room is left before a long render or after a 429. It only counts, so asking never spends anything. The call must name the language itself — there is no saved language setting and no server-side guess. An environment variable named by `synthKeyEnv` (default `DCSYNTH_API_TOKEN`) remains available as a server-side fallback.
 
 ```
 把第二段副歌降两个半音再唱一遍
-→ svs_edit  [{ kind: 'transpose', range: 'p5..p8', semitones: -2 }] → v3
+→ svs edit sq_1a2b3c  (ops: [{ kind: 'transpose', range: 'p5..p8', semitones: -2 }]) → v3
 → svs_sing  { songId: 'sq_1a2b3c', variantId: 'v3', range: 'p5..p8', language: 'zh', lines: [{ line: 5, syllables: 'wan feng …' }] } → audio URL, or a jobId to collect
 ```
 
@@ -325,7 +326,7 @@ Singing and variants use the DCsynth v1 score synthesis API. Configure a voiceba
 
 `adapters/astrbot/` packages the same router as an AstrBot 4.29+ plugin. It registers `svs`
 (read-only by default) and `svs_sing`, which waits for a real render and sends the audio into the
-calling conversation; `allow_writes` adds `svs_edit` and `svs_compose`. It also serves the shared panel as a WebUI page
+calling conversation; `allow_writes` unlocks the write verbs of `svs` (compose, edit and the library writes). It also serves the shared panel as a WebUI page
 (**SVS 曲库**): two plugin Web APIs call `bin/svs-api.mjs` for list/edit/import and synth settings,
 with writes tied to the logged-in WebUI user. It needs Node.js 22.19+ on the AstrBot host and its
 own persistent `data_dir` — do not point it at a library a running DSH instance is writing.
@@ -381,7 +382,7 @@ A song is a document. Its musical content lives in a canonical `score` — a neu
 `{ version: 1, name, tempo, ticksPerBeat, notes: [{ id, start, length, midi, lyric, pinyin, groupId, phonemes? }] }`.
 Positions are ticks at 1000 ticks per beat, so the importer's three-decimal beats round-trip exactly. The only
 other stored musical field is `breaks`, the 0-based note indices that begin a line. Host metadata sits beside
-them: `title`, `intro`, `breaks`, `annotations`, `segmentation`, `variants`, `source`, `meter`, `voice`,
+them: `title`, `intro`, `breaks`, `annotations`, `segmentation`, `variants`, `source`, `meter`,
 `durationSec`, `createdAt`, `updatedAt` and a `manual` record of which fields a human or agent wrote. MIDI is an
 import format, not the stored representation. An annotation is `{ id, line, kind, text }`, where `line` is
 1-based, `kind` is `sing`, `section` or `general`, and `text` is one line. Moving breaks remaps each hint to the

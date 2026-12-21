@@ -9,12 +9,12 @@
  * line written without `lyrics` gets the default lyric on each of its notes,
  * so the stored score still has one syllable per note. The result is an
  * ordinary stored song — canonical `ScoreDoc` plus explicit `breaks` — and
- * every existing verb (song brief, lyrics, breaks, annotations, svs_edit,
+ * every existing verb (song brief, lyrics, breaks, annotations, svs edit,
  * svs_sing) works on it unchanged.
  *
  * The song id derives from the score itself (title, tempo, meter, lines and
  * their notes/lyrics), so the same score written twice returns the existing
- * song instead of storing a copy. `intro`, `voice` and per-line annotations are
+ * song instead of storing a copy. `intro` and per-line annotations are
  * metadata around that score and do not take part in the identity.
  *
  * @module svs/core/compose
@@ -135,7 +135,7 @@ function parseBeats(text, where, token) {
  * the library untouched and its message tells the caller which line or field
  * to fix.
  *
- * @param {unknown} payload `{ title, bpm?, meter?, intro?, voice?, lines: [{ notes, lyrics?, annotation? }] }`
+ * @param {unknown} payload `{ title, bpm?, meter?, intro?, lines: [{ notes, lyrics?, annotation? }] }`
  * @returns {{ record: object, warnings: string[] }}
  * @throws {Error} On a missing field, an unreadable token, a lyric mismatch, a rest before the first note or after the last one, or a broken limit.
  */
@@ -163,11 +163,6 @@ export function buildComposedSong(payload) {
     if (typeof input.intro !== 'string') throw new Error('intro must be a string')
     intro = input.intro.trim()
     if (intro.length > MAX_INTRO) throw new Error(`an intro is at most ${MAX_INTRO} characters (got ${intro.length})`)
-  }
-  let voice = ''
-  if (input.voice !== undefined && input.voice !== null && input.voice !== '') {
-    if (typeof input.voice !== 'string') throw new Error('voice must be a string')
-    voice = input.voice.trim()
   }
 
   if (!Array.isArray(input.lines) || input.lines.length === 0) {
@@ -296,7 +291,6 @@ export function buildComposedSong(payload) {
     breaks,
     annotations,
     segmentation: { mode: 'composed', gapBeats: config.phraseGapBeats, at: now },
-    ...(voice === '' ? {} : { voice }),
     ingest: { pipelineVersion: PIPELINE_VERSION, phraseGapBeats: config.phraseGapBeats, createdAt: now },
     createdAt: now,
     updatedAt: now,
@@ -317,7 +311,7 @@ export function buildComposedSong(payload) {
  * The same score and title always derive the same id: a repeated call returns
  * the stored song with `created: false` instead of storing a copy. Changing the
  * notes, lyrics, title, tempo or meter changes the id and creates a new song;
- * changing an existing song is what the edit verbs and `svs_edit` are for.
+ * changing an existing song is what the edit verbs and `svs edit` are for.
  *
  * @param {unknown} payload See {@link buildComposedSong}.
  * @returns {{ song: object, created: boolean, warnings: string[] }}
