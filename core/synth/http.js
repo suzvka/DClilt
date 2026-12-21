@@ -34,6 +34,20 @@
  * @param {() => { synthUrl: string, synthKeyEnv: string, timeoutMs?: number }} readConfig Read on every call, so settings changes apply without a restart.
  * @returns {SynthProvider}
  */
+function endpointOf(config) {
+  if (config.synthUrl === '') throw new Error('the HTTP synth provider has no endpoint yet; paste one in the SVS settings page')
+  let url
+  try {
+    url = new URL(config.synthUrl)
+  } catch {
+    throw new Error(`the configured synth URL ${JSON.stringify(config.synthUrl)} is not a valid URL`)
+  }
+  if (url.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(url.hostname)) {
+    throw new Error('the synth URL must use https (plain http is allowed only for loopback)')
+  }
+  return url
+}
+
 export function createHttpSynth(readConfig) {
   return {
     id: 'http',
@@ -47,18 +61,13 @@ export function createHttpSynth(readConfig) {
       }
     },
 
+    validate() {
+      endpointOf(readConfig())
+    },
+
     async synthesize(request, signal) {
       const config = readConfig()
-      if (config.synthUrl === '') throw new Error('the HTTP synth provider has no endpoint yet; paste one in the SVS settings page')
-      let url
-      try {
-        url = new URL(config.synthUrl)
-      } catch {
-        throw new Error(`the configured synth URL ${JSON.stringify(config.synthUrl)} is not a valid URL`)
-      }
-      if (url.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(url.hostname)) {
-        throw new Error('the synth URL must use https (plain http is allowed only for loopback)')
-      }
+      const url = endpointOf(config)
 
       const token = process.env[config.synthKeyEnv] ?? ''
       const timeout = AbortSignal.timeout(config.timeoutMs ?? 120_000)

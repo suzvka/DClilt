@@ -36,6 +36,16 @@ except ImportError:  # 4.29: the documented Quart compatibility surface
     def error_response(message, status_code=400):
         return jsonify({'error': message}), status_code
 
+try:  # AstrBot >= 4.30 programmatic agent wakeup
+    from astrbot.core.agent_wakeup import wake_main_agent
+except ImportError:  # 4.29
+    wake_main_agent = None
+
+try:  # AstrBot >= 4.30 background task tracking & stop signal
+    from astrbot.core.utils.active_event_registry import active_event_registry
+except ImportError:  # 4.29
+    active_event_registry = None
+
 PLUGIN = 'astrbot_plugin_dclilt'
 ROOT = Path(__file__).resolve().parent
 CLI = ROOT / 'vendor' / 'bin' / 'svs.mjs'
@@ -175,10 +185,11 @@ class SvsTool(FunctionTool[AstrAgentContext]):
 
 
 class SingingPlugin(Star):
-    """Expose the shared `svs` command router as blocking AstrBot tools.
+    """Expose the shared `svs` tool catalog to AstrBot.
 
-    A call starts one Node process with the plugin's library, waits for it and
-    (for `svs_sing`) sends the produced audio into the calling conversation.
+    `svs_sing` validates synchronously, returns a registered `jobId` immediately,
+    renders in the background into `media/<jobId>.<ext>`, and wakes the main
+    agent when settled so the model decides how to deliver via `svs_audio`.
     """
 
     def __init__(self, context, config=None):
@@ -194,6 +205,8 @@ class SingingPlugin(Star):
         self.writes = cfg.get('allow_writes') is True
         self.lock = asyncio.Lock()
         self.active = set()
+        self.tasks = set()
+        self.jobs = {}
         self.closed = False
         self.names = set()
         self.seen = set()
@@ -204,19 +217,22 @@ class SingingPlugin(Star):
         for spec in specs:
             name = spec['name']
             if name == 'svs_sing':
-                # Blocking mode has no job to collect: the call itself waits and
-                # delivers the audio, so a model must not retry or poll.
-                spec['parameters']['properties'].pop('jobId', None)
                 spec['parameters']['required'] = ['songId', 'lines', 'language']
                 spec['parameters']['properties']['songId']['description'] = '歌曲 id 或歌名（精确或不歧义的前缀）'
                 spec['description'] = (
-                    '演唱曲库中的歌曲或变体，按行提交歌词：lines 为每行一项 {"line": 2, "syllables": "wan feng chuan guo"}，'
+                    '异步提交演唱任务，按行提交歌词：lines 为每行一项 {"line": 2, "syllables": "wan feng chuan guo"}，'
                     '每行一个音符一个发音音节，数量必须与该行音符数一致；必须显式传 language（歌词语言短码，如 zh、en，须为所选声库支持的演唱语言）：'
                     'zh 写无声调拼音（汉字被拒），en 写英文音节（一音符一音节、多音节词拆开填写，如 "hel lo"），其他语言同理；'
                     '休止写 SP、呼吸写 AP。'
                     '行号、每行音符数与 range 取自 svs 的 "song brief <id 或歌名>"；不传 range 时按 lines 覆盖的行推断。'
                     '可选 breatheAfter 只取 brief 末行 breathe 列出的音符号（行末静音要先让 0.3 秒给下一句，不可用的位置会被拒绝）。'
-                    '等待合成结束并自动把音频发送到当前会话，成功后不要重复调用。'
+                    '校验通过后立即返回已提交与 jobId（即缓存索引），后台合成完成后会自动唤醒你，届时请由你调用 svs_audio 决定发送语音或音频文件；请勿轮询或重复提交。'
+                )
+            elif name == 'svs_audio':
+                spec['description'] = (
+                    '按 jobId 从缓存查找并将已合成的音频发送到当前会话。'
+                    '合成完成唤醒后，或用户后续索要音频文件时调用：'
+                    'mode="voice"（默认）发送语音消息，mode="file" 发送音频文件。'
                 )
             elif name == 'svs' and not self.writes:
                 spec['description'] = (
@@ -225,7 +241,7 @@ class SingingPlugin(Star):
                 )
             if name in ('svs_edit', 'svs_compose') and not self.writes:
                 continue
-            timeout = self.wait / 1000 + 15 if name == 'svs_sing' else 60
+            timeout = 60 if (name != 'svs_sing' or wake_main_agent is not None) else self.wait / 1000 + 15
             tools.append(SvsTool(name=name, description=spec['description'],
                                  parameters=spec['parameters'], plugin=self,
                                  execution_timeout=timeout))
@@ -564,51 +580,269 @@ class SingingPlugin(Star):
             '\n' + json.dumps(candidates, ensure_ascii=False)
         )
 
+    def _remember_job(self, job_id, entry):
+        self.jobs.pop(job_id, None)
+        self.jobs[job_id] = entry
+        while len(self.jobs) > 64:
+            self.jobs.pop(next(iter(self.jobs)))
+
+    async def _reap(self, proc):
+        self.active.discard(proc)
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+    async def _spawn_sing(self, args):
+        """Start one async-streaming `svs_sing` Node process and read its submit line."""
+        if self.closed:
+            raise RuntimeError('插件已关闭')
+        cmd = [self.node, str(CLI), '--data-dir', str(self.home), 'tool', 'svs_sing', '--async', '--wait', str(self.wait)]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        self.active.add(proc)
+        try:
+            if self.closed:
+                raise RuntimeError('插件已关闭')
+            payload = json.dumps(args, ensure_ascii=False).encode('utf-8')
+            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+            proc.stdin.write(payload)
+            await proc.stdin.drain()
+            proc.stdin.close()
+            line = await asyncio.wait_for(proc.stdout.readline(), 30)
+            if not line:
+                err = await proc.stderr.read()
+                await proc.wait()
+                detail = err.decode('utf-8', 'replace').replace(str(self.home), '<svs>')[:300]
+                raise RuntimeError(detail or f'exit code {proc.returncode}')
+            try:
+                first = json.loads(line)
+            except json.JSONDecodeError:
+                raise RuntimeError('svs 返回了无法解析的结果') from None
+            return proc, first
+        except Exception:
+            await self._reap(proc)
+            raise
+
+    async def _read_settled(self, proc, job_id):
+        """Read the second NDJSON line (final render result) and reap the child."""
+        try:
+            assert proc.stdout is not None and proc.stderr is not None
+            line = await asyncio.wait_for(proc.stdout.readline(), self.wait / 1000 + 10)
+            if not line:
+                err = await proc.stderr.read()
+                await proc.wait()
+                detail = err.decode('utf-8', 'replace').replace(str(self.home), '<svs>')[:300]
+                return {'status': 'failed', 'jobId': job_id, 'error': detail or '合成进程异常结束'}
+            await proc.wait()
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                return {'status': 'failed', 'jobId': job_id, 'error': 'svs 返回了无法解析的结果'}
+        except asyncio.TimeoutError:
+            return {'status': 'failed', 'jobId': job_id, 'error': '合成等待超时。'}
+        finally:
+            await self._reap(proc)
+
+    def _settled_prompt(self, data, job_id, fallback_title, lines):
+        title = data.get('title') or fallback_title or '这首歌'
+        if data.get('status') != 'ready':
+            err = str(data.get('error') or '未知错误')[:300]
+            return (
+                f'[SVS] 《{title}》合成失败（jobId: {job_id}）：{err}。'
+                '请告知用户失败原因，或调整参数后重试。'
+            )
+        detail = _sung_receipt(data, lines)
+        tail = f'，{detail}' if detail else ''
+        warning = data.get('warning')
+        note = f'（注意：{warning}）' if warning else ''
+        if data.get('file'):
+            return (
+                f'[SVS] 《{title}》合成完成（jobId: {job_id}{tail}）{note}。'
+                '音频已存入缓存。请由你决定如何回复用户，并调用 svs_audio '
+                f'（jobId="{job_id}"，mode="voice" 发语音消息或 mode="file" 发音频文件）将音频发送给用户。'
+            )
+        if data.get('url'):
+            return (
+                f'[SVS] 《{title}》合成完成（jobId: {job_id}{tail}）{note}。'
+                f'音频链接：{data["url"]}。请决定如何回复用户。'
+            )
+        return f'[SVS] 《{title}》合成结束（jobId: {job_id}），但未返回音频文件。'
+
+    async def _watch_sing(self, proc, job_id, first, lines, umo, source_event, agent_session, role, stop_signal):
+        data = await self._read_settled(proc, job_id)
+        title = data.get('title') or first.get('title') or '这首歌'
+        self._remember_job(job_id, {
+            'status': data.get('status') or 'failed',
+            'title': title,
+            'lines': lines,
+            'notes': data.get('notes'),
+            'seconds': data.get('seconds'),
+            'warning': data.get('warning'),
+            'file': data.get('file'),
+            'url': data.get('url'),
+            'error': data.get('error'),
+        })
+        if self.closed or (stop_signal is not None and stop_signal.is_set()):
+            return
+        if wake_main_agent is None or not umo:
+            return
+        prompt = self._settled_prompt(data, job_id, title, lines)
+        try:
+            await wake_main_agent(
+                self.context,
+                umo=umo,
+                source='plugin',
+                source_id=job_id,
+                user_prompt=prompt,
+                role=role,
+                source_event=source_event,
+                agent_session=agent_session,
+                stop_signal=stop_signal,
+            )
+        except Exception:
+            logger.exception('SVS: wake_main_agent failed for %s', job_id)
+
+    async def _submit_sing(self, args, agent):
+        if not getattr(agent, 'send_to_user', True):
+            return '当前会话禁止发送音频。'
+        proc, first = await self._spawn_sing(args)
+        status = first.get('status')
+        job_id = first.get('jobId')
+        title = first.get('title') or '这首歌'
+        lines = args.get('lines')
+        if status == 'failed':
+            await self._reap(proc)
+            return '合成失败：' + str(first.get('error') or '未知错误')[:300]
+        if status == 'ready' and job_id:
+            await self._reap(proc)
+            self._remember_job(job_id, {
+                'status': 'ready',
+                'title': title,
+                'lines': lines,
+                'notes': first.get('notes'),
+                'seconds': first.get('seconds'),
+                'warning': first.get('warning'),
+                'file': first.get('file'),
+                'url': first.get('url'),
+            })
+            return self._settled_prompt(first, job_id, title, lines)
+        if status != 'pending' or not job_id:
+            await self._reap(proc)
+            return '合成提交异常，请稍后重试。'
+
+        self._remember_job(job_id, {'status': 'pending', 'title': title, 'lines': lines})
+        event = getattr(agent, 'event', None)
+        umo = getattr(event, 'unified_msg_origin', None) if event is not None else None
+        if wake_main_agent is not None and umo:
+            agent_session = getattr(agent, 'agent_session', None)
+            role = getattr(event, 'role', None) or 'member'
+            stop_signal = (
+                active_event_registry.get_background_stop_signal(event)
+                if active_event_registry is not None and event is not None
+                else None
+            )
+            task = asyncio.create_task(self._watch_sing(
+                proc, job_id, first, lines, umo, event, agent_session, role, stop_signal
+            ))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+            if active_event_registry is not None and event is not None:
+                active_event_registry.register_background_task(event, task)
+            eta = first.get('etaSeconds')
+            eta_part = f'，预计约 {eta}s' if isinstance(eta, (int, float)) else ''
+            return (
+                f'已提交《{title}》合成任务（jobId: {job_id}{eta_part}）。'
+                '后台合成完成后会自动唤醒你并提供缓存索引，届时请调用 svs_audio 决定发送语音或音频文件；请勿轮询。'
+            )
+
+        # Fallback for AstrBot < 4.30 (no wake_main_agent): wait for the second line
+        # in this turn and return the cache index so the model still decides how to send.
+        data = await self._read_settled(proc, job_id)
+        self._remember_job(job_id, {
+            'status': data.get('status') or 'failed',
+            'title': data.get('title') or title,
+            'lines': lines,
+            'notes': data.get('notes'),
+            'seconds': data.get('seconds'),
+            'warning': data.get('warning'),
+            'file': data.get('file'),
+            'url': data.get('url'),
+            'error': data.get('error'),
+        })
+        return self._settled_prompt(data, job_id, title, lines)
+
+    async def _deliver_audio(self, args, agent):
+        if not getattr(agent, 'send_to_user', True):
+            return '当前会话禁止发送音频。'
+        job_id = str(args.get('jobId') or '').strip()
+        if not job_id:
+            return 'svs_audio 需要 jobId。'
+        mode = 'file' if args.get('mode') == 'file' else 'voice'
+        tracked = self.jobs.get(job_id)
+        if tracked is not None:
+            if tracked.get('status') == 'pending':
+                return f'任务 {job_id} 仍在后台合成中，完成后会自动唤醒你，请勿轮询。'
+            if tracked.get('status') == 'failed':
+                return f'任务 {job_id} 合成失败：' + str(tracked.get('error') or '未知错误')[:300]
+
+        data = await self.run('svs_audio', {'jobId': job_id, 'mode': mode})
+        status = data.get('status')
+        if status == 'pending':
+            return f'任务 {job_id} 仍在后台合成中，完成后会自动唤醒你，请勿轮询。'
+        if status == 'failed':
+            return f'任务 {job_id} 合成失败：' + str(data.get('error') or '未知错误')[:300]
+        if status == 'missing':
+            if tracked is not None and tracked.get('url'):
+                return '音频链接：' + str(tracked['url'])
+            return str(data.get('error') or f'未在缓存中找到任务 {job_id} 对应的音频文件。')
+        if status != 'ready':
+            return f'音频 {job_id} 状态异常，请稍后重试。'
+        if not data.get('file'):
+            if data.get('url'):
+                return '音频链接：' + str(data['url'])
+            return '合成结果没有音频文件。'
+        try:
+            path = Path(data['file']).resolve(strict=True)
+        except OSError:
+            return '音频文件不存在。'
+        media = (self.home / 'media').resolve()
+        if path.parent != media or not path.is_file():
+            return '无效的音频路径。'
+        as_voice = mode == 'voice' and path.suffix.lower() == '.wav'
+        item = Record.fromFileSystem(path) if as_voice else File(name=path.name, file=str(path))
+        chain = MessageChain(chain=[item])
+        sent = await self.context.send_message(agent.event.unified_msg_origin, chain)
+        if sent is False:
+            return '音频已找到，但当前平台未接受发送。'
+        title = (tracked.get('title') if tracked else None) or data.get('title') or job_id
+        detail = _sung_receipt(tracked or data, tracked.get('lines') if tracked else None)
+        warning = (tracked.get('warning') if tracked else None) or data.get('warning')
+        kind = '语音' if as_voice else '音频文件'
+        tail = f'：{detail}' if detail else ''
+        note = f'（注意：{warning}）' if warning else ''
+        return f'已以{kind}形式发送《{title}》到当前会话（jobId: {job_id}）{tail}{note}。'
+
     async def invoke(self, name, args, agent):
         try:
             if name not in self.names:
                 return 'SVS: 未知工具。'
             if name == 'svs_sing':
-                if not getattr(agent, 'send_to_user', True):
-                    return '当前会话禁止发送语音。'
+                return await self._submit_sing(args, agent)
+            if name == 'svs_audio':
+                return await self._deliver_audio(args, agent)
+            # Usage is a read too: it must not wait for a library write.
+            if name == 'svs_usage' or (name == 'svs' and _is_read_command(args.get('command'))):
                 data = await self.run(name, args)
             else:
-                # Usage is a read too: it must not wait for a library write.
-                if name == 'svs_usage' or (name == 'svs' and _is_read_command(args.get('command'))):
+                async with self.lock:
                     data = await self.run(name, args)
-                else:
-                    async with self.lock:
-                        data = await self.run(name, args)
-                if 'output' in data:
-                    return data['output']
-                return json.dumps(data, ensure_ascii=False)
-            if data.get('status') == 'failed':
-                return '合成失败：' + str(data.get('error') or '未知错误')[:300]
-            if data.get('status') != 'ready':
-                return '合成未完成，请稍后重试。'
-            if not data.get('file'):
-                if data.get('url'):
-                    return '音频链接：' + str(data['url'])
-                return '合成结果没有音频文件。'
-            try:
-                path = Path(data['file']).resolve(strict=True)
-            except OSError:
-                return '音频文件不存在。'
-            media = (self.home / 'media').resolve()
-            if path.parent != media or not path.is_file():
-                return '无效的音频路径。'
-            item = Record.fromFileSystem(path) if path.suffix.lower() == '.wav' \
-                else File(name=path.name, file=str(path))
-            chain = MessageChain(chain=[item])
-            sent = await self.context.send_message(agent.event.unified_msg_origin, chain)
-            if sent is False:
-                return '音频已生成，但当前平台未接受发送。'
-            title = data.get('title') or '这首歌'
-            detail = _sung_receipt(data, args.get('lines'))
-            warning = data.get('warning')
-            tail = f'：{detail}' if detail else ''
-            note = f'（注意：{warning}）' if warning else ''
-            return f'已发送《{title}》到当前会话{tail}{note}。'
+            if 'output' in data:
+                return data['output']
+            return json.dumps(data, ensure_ascii=False)
         except asyncio.TimeoutError:
             return '合成等待超时。'
         except FileNotFoundError:
@@ -621,6 +855,11 @@ class SingingPlugin(Star):
 
     async def terminate(self):
         self.closed = True
+        for task in list(self.tasks):
+            task.cancel()
+        if self.tasks:
+            await asyncio.gather(*list(self.tasks), return_exceptions=True)
+        self.tasks.clear()
         for proc in list(self.active):
             if proc.returncode is None:
                 proc.kill()

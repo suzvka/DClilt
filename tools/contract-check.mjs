@@ -123,17 +123,39 @@ contract(byName.svs, await run(`import analyze ${sha} --json`))
 contract(byName.svs, await run(`import learn ${sha} ${imported.candidates[0].id} --title "Contract Import" --json`))
 contract(byName.svs_edit, await byName.svs_edit.execute({ songId: song.id, ops: [{ kind: 'transpose', range: 'all', semitones: 2 }], name: 'high' }, {}))
 contract(byName.svs_compose, await byName.svs_compose.execute({ title: 'Contract Compose', bpm: 96, lines: [{ notes: 'C4:1 D4:1 E4:2', lyrics: '啦 啦 啦' }] }, {}))
-contract(byName.svs_sing, await byName.svs_sing.execute({ songId: song.id, syllables: song.notes.map(() => 'la').join(' '), language: 'zh' }, { signal }))
+const singLines = song.lines.map((line, index) => ({
+  line: index + 1,
+  syllables: Array.from({ length: line.last - line.first + 1 }, () => 'la').join(' '),
+}))
+const submitted = await byName.svs_sing.execute({ songId: song.id, lines: singLines, language: 'zh' }, { signal })
+contract(byName.svs_sing, submitted)
+let audio = await byName.svs_audio.execute({ jobId: submitted.jobId, mode: 'file' }, {})
+for (let i = 0; i < 100 && audio.status === 'pending'; i++) {
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  audio = await byName.svs_audio.execute({ jobId: submitted.jobId, mode: 'file' }, {})
+}
+contract(byName.svs_audio, audio)
+assert.equal(audio.status, 'ready')
+contract(byName.svs_audio, await byName.svs_audio.execute({ jobId: 'j_missing_00000000' }, {}))
 contract(byName.svs_usage, await byName.svs_usage.execute({}, {}))
 
-// The other two branches of the svs_sing union, which the happy path cannot reach.
+// The other branches of the svs_sing and svs_audio unions.
 for (const shape of [
-  { status: 'pending', jobId: 'j1', etaSeconds: 12, hint: 'still rendering' },
-  { status: 'pending', jobId: 'j2' },
-  { status: 'failed', error: 'the synth service answered 500' },
+  { status: 'ready', jobId: 'j_1_abcdef01', title: 'Contract Song', notes: 4, seconds: 2.5, provider: 'mock', url: 'http://127.0.0.1/svs/media/j_1_abcdef01.wav' },
+  { status: 'pending', jobId: 'j_1_abcdef01', etaSeconds: 12, hint: 'still rendering' },
+  { status: 'pending', jobId: 'j_2_abcdef02' },
+  { status: 'failed', jobId: 'j_3_abcdef03', error: 'the synth service answered 500' },
 ]) {
   const violations = validateJsonSchemaValue(byName.svs_sing.output.schema, shape, '')
   assert.deepEqual(violations, [], `svs_sing ${shape.status} shape violates its schema: ${violations.join('; ')}`)
+}
+for (const shape of [
+  { status: 'pending', jobId: 'j_1_abcdef01', hint: 'still rendering' },
+  { status: 'failed', jobId: 'j_2_abcdef02', error: 'the synth service answered 500' },
+  { status: 'missing', jobId: 'j_3_abcdef03', error: 'not found' },
+]) {
+  const violations = validateJsonSchemaValue(byName.svs_audio.output.schema, shape, '')
+  assert.deepEqual(violations, [], `svs_audio ${shape.status} shape violates its schema: ${violations.join('; ')}`)
 }
 
 // A route round trip, so the panel path is covered too.

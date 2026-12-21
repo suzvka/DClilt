@@ -9,8 +9,8 @@
  *                      canonical ScoreDoc in `score` plus its line breaks
  *                      (`breaks`) (library version 6)
  * sources/<sha>.mid    immutable uploaded score bytes, content-addressed
- * media/<sha>.<ext>    rendered audio cache, pruned oldest-first past
- *                      `mediaCacheLimitMB`
+ * media/<id>.<ext>     rendered audio cache keyed by job id (or content hash),
+ *                      pruned oldest-first past `mediaCacheLimitMB`
  * ```
  *
  * Storing the original bytes content-addressed is what makes `pipelineVersion`
@@ -56,8 +56,6 @@ export const DEFAULT_CONFIG = {
   synthConcurrency: 3,
   /** Extra attempts for one phrase whose failure looks transient. */
   synthRetries: 2,
-  /** How long `svs_sing` blocks before answering "still rendering" instead. */
-  singWaitMs: 20_000,
   // Legacy keys kept for CLI backward compat; normalizeConfig strips them.
   dcsynthToken: '',
   dcsynthSinger: '',
@@ -272,31 +270,94 @@ export function readSource(sha) {
   return readFileSync(join(svsHome(), 'sources', `${sha}.mid`))
 }
 
+const MEDIA_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,47}$/i
+const MEDIA_NAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i
+
 /**
- * Persist a rendered audio buffer under the media directory.
+ * Persist a rendered audio buffer under the media directory, atomically named
+ * by `id` (or content hash when omitted).
  *
  * The directory is a cache: once it grows past `mediaCacheLimitMB` the oldest
  * files are removed, never the one just stored.
  * @param {Uint8Array} bytes
  * @param {string} format File extension without a dot.
+ * @param {string} [id] Optional job id used as the file stem.
  * @returns {{ name: string, file: string }} Route-relative name and absolute path.
  */
-export function putMedia(bytes, format) {
+export function putMedia(bytes, format, id) {
   const dir = ensureDir('media')
-  const sha = createHash('sha256').update(bytes).digest('hex').slice(0, 16)
+  let stem
+  if (id !== undefined) {
+    if (typeof id !== 'string' || !MEDIA_ID_PATTERN.test(id)) throw new Error('invalid media id')
+    stem = id
+  } else {
+    stem = createHash('sha256').update(bytes).digest('hex').slice(0, 16)
+  }
   const safe = /^[a-z0-9]{1,8}$/i.test(format) ? format.toLowerCase() : 'bin'
-  const name = `${sha}.${safe}`
+  const name = `${stem}.${safe}`
   const file = join(dir, name)
-  if (!existsSync(file)) writeFileSync(file, bytes)
+  if (!existsSync(file)) {
+    const tmp = join(dir, `.${name}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`)
+    writeFileSync(tmp, bytes)
+    renameSync(tmp, file)
+  }
   pruneMedia(readConfig().mediaCacheLimitMB * 1024 * 1024, { keep: name })
   return { name, file }
 }
 
 /** @param {string} name @returns {string} */
 export function mediaPath(name) {
-  const safe = /^[a-z0-9.]{1,64}$/i.exec(name)
-  if (safe === null) throw new Error('invalid media name')
-  return join(svsHome(), 'media', safe[0])
+  if (typeof name !== 'string' || !MEDIA_NAME_PATTERN.test(name) || name.includes('..')) {
+    throw new Error('invalid media name')
+  }
+  return join(svsHome(), 'media', name)
+}
+
+/**
+ * Locate one cached audio file by job id (or exact cached file name).
+ *
+ * @param {string} id
+ * @returns {{ name: string, file: string, format: string, bytes: number, mtimeMs: number } | undefined}
+ */
+export function findMedia(id) {
+  if (typeof id !== 'string' || id.trim() === '') return undefined
+  const key = id.trim()
+  const dir = join(svsHome(), 'media')
+  if (!existsSync(dir)) return undefined
+
+  if (key.includes('.')) {
+    let file
+    try { file = mediaPath(key) } catch { return undefined }
+    const stat = statSync(file, { throwIfNoEntry: false })
+    if (stat?.isFile() !== true) return undefined
+    const dot = key.lastIndexOf('.')
+    return {
+      name: key,
+      file,
+      format: dot >= 0 ? key.slice(dot + 1).toLowerCase() : 'bin',
+      bytes: stat.size,
+      mtimeMs: stat.mtimeMs,
+    }
+  }
+
+  if (!MEDIA_ID_PATTERN.test(key)) return undefined
+  const prefix = `${key}.`
+  for (const name of readdirSync(dir)) {
+    if (!name.startsWith(prefix) || name.startsWith('.')) continue
+    const ext = name.slice(prefix.length)
+    if (!/^[a-z0-9]{1,8}$/i.test(ext)) continue
+    const file = join(dir, name)
+    const stat = statSync(file, { throwIfNoEntry: false })
+    if (stat?.isFile() !== true) continue
+    return {
+      name,
+      file,
+      format: ext.toLowerCase(),
+      bytes: stat.size,
+      mtimeMs: stat.mtimeMs,
+    }
+  }
+  return undefined
 }
 
 /**
@@ -309,6 +370,7 @@ export function mediaUsage() {
   let count = 0
   let bytes = 0
   for (const name of readdirSync(dir)) {
+    if (name.startsWith('.')) continue
     const stat = statSync(join(dir, name), { throwIfNoEntry: false })
     if (stat?.isFile() !== true) continue
     count++
@@ -329,6 +391,7 @@ export function pruneMedia(maxBytes, { keep } = {}) {
   const entries = []
   let total = 0
   for (const name of readdirSync(dir)) {
+    if (name.startsWith('.')) continue
     const stat = statSync(join(dir, name), { throwIfNoEntry: false })
     if (stat?.isFile() !== true) continue
     entries.push({ name, bytes: stat.size, mtimeMs: stat.mtimeMs })

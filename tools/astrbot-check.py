@@ -86,11 +86,11 @@ class Upload:
         Path(path).write_bytes(self._data)
 
 
-def load(folder, legacy=False):
+def load(folder, legacy=False, wakeups=None):
     """Load main.py with the smallest AstrBot surface it imports.
 
-    `legacy` drops `astrbot.api.agents` and `astrbot.api.web`, forcing the
-    4.29 fallback imports (Quart for the Web API).
+    `legacy` drops `astrbot.api.agents`, `astrbot.api.web`, and the 4.30
+    wakeup/registry modules, forcing the 4.29 fallback path.
     """
     code = folder / 'main.py'
     names = [
@@ -99,7 +99,11 @@ def load(folder, legacy=False):
         'quart',
     ]
     if not legacy:
-        names += ['astrbot.api.agents', 'astrbot.api.web']
+        names += [
+            'astrbot.api.agents', 'astrbot.api.web',
+            'astrbot.core.agent_wakeup', 'astrbot.core.utils',
+            'astrbot.core.utils.active_event_registry',
+        ]
     modules = {name: ModuleType(name) for name in names}
     modules['astrbot.api'].FunctionTool = Tool
     modules['astrbot.api'].logger = __import__('logging').getLogger('test')
@@ -122,6 +126,20 @@ def load(folder, legacy=False):
         modules['astrbot.api.web'].json_response = lambda value: value
         modules['astrbot.api.web'].error_response = (
             lambda message, status_code=400: {'error': message, 'status': status_code})
+
+        recorded = wakeups if wakeups is not None else []
+        stop_signals = {}
+        registered_tasks = []
+
+        async def fake_wake(ctx, **kwargs):
+            recorded.append((ctx, kwargs))
+
+        modules['astrbot.core.agent_wakeup'].wake_main_agent = fake_wake
+        modules['astrbot.core.utils.active_event_registry'].active_event_registry = SimpleNamespace(
+            get_background_stop_signal=lambda ev: stop_signals.setdefault(id(ev), asyncio.Event()),
+            register_background_task=lambda ev, task: registered_tasks.append((ev, task)),
+            tasks=registered_tasks,
+        )
     for name in ('astrbot.core', 'astrbot.core.agent', 'astrbot.core.agent.run_context',
                  'astrbot.core.agent.message', 'astrbot.core.astr_agent_context'):
         modules.setdefault(name, ModuleType(name))
@@ -198,21 +216,25 @@ async def check(folder, port):
     cli('config', 'set', 'synthProvider', 'http')
     cli('config', 'set', 'synthKeyEnv', 'SVS_EMPTY_TEST_ENV')
     cli('config', 'set', 'synthUrl', f'http://127.0.0.1:{port}/')
-    cli('config', 'set', 'singWaitMs', '5')
 
-    # 4.30 layout: read-only by default, no edit tool, no jobId to poll.
+    # 4.30 layout: read-only by default, async svs_sing + svs_audio delivery tool.
     tools = {}
+    wakeups = []
     service = host(tools)
-    bot = load(folder)(service, {'data_dir': str(home), 'wait_ms': 5000})
+    bot = load(folder, wakeups=wakeups)(service, {'data_dir': str(home), 'wait_ms': 5000})
     assert [r.route for r in service.routes] == [
         f'/{PLUGIN_NAME}/rpc', f'/{PLUGIN_NAME}/analyze'], service.routes
-    ctx = SimpleNamespace(context=SimpleNamespace(event=SimpleNamespace(unified_msg_origin='test:group:42')))
+    session_ref = SimpleNamespace(runtime='astrbot', session_id='sess-42')
+    event = SimpleNamespace(unified_msg_origin='test:group:42', role='admin')
+    ctx = SimpleNamespace(context=SimpleNamespace(event=event, agent_session=session_ref))
     sing = tools['svs_sing']
-    assert set(tools) == {'svs', 'svs_sing', 'svs_usage'}, tools
+    audio = tools['svs_audio']
+    assert set(tools) == {'svs', 'svs_sing', 'svs_audio', 'svs_usage'}, tools
     assert 'jobId' not in sing.parameters['properties']
     assert 'lines' in sing.parameters['properties'], sing.parameters
     assert sing.parameters['required'] == ['songId', 'lines', 'language']
-    assert sing.execution_timeout >= 5 and tools['svs'].execution_timeout == 60
+    assert 'jobId' in audio.parameters['properties'] and 'mode' in audio.parameters['properties']
+    assert sing.execution_timeout == 60 and tools['svs'].execution_timeout == 60
     assert song in await tools['svs'].call(ctx, command='song list')
     assert 'sing: range' in await tools['svs'].call(ctx, command=f'song brief {song}')
     assert await tools['svs'].call(ctx, command=f'annotations show {song}')  # a read, not a write
@@ -233,45 +255,107 @@ async def check(folder, port):
     assert not is_read('lyrics update sq_1')
     assert not is_read(f'song delete {song} --yes')
 
-    result = await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh')
-    assert '已发送' in result, result
-    # The receipt carries what was actually rendered, so the model can confirm it.
-    assert '第 1 行' in result and '个音符' in result and 's 音频' in result, result
-    assert service.send_message.await_count == 1, result
+    # Synchronous validation failure rejects immediately without waking.
+    bad = await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'only_one'}], language='zh')
+    assert 'SVS:' in bad and len(wakeups) == 0, bad
+
+    # Async submit returns immediately with jobId; plugin does NOT auto-send.
+    submitted = await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh')
+    assert '已提交' in submitted, submitted
+    match = re.search(r'jobId:\s*(j_[a-z0-9]+_[0-9a-f]{8})', submitted)
+    assert match is not None, submitted
+    job_id = match.group(1)
+    assert service.send_message.await_count == 0
+    assert '仍在后台合成中' in await audio.call(ctx, jobId=job_id)
+
+    # Background render settles, caches media/<jobId>.wav, and wakes main agent.
+    for _ in range(100):
+        if wakeups:
+            break
+        await asyncio.sleep(0.02)
+    assert len(wakeups) == 1, wakeups
+    woke_ctx, woke_kwargs = wakeups[0]
+    assert woke_ctx is service
+    assert woke_kwargs['umo'] == 'test:group:42'
+    assert woke_kwargs['source'] == 'plugin'
+    assert woke_kwargs['source_id'] == job_id
+    assert woke_kwargs['role'] == 'admin'
+    assert woke_kwargs['source_event'] is event
+    assert woke_kwargs['agent_session'] is session_ref
+    assert woke_kwargs['stop_signal'] is not None
+    woke_prompt = woke_kwargs['user_prompt']
+    assert job_id in woke_prompt and 'svs_audio' in woke_prompt and '第 1 行' in woke_prompt, woke_prompt
+    assert service.send_message.await_count == 0, 'delivery must be decided by the woken model'
+
+    # Woken model sends voice first, then sends file on later user request.
+    sent_voice = await audio.call(ctx, jobId=job_id, mode='voice')
+    assert '已以语音形式发送' in sent_voice and job_id in sent_voice, sent_voice
+    assert service.send_message.await_count == 1
     destination, chain = service.send_message.await_args.args
     assert destination == 'test:group:42'
+    assert isinstance(chain.chain[0], Record)
+    assert Path(chain.chain[0].file).name == f'{job_id}.wav'
     assert Path(chain.chain[0].file).read_bytes() == b'RIFF1234WAVE'
+
+    # A brand new plugin instance (cold memory) can still fetch and send the cached file.
+    fresh_tools = {}
+    fresh_service = host(fresh_tools)
+    fresh = load(folder)(fresh_service, {'data_dir': str(home), 'wait_ms': 5000})
+    sent_file = await fresh_tools['svs_audio'].call(ctx, jobId=job_id, mode='file')
+    assert '已以音频文件形式发送' in sent_file and job_id in sent_file, sent_file
+    assert fresh_service.send_message.await_count == 1
+    _, file_chain = fresh_service.send_message.await_args.args
+    assert isinstance(file_chain.chain[0], File)
+    assert file_chain.chain[0].name == f'{job_id}.wav'
+    assert Path(file_chain.chain[0].file).read_bytes() == b'RIFF1234WAVE'
+    assert '未在缓存中找到' in await fresh_tools['svs_audio'].call(ctx, jobId='j_missing_00000000')
+    await fresh.terminate()
 
     # Delivery permission and platform refusal are reported without raising.
     ctx.context.send_to_user = False
-    assert '禁止发送语音' in await sing.call(ctx, songId=song, syllables='la la', language='zh')
+    assert '禁止发送音频' in await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh')
+    assert '禁止发送音频' in await audio.call(ctx, jobId=job_id, mode='file')
     ctx.context.send_to_user = True
     service.send_message = AsyncMock(return_value=False)
-    assert '未接受发送' in await sing.call(ctx, songId=song, syllables='la la', language='zh')
+    assert '未接受发送' in await audio.call(ctx, jobId=job_id, mode='file')
 
     # Files outside <data_dir>/media are refused even if the router reports them.
     outside = folder / 'outside.wav'
     outside.write_bytes(b'RIFF0000WAVE')
     guarded = load(folder)(host({}), {'data_dir': str(home), 'wait_ms': 5000})
-    guarded.run = AsyncMock(return_value={'status': 'ready', 'title': 'x', 'file': str(outside)})
-    assert '无效的音频路径' in await guarded.invoke('svs_sing', {'songId': song, 'syllables': 'la la', 'language': 'zh'}, ctx.context)
+    guarded.run = AsyncMock(return_value={'status': 'ready', 'jobId': 'j_evil_12345678', 'file': str(outside)})
+    assert '无效的音频路径' in await guarded.invoke('svs_audio', {'jobId': 'j_evil_12345678', 'mode': 'file'}, ctx.context)
     await guarded.terminate()
 
-    # A render that misses the deadline is a failed result, and the child is gone.
-    attempts = service.send_message.await_count
+    # A render that misses the deadline wakes the agent with failure, and the child is gone.
+    wakeups.clear()
     bot.wait = 30
-    result = await sing.call(ctx, songId=song, syllables='la la', language='zh')
-    assert 'timed out' in result, result
-    assert service.send_message.await_count == attempts and not bot.active
+    timed = await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh')
+    assert '已提交' in timed, timed
+    timed_id = re.search(r'jobId:\s*(j_[a-z0-9]+_[0-9a-f]{8})', timed).group(1)
+    for _ in range(100):
+        if wakeups:
+            break
+        await asyncio.sleep(0.02)
+    assert len(wakeups) == 1
+    assert '合成失败' in wakeups[0][1]['user_prompt'] and 'timed out' in wakeups[0][1]['user_prompt'], wakeups[0][1]
+    assert '合成失败' in await audio.call(ctx, jobId=timed_id)
+    assert not bot.active
     await bot.terminate()
 
-    # The 4.29 import fallback and the default (plugin data dir) layout work too.
+    # The 4.29 import fallback waits inline and still lets the model deliver via svs_audio.
     old_tools = {}
     old_service = host(old_tools)
     old = load(folder, legacy=True)(old_service, {'data_dir': str(home), 'wait_ms': 5000})
     assert [r.route for r in old_service.routes] == [
         f'/{PLUGIN_NAME}/rpc', f'/{PLUGIN_NAME}/analyze'], old_service.routes
-    assert set(old_tools) == {'svs', 'svs_sing', 'svs_usage'}
+    assert set(old_tools) == {'svs', 'svs_sing', 'svs_audio', 'svs_usage'}
+    old_res = await old_tools['svs_sing'].call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh')
+    assert '合成完成' in old_res and 'svs_audio' in old_res, old_res
+    assert old_service.send_message.await_count == 0
+    old_id = re.search(r'jobId:\s*(j_[a-z0-9]+_[0-9a-f]{8})', old_res).group(1)
+    assert '已以音频文件形式发送' in await old_tools['svs_audio'].call(ctx, jobId=old_id, mode='file')
+    assert old_service.send_message.await_count == 1
     await old.terminate()
     default_tools = {}
     default = load(folder)(host(default_tools), {'wait_ms': 5000})
@@ -281,7 +365,7 @@ async def check(folder, port):
     # allow_writes adds the edit and compose tools and unlocks the library.
     write_tools = {}
     writer = load(folder)(host(write_tools), {'data_dir': str(home), 'allow_writes': True, 'wait_ms': 5000})
-    assert set(write_tools) == {'svs', 'svs_compose', 'svs_edit', 'svs_sing', 'svs_usage'}, write_tools
+    assert set(write_tools) == {'svs', 'svs_audio', 'svs_compose', 'svs_edit', 'svs_sing', 'svs_usage'}, write_tools
     edit = await write_tools['svs_edit'].call(ctx, songId=song, ops=[{'kind': 'transpose', 'range': 'p1', 'semitones': 1}])
     assert json.loads(edit)['variantId'] == 'v1', edit
     composed = json.loads(await write_tools['svs_compose'].call(
@@ -488,7 +572,7 @@ async def main():
         allowed = {'string', 'text', 'int', 'float', 'bool', 'list', 'file', 'object', 'template_list', 'dict'}
         assert all(item['type'] in allowed and item.get('description') for item in schema.values()), schema
         catalog = json.loads(archive.read('catalog.json'))
-        assert [tool['name'] for tool in catalog] == ['svs', 'svs_edit', 'svs_sing', 'svs_compose', 'svs_usage'], catalog
+        assert [tool['name'] for tool in catalog] == ['svs', 'svs_edit', 'svs_sing', 'svs_audio', 'svs_compose', 'svs_usage'], catalog
         assert all({'name', 'description', 'parameters'} <= set(tool) for tool in catalog)
         panel = archive.read('views/library/svs-panel.js').decode('utf-8')
         assert "customElements.define('svs-panel'" in panel

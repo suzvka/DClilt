@@ -15,6 +15,17 @@
  * @module svs/core/jobs
  */
 
+import { randomBytes } from 'node:crypto'
+
+/** Safe job identifier used as a media cache key and file stem. */
+export const JOB_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,47}$/i
+
+/** @returns {string} Globally unique, filesystem-safe render job id. */
+export function newJobId(now = () => Date.now()) {
+  const stamp = Math.max(0, Math.floor(now())).toString(36)
+  return `j_${stamp}_${randomBytes(4).toString('hex')}`
+}
+
 /**
  * @typedef {{ id: string, key?: string, settled: 'running' | 'ready' | 'failed', createdAt: number, settledAt?: number, value?: any, error?: Error }} Job
  */
@@ -28,21 +39,32 @@ export function createJobs({ max = 64, ttlMs = 10 * 60_000, now = () => Date.now
   const byId = new Map()
   /** @type {Map<string, any>} */
   const byKey = new Map()
-  let counter = 0
 
   /**
-   * Start (or reuse) one job. `run` receives the job's own signal.
-   * @param {{ key?: string, run: (signal: AbortSignal) => Promise<any> }} options
+   * Start (or reuse) one job. `run` receives the job's own signal and id.
+   * @param {{ id?: string, key?: string, run: (signal: AbortSignal, id: string) => Promise<any> }} options
    * @returns {any} The job handle.
    */
-  function start({ key, run }) {
+  function start({ id, key, run }) {
     if (key !== undefined) {
       const existing = byKey.get(key)
       if (existing !== undefined && reusable(existing)) return handle(existing)
     }
 
+    let jobId = id
+    if (jobId !== undefined) {
+      if (typeof jobId !== 'string' || !JOB_ID_PATTERN.test(jobId)) {
+        throw new Error(`invalid job id ${JSON.stringify(jobId)}`)
+      }
+      if (byId.has(jobId)) throw new Error(`job id ${JSON.stringify(jobId)} already exists`)
+    } else {
+      do {
+        jobId = newJobId(now)
+      } while (byId.has(jobId))
+    }
+
     const job = {
-      id: `j${++counter}`,
+      id: jobId,
       key,
       settled: 'running',
       createdAt: now(),
@@ -67,7 +89,7 @@ export function createJobs({ max = 64, ttlMs = 10 * 60_000, now = () => Date.now
     }
 
     Promise.resolve()
-      .then(() => run(job.controller.signal))
+      .then(() => run(job.controller.signal, job.id))
       .then((value) => settle(true, value), (error) => settle(false, error))
 
     return handle(job)

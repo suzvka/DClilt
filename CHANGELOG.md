@@ -1,8 +1,14 @@
 # Changelog
 
-本文件同时作为 AstrBot 插件市场的更新日志：CI 会把它打进 `astrbot_plugin_dclilt.zip`，
-并随插件内容发布到 `suzvka/astrbot_plugin_dclilt` 仓库根目录。新版本发布时在此追加条目，
-版本号与 `adapters/astrbot/metadata.yaml` 的 `version` 保持一致。
+## [0.1.5] - 2026-12-21
+
+### 新增
+
+- 音频缓存检索与发送工具 `svs_audio`：支持按合成任务 ID（`jobId`）从本地缓存找回已合成音频，并在聊天平台按模型选择的 `voice`（语音消息）或 `file`（音频文件）发送，跨进程重启仍可找回。
+
+### 变更
+
+- 合成工具 `svs_sing` 重构为异步提交工作流：同步完成参数、谱面与服务商前置校验后立即返回全局唯一 `jobId`，后台完成后按 `<jobId>.<ext>` 原子落盘并主动唤醒模型（DSH 通过 `agent.steer`、AstrBot 4.30+ 通过 `wake_main_agent`），由模型自主决定回复内容与发送方式。
 
 ## [0.1.4] - 2026-12-21
 

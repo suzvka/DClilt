@@ -98,8 +98,8 @@ function registerTool(ctx, tool) {
     },
     execute: (args, exec) => tool.execute(args, {
       ...(exec?.signal === undefined ? {} : { signal: exec.signal }),
-      // A slow render answers "pending"; the job keeps running and this wakes
-      // the conversation once it is ready.
+      // `svs_sing` returns pending immediately; once settled (ready or failed),
+      // wake the calling agent with the cache index / result so it decides how to reply.
       ...(exec?.agent === undefined ? {} : {
         onSettled: (value) => { void announce(exec.agent, tool.render(value)) },
       }),

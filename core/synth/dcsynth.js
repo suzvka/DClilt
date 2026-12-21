@@ -39,6 +39,39 @@ function retryAfterMs(value) {
 }
 
 /** @param {() => object} readConfig */
+function prepareRequest(readConfig, request) {
+  const config = readConfig()
+  const connection = activeConnection(config)
+  const singer = connection.singer || request.voice || ''
+  if (!singer) throw new Error('未选择声库。请先在「合成服务设置」选择声库。')
+  // The caller names the language explicitly; empty stays legacy zh rules
+  // (hanzi refusal, pinyin wording) and leaves the field out of the payload.
+  const language = typeof request.language === 'string' ? request.language.trim().toLowerCase() : ''
+  const zhRules = language === '' || language === 'zh'
+  const missing = request.notes.flatMap((note, index) => typeof note.syllable !== 'string' || note.syllable.trim() === '' ? [index + 1] : [])
+  if (missing.length) {
+    const list = `第 ${missing.slice(0, 12).join('、')}${missing.length > 12 ? '…' : ''} 个音符`
+    throw new Error(zhRules
+      ? `曲目尚有 ${missing.length} 个音符没有音节（${list}）；每个音符都要有一个拼音音节，休止写 SP、呼吸写 AP。`
+      : `曲目尚有 ${missing.length} 个音符没有音节（${list}）；每个音符都要有一个发音音节，休止写 SP、呼吸写 AP。`)
+  }
+  if (zhRules) {
+    const hanzi = request.notes.findIndex((note) => /[\u3400-\u9fff\uf900-\ufaff]/.test(note.syllable))
+    if (hanzi >= 0) throw new Error(`第 ${hanzi + 1} 个音符的音节是汉字 ${JSON.stringify(request.notes[hanzi].syllable.trim())}；SVS API 只接收拼音音节，请改用无声调拼音（例如「行」写 hang）。`)
+  }
+
+  const base = String(connection.baseUrl || '').replace(/\/+$/, '')
+  if (base === '') throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API 基础地址。`)
+  let root
+  try { root = new URL(base) } catch { throw new Error(`${connection.name} API 地址不是有效 URL。`) }
+  if (root.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(root.hostname)) throw new Error(`${connection.name} API 必须使用 HTTPS（本机回环地址除外）。`)
+  const engine = connection.engine || 'diffsinger'
+  const endpoint = new URL(`${base}/v1/${encodeURIComponent(engine)}/synth`)
+  const token = connection.token || process.env[config.synthKeyEnv || 'DCSYNTH_API_TOKEN'] || ''
+  if (!token) throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API Token。`)
+  return { config, connection, singer, language, endpoint, token }
+}
+
 export function createDcsynthSynth(readConfig) {
   return {
     id: 'dcsynth',
@@ -53,36 +86,11 @@ export function createDcsynthSynth(readConfig) {
         notes: `${safeHost(connection.baseUrl)} · ${connection.singer || 'choose a voicebank in settings'}`,
       }
     },
+    validate(request) {
+      prepareRequest(readConfig, request)
+    },
     async synthesize(request, signal) {
-      const config = readConfig()
-      const connection = activeConnection(config)
-      const singer = connection.singer || request.voice || ''
-      if (!singer) throw new Error('未选择声库。请先在「合成服务设置」选择声库。')
-      // The caller names the language explicitly; empty stays legacy zh rules
-      // (hanzi refusal, pinyin wording) and leaves the field out of the payload.
-      const language = typeof request.language === 'string' ? request.language.trim().toLowerCase() : ''
-      const zhRules = language === '' || language === 'zh'
-      const missing = request.notes.flatMap((note, index) => typeof note.syllable !== 'string' || note.syllable.trim() === '' ? [index + 1] : [])
-      if (missing.length) {
-        const list = `第 ${missing.slice(0, 12).join('、')}${missing.length > 12 ? '…' : ''} 个音符`
-        throw new Error(zhRules
-          ? `曲目尚有 ${missing.length} 个音符没有音节（${list}）；每个音符都要有一个拼音音节，休止写 SP、呼吸写 AP。`
-          : `曲目尚有 ${missing.length} 个音符没有音节（${list}）；每个音符都要有一个发音音节，休止写 SP、呼吸写 AP。`)
-      }
-      if (zhRules) {
-        const hanzi = request.notes.findIndex((note) => /[\u3400-\u9fff\uf900-\ufaff]/.test(note.syllable))
-        if (hanzi >= 0) throw new Error(`第 ${hanzi + 1} 个音符的音节是汉字 ${JSON.stringify(request.notes[hanzi].syllable.trim())}；SVS API 只接收拼音音节，请改用无声调拼音（例如「行」写 hang）。`)
-      }
-
-      const base = String(connection.baseUrl || '').replace(/\/+$/, '')
-      if (base === '') throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API 基础地址。`)
-      let root
-      try { root = new URL(base) } catch { throw new Error(`${connection.name} API 地址不是有效 URL。`) }
-      if (root.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(root.hostname)) throw new Error(`${connection.name} API 必须使用 HTTPS（本机回环地址除外）。`)
-      const engine = connection.engine || 'diffsinger'
-      const endpoint = new URL(`${base}/v1/${encodeURIComponent(engine)}/synth`)
-      const token = connection.token || process.env[config.synthKeyEnv || 'DCSYNTH_API_TOKEN'] || ''
-      if (!token) throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API Token。`)
+      const { config, connection, singer, language, endpoint, token } = prepareRequest(readConfig, request)
       // This service renders durations one after another, so a gap or an
       // overlap between two notes would change the rhythm without a word.
       assertSequential(request.notes, 'the DCsynth request')
