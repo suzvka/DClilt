@@ -2730,11 +2730,14 @@ try {
     return done.stdout
   }
   await check('the first start seeds the bundled 小星星 into a fresh library', () => {
-    assert.deepEqual(JSON.parse(cli('seed')), { seeded: ['sq_2394ea7933'] })
+    const brief = cli('song', 'brief', '小星星')
+    assert.match(brief, /6 lines · 42 notes · 24\.0s · bpm 120 · 4\/4/)
+    assert.match(brief, /sing: range "p1\.\.p6"/)
     const raw = JSON.parse(readFileSync(join(freshLibrary, 'library.json'), 'utf8'))
     assert.equal(raw.version, 6)
     assert.equal(raw.songs.length, 1)
     const stored = raw.songs[0]
+    assert.equal(stored.id, 'sq_2394ea7933')
     assert.equal(stored.title, '小星星')
     assert.equal(stored.score.tempo, 120)
     assert.equal(stored.score.ticksPerBeat, 1000)
@@ -2743,14 +2746,10 @@ try {
     assert.equal(stored.durationSec, 24)
     assert.equal(stored.source.sha256, '4d1b0c0b18bb232515e019ff055e410f932031cac4bfce3aa37b74dbfe5cc4d7')
     assert.equal(existsSync(join(freshLibrary, 'sources', `${stored.source.sha256}.mid`)), true)
-    const brief = cli('song', 'brief', '小星星')
-    assert.match(brief, /6 lines · 42 notes · 24\.0s · bpm 120 · 4\/4/)
-    assert.match(brief, /sing: range "p1\.\.p6"/)
   })
   await check('an existing library is never reseeded', () => {
-    assert.deepEqual(JSON.parse(cli('seed')), { seeded: [] })
     cli('song', 'delete', '小星星', '--yes', '--json')
-    assert.deepEqual(JSON.parse(cli('seed')), { seeded: [] })
+    cli('song', 'list')
     assert.deepEqual(JSON.parse(readFileSync(join(freshLibrary, 'library.json'), 'utf8')).songs, [])
   })
 

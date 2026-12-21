@@ -178,7 +178,8 @@ async def check(folder, port):
     def cli(*args):
         return json.loads(subprocess.check_output(['node', folder / 'vendor/bin/svs.mjs', '--data-dir', home, *args]))
 
-    seeded = cli('seed', '--json')
+    seeded = json.loads(subprocess.check_output([
+        'node', folder / 'vendor/bin/seed.mjs', '--data-dir', home]))
     assert seeded['seeded'] == ['sq_2394ea7933'], seeded
 
     # Plugin load seeds a fresh library before any tool call runs.
@@ -469,7 +470,7 @@ async def main():
         names = set(archive.namelist())
         required = {'main.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'INSTALL.md', 'CHANGELOG.md', 'logo.png',
                     'catalog.json', 'skills/compose/SKILL.md', 'vendor/skills/compose/SKILL.md',
-                    'vendor/bin/svs.mjs', 'vendor/bin/svs-api.mjs',
+                    'vendor/bin/svs.mjs', 'vendor/bin/svs-api.mjs', 'vendor/bin/seed.mjs',
                     'vendor/core/index.js', 'vendor/core/examples.js',
                     'vendor/examples/xiaoxingxing/song.json', 'vendor/examples/xiaoxingxing/source.mid',
                     'views/library/index.html',

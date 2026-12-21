@@ -74,15 +74,13 @@ try {
   const dir = argv[0] === '--data-dir' ? argv.splice(0, 2)[1] : svsHome()
   if (!dir) throw Error('Missing data directory')
   svs = createSvs({ dataDir: resolve(dir) })
-  const seeded = seedExamples()
-  if (argv[0] === 'seed') {
-    console.log(JSON.stringify(seeded))
-  } else if (['catalog', 'config', 'tool', 'edit', 'sing'].includes(argv[0])) {
+  seedExamples()
+  if (['catalog', 'config', 'tool', 'edit', 'sing'].includes(argv[0])) {
     console.log(JSON.stringify(await execute(svs, argv)))
   } else {
     const input = argv[0] === 'compose' || argv.includes('update') ? await stdin() : undefined
     console.log((await runArgv(argv, input, { service: svs.service })).output)
-    if (!argv.length || argv[0] === 'help') console.log('Local only: [--data-dir DIR] config get/set/unset | compose < score.json | edit ID --ops JSON | sing ID --language zh --syllables "wan feng ..." [--wait MS] | tool NAME --args JSON | seed')
+    if (!argv.length || argv[0] === 'help') console.log('Local only: [--data-dir DIR] config get/set/unset | compose < score.json | edit ID --ops JSON | sing ID --language zh --syllables "wan feng ..." [--wait MS] | tool NAME --args JSON')
   }
 } catch (error) {
   console.error('svs: ' + error.message)

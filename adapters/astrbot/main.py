@@ -40,6 +40,7 @@ PLUGIN = 'astrbot_plugin_dclilt'
 ROOT = Path(__file__).resolve().parent
 CLI = ROOT / 'vendor' / 'bin' / 'svs.mjs'
 API = ROOT / 'vendor' / 'bin' / 'svs-api.mjs'
+SEED = ROOT / 'vendor' / 'bin' / 'seed.mjs'
 
 WRITE_OPS = frozenset({'edit', 'delete', 'create', 'config.save', 'media.clear'})
 
@@ -239,7 +240,7 @@ class SingingPlugin(Star):
         logger.info('SVS ready: %s tools, data %s, writes %s', len(tools), self.home, self.writes)
 
     def _seed_examples(self):
-        """Install the bundled example songs into a fresh library before tools run.
+        """Run the one-off seed script before tools run.
 
         `svs` also seeds on first use, but seeding once at plugin load keeps
         that write ahead of the parallel read-only tool calls that skip the lock.
@@ -248,7 +249,7 @@ class SingingPlugin(Star):
             return
         try:
             subprocess.run(
-                [self.node, str(CLI), '--data-dir', str(self.home), 'seed'],
+                [self.node, str(SEED), '--data-dir', str(self.home)],
                 capture_output=True, timeout=60, check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
