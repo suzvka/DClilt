@@ -293,10 +293,12 @@ export function setLineLyrics(song, line, text) {
  *
  * Operations apply in order and each one sees the score as the previous one left
  * it, so a range always refers to the line numbering the caller is looking at
- * *after* the preceding operation. The result is a **variant**: its lines are
- * re-proposed at the stored gap because operations move notes, and a variant is
- * a rendering rather than a document — the stored song's `lines` are never
- * touched here.
+ * *after* the preceding operation. The result is a **variant**: a song whose
+ * lines follow silence gaps re-proposes them at the stored gap because
+ * operations move notes; a song with its own line structure (written with
+ * `compose`, or breaks moved by hand) keeps that structure through the
+ * operations, since re-deriving its lines at the gap would merge notes that
+ * touch. The stored song's `lines` are never touched here.
  *
  * @param {import('./service.js').SvsService} service
  * @param {object} song Stored song.
@@ -308,19 +310,60 @@ export function applyOps(service, song, ops) {
   /** @type {SongNote[]} */
   let notes = (song.score ? beatNotesOfDoc(song.score) : song.notes).map((note) => ({ ...note }))
   const gap = song.ingest?.phraseGapBeats ?? 1.5
+  const keepsLines = (song.segmentation?.mode ?? 'gap') !== 'gap'
   let lines = song.lines
 
   for (const [index, op] of ops.entries()) {
     if (op === null || typeof op !== 'object') throw new Error(`operation ${index} must be an object`)
     const operation = service.operation(op.kind)
     const range = resolveRange(op.range, lines)
+    const before = notes.length
     const next = operation.apply({ notes: notes.map((note) => ({ ...note })), range, op })
     notes = assertNotes(next, `operation ${op.kind}`)
     if (notes.length === 0) throw new Error(`operation ${op.kind} removed every note`)
-    lines = segmentLines(notes, gap)
+    lines = keepsLines ? carryLines(notes, lines, range, before) : segmentLines(notes, gap)
   }
 
   return { notes, lines, changed: { notes: notes.length, lines: lines.length, operations: ops.length } }
+}
+
+/**
+ * Carry a song's own line breaks through one operation.
+ *
+ * An operation that keeps the note count (transpose, shift, setLyrics) keeps
+ * the breaks as they are. A line-aligned drop removes the lines it covers and
+ * shifts the lines after it by the count of notes gone.
+ *
+ * @param {SongNote[]} notes Notes after the operation.
+ * @param {object[]} lines Lines before the operation.
+ * @param {{ first: number, last: number }} range Note bounds targeted by the operation.
+ * @param {number} before Note count before the operation.
+ * @returns {object[]}
+ */
+function carryLines(notes, lines, range, before) {
+  const removed = before - notes.length
+  if (removed === 0) return buildLines(notes, breaksOf(lines))
+  if (removed < 0) return buildLines(notes, breaksOf(lines).filter((value) => value < notes.length))
+  const cutFirst = range.first
+  const cutLast = cutFirst + removed - 1
+  /** @type {{ first: number, last: number }[]} */
+  const kept = []
+  for (const line of lines) {
+    if (line.last < cutFirst) {
+      kept.push({ first: line.first, last: line.last })
+    } else if (line.first > cutLast) {
+      kept.push({ first: line.first - removed, last: line.last - removed })
+    } else if (line.first < cutFirst || line.last > cutLast) {
+      // A line straddling the cut keeps its surviving notes.
+      kept.push(
+        line.first < cutFirst
+          ? { first: line.first, last: cutFirst - 1 }
+          : { first: cutFirst, last: line.last - removed },
+      )
+    }
+  }
+  const breaks = kept.slice(1).map((line) => line.first).filter((value) => value > 0 && value < notes.length)
+  return buildLines(notes, breaks)
 }
 
 /** A hanzi must never reach the synth provider: the service would re-run its dictionary. */

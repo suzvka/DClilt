@@ -139,9 +139,7 @@ for (let i = 0; i < 100 && audio.status === 'pending'; i++) {
   audio = JSON.parse(audioOut.output)
 }
 assert.equal(audio.status, 'ready')
-const missingOut = await run('audio j_missing_00000000 --json')
-contract(byName.svs, missingOut)
-assert.equal(JSON.parse(missingOut.output).status, 'missing')
+await assert.rejects(() => run('audio j_missing_00000000 --json'), /Cached audio missing \[jobId: j_missing_00000000\]/)
 contract(byName.svs, await run('usage --json'))
 contract(byName.svs, await run('usage'))
 

@@ -767,7 +767,7 @@ class SingingPlugin(Star):
 
     async def _submit_sing(self, args, agent):
         if not getattr(agent, 'send_to_user', True):
-            return '当前会话禁止发送音频。'
+            raise RuntimeError('当前会话禁止发送音频。')
         proc, first = await self._spawn_sing(args)
         status = first.get('status')
         job_id = first.get('jobId')
@@ -775,7 +775,7 @@ class SingingPlugin(Star):
         lines = args.get('lines')
         if status == 'failed':
             await self._reap(proc)
-            return '合成失败：' + str(first.get('error') or '未知错误')[:300]
+            raise RuntimeError('合成失败：' + str(first.get('error') or '未知错误')[:300])
         if status == 'ready' and job_id:
             await self._reap(proc)
             self._remember_job(job_id, {
@@ -791,7 +791,7 @@ class SingingPlugin(Star):
             return self._settled_prompt(first, job_id, title, lines)
         if status != 'pending' or not job_id:
             await self._reap(proc)
-            return '合成提交异常，请稍后重试。'
+            raise RuntimeError('合成提交异常，请稍后重试。')
 
         self._remember_job(job_id, {'status': 'pending', 'title': title, 'lines': lines})
         event = getattr(agent, 'event', None)
@@ -832,62 +832,65 @@ class SingingPlugin(Star):
             'url': data.get('url'),
             'error': data.get('error'),
         })
-        return self._settled_prompt(data, job_id, title, lines)
+        prompt = self._settled_prompt(data, job_id, title, lines)
+        if data.get('status') != 'ready':
+            raise RuntimeError(prompt)
+        return prompt
 
     async def _deliver_audio(self, args, agent):
         if not getattr(agent, 'send_to_user', True):
-            return '当前会话禁止发送音频。'
+            raise RuntimeError('当前会话禁止发送音频。')
         job_id = str(args.get('jobId') or '').strip()
         if not job_id:
-            return 'svs audio 需要 jobId。'
+            raise RuntimeError('svs audio 需要 jobId。')
         if not JOB_ID_RE.fullmatch(job_id):
-            return f'未在缓存中找到任务 {job_id} 对应的音频文件。'
+            raise RuntimeError(f'未在缓存中找到任务 {job_id} 对应的音频文件。')
         mode = 'file' if args.get('mode') == 'file' else 'voice'
         tracked = self.jobs.get(job_id)
         if tracked is not None:
             if tracked.get('status') == 'pending':
                 return f'任务 {job_id} 仍在后台合成中，完成后会自动唤醒你，请勿轮询。'
             if tracked.get('status') == 'failed':
-                return f'任务 {job_id} 合成失败：' + str(tracked.get('error') or '未知错误')[:300]
+                raise RuntimeError(f'任务 {job_id} 合成失败：' + str(tracked.get('error') or '未知错误')[:300])
 
         raw = await self.run('svs', {'command': f'audio {job_id} --mode {mode} --json'})
         if isinstance(raw, dict) and isinstance(raw.get('output'), str):
             try:
                 data = json.loads(raw['output'])
-            except json.JSONDecodeError:
-                return '音频缓存查询返回了无法解析的结果。'
+            except json.JSONDecodeError as exc:
+                raise RuntimeError('音频缓存查询返回了无法解析的结果。') from exc
         elif isinstance(raw, dict) and 'status' in raw:
             data = raw
         else:
-            return '音频缓存查询返回了无法解析的结果。'
+            raise RuntimeError('音频缓存查询返回了无法解析的结果。')
         status = data.get('status')
         if status == 'pending':
             return f'任务 {job_id} 仍在后台合成中，完成后会自动唤醒你，请勿轮询。'
         if status == 'failed':
-            return f'任务 {job_id} 合成失败：' + str(data.get('error') or '未知错误')[:300]
+            raise RuntimeError(f'任务 {job_id} 合成失败：' + str(data.get('error') or '未知错误')[:300])
         if status == 'missing':
             if tracked is not None and tracked.get('url'):
                 return '音频链接：' + str(tracked['url'])
-            return str(data.get('error') or f'未在缓存中找到任务 {job_id} 对应的音频文件。')
+            raise RuntimeError(str(data.get('error') or f'未在缓存中找到任务 {job_id} 对应的音频文件。'))
         if status != 'ready':
-            return f'音频 {job_id} 状态异常，请稍后重试。'
+            raise RuntimeError(f'音频 {job_id} 状态异常，请稍后重试。')
         if not data.get('file'):
             if data.get('url'):
                 return '音频链接：' + str(data['url'])
-            return '合成结果没有音频文件。'
+            raise RuntimeError('合成结果没有音频文件。')
         try:
             path = Path(data['file']).resolve(strict=True)
-        except OSError:
-            return '音频文件不存在。'
+        except OSError as exc:
+            raise RuntimeError('音频文件不存在。') from exc
         media = (self.home / 'media').resolve()
         if path.parent != media or not path.is_file():
-            return '无效的音频路径。'
+            raise RuntimeError('无效的音频路径。')
         as_voice = mode == 'voice' and path.suffix.lower() == '.wav'
         item = Record.fromFileSystem(path) if as_voice else File(name=path.name, file=str(path))
         chain = MessageChain(chain=[item])
         sent = await self.context.send_message(agent.event.unified_msg_origin, chain)
         if sent is False:
-            return '音频已找到，但当前平台未接受发送。'
+            raise RuntimeError('音频已找到，但当前平台未接受发送。')
         title = (tracked.get('title') if tracked else None) or data.get('title') or job_id
         detail = _sung_receipt(tracked or data, tracked.get('lines') if tracked else None)
         warning = (tracked.get('warning') if tracked else None) or data.get('warning')
@@ -899,14 +902,14 @@ class SingingPlugin(Star):
     async def invoke(self, name, args, agent):
         try:
             if name not in self.names:
-                return 'SVS: 未知工具。'
+                raise RuntimeError(f'SVS 未知工具：{name}')
             if name == 'svs_sing':
                 return await self._submit_sing(args, agent)
             if name == 'svs':
                 audio_args = _parse_audio_command(args.get('command'))
                 if audio_args is not None:
                     if isinstance(audio_args, str):
-                        return audio_args
+                        raise RuntimeError(audio_args)
                     return await self._deliver_audio(audio_args, agent)
             # Usage is a read too: it must not wait for a library write.
             if name == 'svs' and _is_read_command(args.get('command')):
@@ -917,15 +920,15 @@ class SingingPlugin(Star):
             if 'output' in data:
                 return data['output']
             return json.dumps(data, ensure_ascii=False)
-        except asyncio.TimeoutError:
-            return '合成等待超时。'
-        except FileNotFoundError:
-            return '找不到 Node.js，请检查插件配置 node_path。'
-        except RuntimeError as exc:
-            return 'SVS: ' + str(exc)
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError('合成等待超时。') from exc
+        except FileNotFoundError as exc:
+            raise RuntimeError('找不到 Node.js，请检查插件配置 node_path。') from exc
+        except RuntimeError:
+            raise
         except Exception as exc:
             logger.exception('SVS: %s failed', name)
-            return 'SVS 调用或发送失败：' + type(exc).__name__
+            raise RuntimeError('SVS 调用或发送失败：' + type(exc).__name__) from exc
 
     async def terminate(self):
         self.closed = True

@@ -347,6 +347,9 @@ function audioCommand(jobId, rest, flags, { jobs, mediaUrl }) {
     throw new Error('--mode must be "voice" or "file"')
   }
   const result = lookupAudio({ jobId, mode: rawMode, jobs, mediaUrl })
+  // A failed or unknown job is a tool error, not a successful lookup: the
+  // model must not mistake a missing render for delivered audio.
+  if (result.status === 'failed' || result.status === 'missing') throw new Error(renderAudio(result))
   if (jsonWanted(flags)) return json(result)
   return renderAudio(result)
 }

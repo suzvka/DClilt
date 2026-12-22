@@ -190,6 +190,16 @@ async def rpc(plugin, op, **fields):
     return response.get('value')
 
 
+async def fails(awaitable, needle):
+    """Assert a tool call raises: failures must surface as errors, not strings."""
+    try:
+        await awaitable
+    except Exception as exc:
+        assert needle in str(exc), (needle, str(exc))
+        return
+    raise AssertionError(f'expected a tool failure containing {needle!r}')
+
+
 async def check(folder, port):
     home = folder / 'library with spaces'
 
@@ -239,9 +249,9 @@ async def check(folder, port):
     assert await svs_cli.call(ctx, command=f'annotations show {song}')  # a read, not a write
     assert await svs_cli.call(ctx, command='guide compose')
     assert 'compose' in await svs_cli.call(ctx, command='guide list')
-    assert 'Read-only' in await svs_cli.call(ctx, command='guide remove compose')
-    assert 'Read-only' in await svs_cli.call(ctx, command='guide install "C:/tmp/nowhere"')
-    assert 'Read-only' in await svs_cli.call(ctx, command=f'song delete {song} --yes')
+    await fails(svs_cli.call(ctx, command='guide remove compose'), 'Read-only')
+    await fails(svs_cli.call(ctx, command='guide install "C:/tmp/nowhere"'), 'Read-only')
+    await fails(svs_cli.call(ctx, command=f'song delete {song} --yes'), 'Read-only')
     # Reads skip the lock, writes keep it.
     is_read = type(bot).__init__.__globals__['_is_read_command']
     assert is_read(f'song brief {song}')
@@ -260,8 +270,8 @@ async def check(folder, port):
     assert not is_read(f'song delete {song} --yes')
 
     # Synchronous validation failure rejects immediately without waking.
-    bad = await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'only_one'}], language='zh')
-    assert 'SVS:' in bad and len(wakeups) == 0, bad
+    await fails(sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'only_one'}], language='zh'), 'has 2 note')
+    assert len(wakeups) == 0
 
     # Async submit returns immediately with jobId; plugin does NOT auto-send.
     submitted = await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh')
@@ -312,25 +322,25 @@ async def check(folder, port):
     assert isinstance(file_chain.chain[0], File)
     assert file_chain.chain[0].name == f'{job_id}.wav'
     assert Path(file_chain.chain[0].file).read_bytes() == b'RIFF1234WAVE'
-    assert '未在缓存中找到' in await fresh_tools['svs'].call(ctx, command='audio j_missing_00000000')
-    assert '需要 jobId' in await fresh_tools['svs'].call(ctx, command='audio')
-    assert '只支持' in await fresh_tools['svs'].call(ctx, command=f'audio {job_id} --mode bogus')
+    await fails(fresh_tools['svs'].call(ctx, command='audio j_missing_00000000'), 'Cached audio missing')
+    await fails(fresh_tools['svs'].call(ctx, command='audio'), '需要 jobId')
+    await fails(fresh_tools['svs'].call(ctx, command=f'audio {job_id} --mode bogus'), '只支持')
     await fresh.terminate()
 
-    # Delivery permission and platform refusal are reported without raising.
+    # Delivery permission and platform refusal fail the tool call.
     ctx.context.send_to_user = False
-    assert '禁止发送音频' in await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh')
-    assert '禁止发送音频' in await svs_cli.call(ctx, command=f'audio {job_id} --mode file')
+    await fails(sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh'), '禁止发送音频')
+    await fails(svs_cli.call(ctx, command=f'audio {job_id} --mode file'), '禁止发送音频')
     ctx.context.send_to_user = True
     service.send_message = AsyncMock(return_value=False)
-    assert '未接受发送' in await svs_cli.call(ctx, command=f'audio {job_id} --mode file')
+    await fails(svs_cli.call(ctx, command=f'audio {job_id} --mode file'), '未接受发送')
 
     # Files outside <data_dir>/media are refused even if the router reports them.
     outside = folder / 'outside.wav'
     outside.write_bytes(b'RIFF0000WAVE')
     guarded = load(folder)(host({}), {'data_dir': str(home), 'wait_ms': 5000})
     guarded.run = AsyncMock(return_value={'output': json.dumps({'status': 'ready', 'jobId': 'j_evil_12345678', 'file': str(outside)})})
-    assert '无效的音频路径' in await guarded.invoke('svs', {'command': 'audio j_evil_12345678 --mode file'}, ctx.context)
+    await fails(guarded.invoke('svs', {'command': 'audio j_evil_12345678 --mode file'}, ctx.context), '无效的音频路径')
     await guarded.terminate()
 
     # A render that misses the deadline wakes the agent with failure, and the child is gone.
@@ -345,7 +355,7 @@ async def check(folder, port):
         await asyncio.sleep(0.02)
     assert len(wakeups) == 1
     assert '合成失败' in wakeups[0][1]['user_prompt'] and 'timed out' in wakeups[0][1]['user_prompt'], wakeups[0][1]
-    assert '合成失败' in await svs_cli.call(ctx, command=f'audio {timed_id}')
+    await fails(svs_cli.call(ctx, command=f'audio {timed_id}'), '合成失败')
     assert not bot.active
     await bot.terminate()
 
@@ -390,7 +400,7 @@ async def check(folder, port):
     assert installed['name'] == 'fixture-skill' and installed['source'] == 'user', installed
     assert '# Fixture Skill' in await write_tools['svs'].call(ctx, command='guide fixture-skill')
     await write_tools['svs'].call(ctx, command='guide remove fixture-skill')
-    assert 'no guide named' in await write_tools['svs'].call(ctx, command='guide fixture-skill')
+    await fails(write_tools['svs'].call(ctx, command='guide fixture-skill'), 'no guide named')
     await writer.terminate()
 
     # ---- Web API bridge used by the library page -------------------------

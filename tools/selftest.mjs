@@ -412,6 +412,20 @@ try {
     const edited = score.applyOps(service, song, [{ kind: 'shift', range: 'p2', beats: 1 }])
     assert.equal(edited.notes[8].start, 11)
   })
+  await check('keeps the explicit lines of a hand-broken song through a variant', () => {
+    const manual = score.buildSong({
+      id: 'sq_manual_ops',
+      title: 'Manual Ops',
+      source: { sha256: 'd'.repeat(64), name: 'test.mid', bytes: midi.byteLength, importer: 'midi' },
+      imported,
+      candidateId: 't1c0',
+      breaks: [4, 8],
+    }).song
+    const transposed = score.applyOps(service, manual, [{ kind: 'transpose', range: 'p2', semitones: -2 }])
+    assert.deepEqual(transposed.lines.map((line) => [line.first, line.last]), [[0, 3], [4, 7], [8, 11]])
+    const dropped = score.applyOps(service, manual, [{ kind: 'drop', range: 'p2' }])
+    assert.deepEqual(dropped.lines.map((line) => [line.first, line.last]), [[0, 3], [4, 7]])
+  })
 
   console.log('\npayload')
   await check('projects a synth request for one range', () => {
@@ -2054,12 +2068,10 @@ try {
     assert.notEqual(value.jobId, pendingJobId)
     openGate()
   })
-  await check('svs audio reports missing for an unknown job id', async () => {
-    const value = await fetchAudio('j_missing_00000000')
-    assert.equal(value.status, 'missing')
-    assert.match(value.error, /未在缓存中找到/)
+  await check('svs audio rejects an unknown job id', async () => {
+    await assert.rejects(() => fetchAudio('j_missing_00000000'), /Cached audio missing \[jobId: j_missing_00000000\]: .*未在缓存中找到/)
   })
-  await check('a provider failure wakes the dsh agent and surfaces via svs audio', async () => {
+  await check('a provider failure wakes the dsh agent and fails svs audio', async () => {
     library.writeConfig({ synthProvider: 'broken' })
     /** @type {any[]} */ const steers = []
     const submitted = await byName.svs_sing.execute({ songId: song.id, lines: lineEntries(), language: 'zh' }, {
@@ -2070,9 +2082,7 @@ try {
     await settleWithin(() => steers.length > 0, 'the failure steer')
     assert.match(JSON.stringify(steers[0]), /synth exploded/)
     assert.ok(JSON.stringify(steers[0]).includes(submitted.jobId))
-    const fetched = await fetchAudio(submitted.jobId)
-    assert.equal(fetched.status, 'failed')
-    assert.match(fetched.error, /synth exploded/)
+    await assert.rejects(() => fetchAudio(submitted.jobId), /Render failed \[jobId: [^\]]+\]: synth exploded/)
   })
 
   console.log('\njob registry')
@@ -2730,6 +2740,24 @@ try {
     assert.equal(sung.notes, 6)
     const edited = JSON.parse(await run(`edit ${composedId} --name high --json`, JSON.stringify([{ kind: 'transpose', range: 'p2', semitones: 2 }])))
     assert.equal(edited.variantId, 'v1')
+    // The composed lines touch, so deriving lines from the silence gap would
+    // merge them; a variant keeps the line structure the score was written with.
+    assert.equal(edited.lines, 2)
+    const brief = await run(`song brief ${composedId} --variant v1`)
+    assert.match(brief, /2 lines · 6 notes/)
+    assert.match(brief, /^sing: range "p1\.\.p2" · 2 entries · syllables 3\/3/m)
+    const sungVariant = await singAndCollect({
+      songId: composedId,
+      variantId: 'v1',
+      lines: [{ line: 1, syllables: 'wan feng qing' }, { line: 2, syllables: 'chui guo le' }],
+      language: 'zh',
+    })
+    assert.equal(sungVariant.status, 'ready')
+    assert.equal(sungVariant.notes, 6)
+    const dropped = JSON.parse(await run(`edit ${composedId} --name cut --json`, JSON.stringify([{ kind: 'drop', range: 'p1' }])))
+    assert.equal(dropped.variantId, 'v2')
+    assert.equal(dropped.lines, 1)
+    assert.match(await run(`song brief ${composedId} --variant v2`), /1 line · 3 notes/)
   })
   await check('compose fills missing lyrics with the default syllable', () => {
     const built = composeModule.buildComposedSong({
