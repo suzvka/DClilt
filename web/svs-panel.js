@@ -861,13 +861,13 @@ export class SvsPanel extends HTMLElement {
   _renderLibrary() {
     const { songs, busy } = this._state
     const locked = !!busy
-    const add = h('button', { class: 'primary row', disabled: locked, onclick: () => this._navigate('import') }, glyph('plus'), '导入曲谱')
+    const add = h('button', { class: 'primary row', disabled: locked, title: '选择文件、确认旋律与分句后保存到曲库', onclick: () => this._navigate('import') }, glyph('plus'), '导入曲谱并分句')
     const count = h('span', { class: 'count', role: 'status' })
     const title = h('div', { class: 'bar' }, h('h2', null, '我的曲库', count), songs.length ? add : null)
     if (!songs.length) {
       count.textContent = '0'
       return [title, h('div', { class: 'empty' }, h('span', { class: 'art' }, glyph('notes')), h('strong', null, '曲库还是空的'),
-        h('span', { class: 'hint' }, '导入一份曲谱，让 AI 学会演唱。'), add)]
+        h('span', { class: 'hint' }, '导入曲谱，选择旋律并确认分句后保存到曲库。'), add)]
     }
     const list = h('div', { class: 'songs', onscroll: () => { if (list.isConnected) this._listTop = list.scrollTop } })
     const rows = songs.map(song => {
@@ -1106,7 +1106,10 @@ export class SvsPanel extends HTMLElement {
       gapRow = h('div', { class: 'row tool-row', id: 'svs-auto-tools' },
         h('label', null, '静音阈值（拍） ', gapInput), gapPreview, applyGapButton)
     }
-    const undoButton = state.previousBreaks === null ? null : button('撤销上次分句', () => this._undoBreaks())
+    const undoButton = button('撤销上次分句', () => this._undoBreaks(), {
+      disabled: locked || state.previousBreaks === null,
+      title: state.previousBreaks === null ? '仅支持撤销最近一次分句调整' : '撤销最近一次分句调整',
+    })
     const autoButton = button('按静音自动分句', () => this._toggleAutoTools(), {
       'aria-expanded': String(state.autoToolsOpen), 'aria-controls': 'svs-auto-tools',
     })
@@ -1548,6 +1551,8 @@ export class SvsPanel extends HTMLElement {
   _renderVoicebankCard(edit, activeProvider, voicebanks, speakers, locked, updateStatus) {
     const state = this._state
     const providerName = activeProvider?.name ?? '服务商'
+    const providerSaved = !Array.isArray(state.config?.providers)
+      || state.config.providers.some((provider) => provider.id === activeProvider?.id)
     const select = (key, empty, entries, current, onselect) => {
       return h('select', {
         disabled: locked, value: current ?? '',
@@ -1563,7 +1568,9 @@ export class SvsPanel extends HTMLElement {
     }
     return h('section', { class: 'pref-card pref-stack' },
       h('div', { class: 'pref-row' }, h('strong', null, `默认声库 · ${providerName}`),
-        h('button', { type: 'button', disabled: locked || state.refreshingBanks, onclick: () => this._refreshVoicebanks(true) },
+        h('button', { type: 'button', disabled: locked || !providerSaved || state.refreshingBanks,
+          title: providerSaved ? '按该服务商已保存的配置读取声库目录' : '保存设置后可读取该服务商的声库',
+          onclick: () => this._refreshVoicebanks(true) },
           state.refreshingBanks ? '刷新中…' : '刷新声库')),
       h('div', { class: 'pref-grid' },
         h('label', { class: 'pref-field' }, '声库', select('singer', '选择声库',
@@ -1578,9 +1585,11 @@ export class SvsPanel extends HTMLElement {
         speakers.length || (activeProvider?.speaker) ? h('label', { class: 'pref-field' }, '音色', select('speaker', '默认音色',
           speakers.map((speaker) => [String(speaker), String(speaker)]),
           activeProvider?.speaker ?? '')) : null,
-      h('span', { class: 'hint', role: 'status' }, state.refreshingBanks ? '正在读取已保存配置的声库目录…'
-        : state.voicebankError ? `声库加载失败${voicebanks.length ? '，已保留上次结果' : ''}。${state.voicebankError}`
-          : voicebanks.length ? `已加载 ${voicebanks.length} 个声库。` : '暂无可用声库，请检查服务配置后刷新。')),
+      h('span', { class: 'hint', role: 'status' }, !providerSaved ? '该服务商尚未保存，保存设置后可读取声库。'
+        : state.refreshingBanks ? '正在读取已保存配置的声库目录…'
+          : state.voicebankError ? `声库加载失败${voicebanks.length ? '，已保留上次结果' : ''}。${state.voicebankError}`
+            : voicebanks.length ? `已加载 ${voicebanks.length} 个声库（来自「${providerName}」已保存的配置）。`
+              : `暂无可用声库，请检查「${providerName}」已保存的配置后刷新。`)),
     )
   }
 
@@ -2464,10 +2473,20 @@ export class SvsPanel extends HTMLElement {
   async _refreshVoicebanks(manual = false, providerId) {
     const state = this._state
     const request = state.bankRequest = (state.bankRequest ?? 0) + 1
+    const pid = providerId ?? state.settingsEdit?.activeProvider ?? state.config?.activeProvider
+    const providers = state.config?.providers
+    // The server falls back to another provider for an unknown id, so a new
+    // provider must be saved before its catalog can be read.
+    if (Array.isArray(providers) && !providers.some((provider) => provider.id === pid)) {
+      state.refreshingBanks = false
+      state.voicebanks = []
+      state.voicebankError = ''
+      if (this.isConnected && this._page === 'settings') this._render()
+      return
+    }
     state.refreshingBanks = true
     if (manual) this._render()
     try {
-      const pid = providerId ?? state.settingsEdit?.activeProvider ?? state.config?.activeProvider
       const result = await this._transportUsed.listVoicebanks(pid)
       if (state.bankRequest !== request) return
       if (!Array.isArray(result?.voicebanks)) throw new Error('未收到声库目录。')

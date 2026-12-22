@@ -185,6 +185,7 @@ const transport = {
     return { ...config }
   },
   async listVoicebanks(providerId) {
+    calls.push({ name: 'listVoicebanks', args: providerId })
     return { voicebanks }
   },
   async providerUsage(providerId) {
@@ -238,6 +239,7 @@ const type = (element, value) => {
 
 try {
   await waitFor(() => root.querySelector('.track'), 'library row')
+  assert.ok(button('导入曲谱并分句'), 'import entry names the phrasing step')
   assert.equal(root.querySelector('.open-song strong').textContent, '测试曲目')
   click(root.querySelector('.open-song'))
   await waitFor(() => root.querySelector('.editor'), 'editor opens')
@@ -245,6 +247,7 @@ try {
   assert.ok(toolbar, 'editor toolbar exists')
   assert.deepEqual([...toolbar.querySelectorAll('button')].map((element) => element.textContent).slice(0, 3),
     ['按静音自动分句', '整篇填词', '调整 BPM'])
+  assert.equal(button('撤销上次分句').disabled, true, 'undo stays visible but disabled before a break change')
   const songFields = root.querySelector('.song-fields')
   const firstLine = root.querySelector('.line-choice')
   assert.equal(songFields.compareDocumentPosition(toolbar) & Node.DOCUMENT_POSITION_FOLLOWING, Node.DOCUMENT_POSITION_FOLLOWING,
@@ -349,10 +352,12 @@ try {
   click(button('合并到上一句'))
   await waitFor(() => root.querySelectorAll('.line-choice').length === 2, 'merge removes the break')
   assert.equal(charButton(3).textContent, '四')
+  assert.equal(button('撤销上次分句').disabled, false, 'undo is enabled after a break change')
 
   click(button('撤销上次分句'))
   await waitFor(() => root.querySelectorAll('.line-choice').length === 3, 'undo restores the break')
   assert.equal(root.querySelector('h4').textContent, '第 2 句', 'undo keeps line 2 expanded')
+  assert.equal(button('撤销上次分句').disabled, true, 'undo disables again after being used')
 
   click([...root.querySelectorAll('.line-choice')][0])
   await waitFor(() => root.querySelector('h4').textContent === '第 1 句', 'select line 1')
@@ -414,6 +419,22 @@ try {
   assert.match(meters[0].textContent, /免费版/)
   assert.match(meters[0].textContent, /每日 04:00 刷新（UTC\+08:00）/)
   assert.equal(meters[0].querySelector('[role=progressbar]').getAttribute('aria-valuenow'), '9')
+  await waitFor(() => root.textContent.includes('已加载 1 个声库（来自「DCsynth」已保存的配置）'), 'voicebank hint names the saved provider')
+  const bankCalls = calls.filter((call) => call.name === 'listVoicebanks').length
+  click(button('添加服务商'))
+  const radios = [...root.querySelectorAll('input[name=activeProvider]')]
+  radios[radios.length - 1].click()
+  await waitFor(() => root.textContent.includes('该服务商尚未保存，保存设置后可读取声库。'), 'unsaved provider voicebank hint')
+  assert.equal(button('刷新声库').disabled, true, 'an unsaved provider cannot refresh its catalog')
+  assert.equal(calls.filter((call) => call.name === 'listVoicebanks').length, bankCalls, 'an unsaved provider id never reaches the transport')
+  const newCard = [...root.querySelectorAll('.pref-card')].find((card) => [...card.querySelectorAll('input')].some((input) => input.value === '自定义服务商'))
+  assert.ok(newCard, 'new provider card rendered')
+  click([...newCard.querySelectorAll('button')].find((element) => element.textContent === '删除'))
+  const removeDialog = await waitFor(() => root.querySelector('.svs-dialog'), 'delete provider confirmation')
+  click([...removeDialog.querySelectorAll('button')].find((element) => element.textContent === '删除'))
+  await waitFor(() => root.textContent.includes('暂无可用声库，请检查「DCsynth」已保存的配置后刷新。'), 'removing the unsaved provider switches back to the saved one')
+  click(button('刷新声库'))
+  await waitFor(() => root.textContent.includes('已加载 1 个声库'), 'manual voicebank refresh after removing the unsaved provider')
   await waitFor(() => root.textContent.includes('当前 2 个文件'), 'media cache usage')
   click(button('清理缓存'))
   const cacheDialog = await waitFor(() => root.querySelector('.svs-dialog'), 'cache clear confirmation')
