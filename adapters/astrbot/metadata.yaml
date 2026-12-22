@@ -1,5 +1,5 @@
 name: astrbot_plugin_dclilt
-display_name: DClilt SVS
+display_name: DClilt Cloud SVS 歌声合成工具集
 author: suzvka
 version: "0.1.9"
 desc: 让AI唱歌、改歌、写歌！
