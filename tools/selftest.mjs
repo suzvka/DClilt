@@ -784,6 +784,7 @@ try {
         { id: 'pv_other', builtin: false, name: 'Other', protocol: 'dcsvs', baseUrl: 'https://other.test/', token: 'tkn-b', singer: '', engine: 'diffsinger', speaker: '' },
         { id: 'pv_legacy', builtin: false, name: 'Legacy', protocol: 'dcsvs', baseUrl: 'https://legacy.test', token: 'tkn-c', singer: '', engine: 'diffsinger', speaker: '' },
         { id: 'pv_bad', builtin: false, name: 'Bad', protocol: 'dcsvs', baseUrl: 'https://bad.test', token: 'tkn-d', singer: '', engine: 'diffsinger', speaker: '' },
+        { id: 'pv_down', builtin: false, name: 'Down', protocol: 'dcsvs', baseUrl: 'https://down.test', token: 'tkn-e', singer: '', engine: 'diffsinger', speaker: '' },
       ],
       activeProvider: 'dcsynth',
     }
@@ -799,6 +800,7 @@ try {
         })
       }
       if (String(url).startsWith('https://legacy.test')) return new Response('not found', { status: 404 })
+      if (String(url).startsWith('https://down.test')) throw new TypeError('fetch failed')
       return Response.json({ status: 401, code: 'E_AUTH_REJECTED', detail: 'invalid token' }, { status: 401 })
     }
     try {
@@ -817,6 +819,10 @@ try {
       const bad = await probeConnectionUsage(service, () => config, 'pv_bad')
       assert.equal(bad.supported, true)
       assert.match(bad.error, /HTTP 401/)
+
+      const down = await probeConnectionUsage(service, () => config, 'pv_down')
+      assert.equal(down.supported, true)
+      assert.match(down.error, /配额查询失败/)
     } finally {
       globalThis.fetch = originalFetch
     }

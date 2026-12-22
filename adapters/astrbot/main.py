@@ -56,6 +56,12 @@ SEED = ROOT / 'vendor' / 'bin' / 'seed.mjs'
 
 WRITE_OPS = frozenset({'edit', 'delete', 'create', 'config.save', 'media.clear'})
 
+# Web RPC ops that only read the library or ask external services. They skip the
+# lock so a slow quota probe cannot hold up edits or the song list.
+UNLOCKED_RPC_OPS = frozenset({
+    'capabilities', 'songs', 'song', 'config.get', 'voicebanks', 'usage', 'media.usage',
+})
+
 # `svs` commands that never write the library. They skip the lock so a model's
 # parallel reads really run in parallel; everything else is serialized because
 # two `svs` processes rewriting library.json at once would lose one edit.
@@ -444,8 +450,11 @@ class SingingPlugin(Star):
                 raise BridgeError('缺少 op。', 'invalid')
             if op in WRITE_OPS and not self._can_write():
                 raise BridgeError('需要登录 AstrBot WebUI（或开启 allow_writes）后才能修改曲库。', 'unauthorized')
-            async with self.lock:
+            if op in UNLOCKED_RPC_OPS:
                 value = await self._rpc(op, payload)
+            else:
+                async with self.lock:
+                    value = await self._rpc(op, payload)
             return json_response({'ok': True, 'value': value})
         except BridgeError as exc:
             return json_response({'ok': False, 'error': {'code': exc.code, 'message': str(exc)}})

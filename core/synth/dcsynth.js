@@ -225,6 +225,11 @@ export function createDcsynthSynth(readConfig) {
         error.usageUnsupported = true
         return error
       }
+      const endpoint = (message) => {
+        const error = new Error(message)
+        error.usageEndpoint = true
+        return error
+      }
       const base = String(connection.baseUrl || '').replace(/\/+$/, '')
       if (base === '') throw unconfigured(`请先在「合成服务设置」填写服务商「${connection.name}」的 API 基础地址。`)
       let root
@@ -241,8 +246,9 @@ export function createDcsynthSynth(readConfig) {
         })
       } catch (error) {
         if (signal?.aborted) throw error
-        if (timeout.aborted) throw new Error('DCsynth 配额查询超时；请稍后重试。')
-        throw new Error(`DCsynth 配额查询失败：${error instanceof Error ? error.message : String(error)}`)
+        // The endpoint may well exist; only the query failed (timeout or unreachable).
+        if (timeout.aborted) throw endpoint('DCsynth 配额查询超时；请稍后重试。')
+        throw endpoint(`DCsynth 配额查询失败：${error instanceof Error ? error.message : String(error)}`)
       }
       if (!response.ok) {
         const detail = (await response.text().catch(() => '')).slice(0, 300)
@@ -251,11 +257,9 @@ export function createDcsynthSynth(readConfig) {
         error.status = response.status
         if (response.status === 404 || response.status === 405 || response.status === 501) {
           error.usageUnsupported = true
-        } else if (response.status === 401 || response.status === 403 || response.status >= 500) {
-          // The server answered for the route itself; only the query failed.
-          error.usageEndpoint = true
         } else {
-          error.usageUnsupported = true
+          // Any other status means the route answered; only the query failed.
+          error.usageEndpoint = true
         }
         throw error
       }

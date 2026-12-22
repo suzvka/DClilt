@@ -1627,9 +1627,13 @@ export class SvsPanel extends HTMLElement {
     const total = Math.max(credits, used) + grant
     const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0
     const percent = Math.round(pct)
+    // The plan cell reports only the plan's own allowance: once spending has
+    // overflowed into the grant balance `used` exceeds `credits`, and showing
+    // it as-is would read as "150 / 100".
+    const planUsed = Math.min(used, credits)
     const remaining = typeof usage.remainingCredits === 'number' && Number.isFinite(usage.remainingCredits)
-      ? usage.remainingCredits
-      : Math.max(0, credits - used)
+      ? Math.max(0, usage.remainingCredits)
+      : Math.max(0, credits - planUsed)
     const period = typeof usage.periodStart === 'string' && usage.periodStart !== ''
       ? h('span', { class: 'hint' }, `${fmtQuotaTime(usage.periodStart)}${typeof usage.periodEnd === 'string' && usage.periodEnd !== '' ? ` → ${fmtQuotaTime(usage.periodEnd)}` : ''}`)
       : null
@@ -1646,7 +1650,7 @@ export class SvsPanel extends HTMLElement {
       h('div', { class: 'quota-grid' },
         h('div', { class: 'quota-cell' },
           h('span', { class: 'hint' }, '套餐额度'),
-          h('strong', null, `${fmtQuotaAmount(used)} / ${fmtQuotaAmount(credits)} ${unit}`),
+          h('strong', null, `${fmtQuotaAmount(planUsed)} / ${fmtQuotaAmount(credits)} ${unit}`),
           h('span', { class: 'hint' }, `剩余 ${fmtQuotaAmount(remaining)} ${unit}`)),
         this._quotaOtherCell(usage, unit),
         h('div', { class: 'quota-cell' },

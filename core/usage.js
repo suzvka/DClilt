@@ -33,19 +33,19 @@ export async function readUsage(service, readConfig, signal) {
  * answered by asking it:
  *
  * - `{ supported: false }` — the server answered 404/405/501, gave a
- *   non-standard payload, or there was nothing to ask with (no token/base URL)
- *   or no answer at all; the panel hides the meter in this case.
+ *   non-standard payload, or there was nothing to ask with (unknown connection,
+ *   no token/base URL); the panel hides the meter in this case.
  * - `{ supported: true, error }` — the endpoint exists but refused or failed
- *   (bad token, 5xx, timeout); the panel shows the meter with that failure.
+ *   (bad token, 4xx/5xx, timeout, unreachable); the panel shows the meter with
+ *   that failure.
  * - `{ supported: true, usage }` — the projected quota and usage.
  *
  * @param {import('./service.js').SvsService} service
  * @param {() => object} readConfig
  * @param {string} [providerId] Stored connection id; omitted asks the active one.
- * @param {AbortSignal} [signal]
  * @returns {Promise<{ supported: boolean, usage?: object, error?: string }>}
  */
-export async function probeConnectionUsage(service, readConfig, providerId, signal) {
+export async function probeConnectionUsage(service, readConfig, providerId) {
   const config = readConfig()
   const providers = Array.isArray(config.providers) ? config.providers : []
   if (typeof providerId === 'string' && providerId !== '' && !providers.some((entry) => entry.id === providerId)) {
@@ -53,6 +53,9 @@ export async function probeConnectionUsage(service, readConfig, providerId, sign
   }
   let provider
   try {
+    // Stored connections all speak DCSVS, whose synth is 'dcsynth'. Probing must
+    // not follow config.synthProvider: that may name another synth used for
+    // singing while the settings page still lists the DCSVS connections.
     provider = service.resolveSynth('dcsynth')
   } catch {
     return { supported: false }
@@ -61,13 +64,13 @@ export async function probeConnectionUsage(service, readConfig, providerId, sign
   const connection = connectionOf(config, providerId)
   if (connection.protocol !== 'dcsvs') return { supported: false }
   try {
-    const payload = await provider.usage(signal, { providerId: connection.id })
+    const payload = await provider.usage(undefined, { providerId: connection.id })
     return { supported: true, usage: projectUsage(connection.id, payload) }
   } catch (error) {
     if (error?.usageEndpoint === true) {
       return { supported: true, error: error instanceof Error ? error.message : String(error) }
     }
-    // Unsupported, unconfigured, timeout or unreachable: existence is not proven.
+    // Unsupported, unconfigured or unknown connection: nothing proves the endpoint exists.
     return { supported: false }
   }
 }
