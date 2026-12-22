@@ -89,11 +89,27 @@ export function createDcsynthSynth(readConfig) {
     validate(request) {
       prepareRequest(readConfig, request)
     },
+    /**
+     * Identity of the settings this provider resolves on its own: the endpoint,
+     * engine, voicebank, speaker and any tuning field the connection carries.
+     * They decide the audio just as much as the request does, so a cached
+     * phrase or job keyed without them would serve another voice's audio.
+     */
     cacheKey(request) {
       const connection = activeConnection(readConfig())
-      const singer = connection.singer || request.voice || ''
-      const base = String(connection.baseUrl || '').replace(/\/+$/, '')
-      return [base, connection.engine || 'diffsinger', singer, connection.speaker || ''].join('|')
+      // Spread first, so a tuning setting added to the connection later is
+      // part of the identity without having to be listed here.
+      const settings = {
+        ...connection,
+        baseUrl: String(connection.baseUrl || '').replace(/\/+$/, ''),
+        singer: connection.singer || request?.voice || '',
+      }
+      // Token and display-only fields do not change the audio.
+      delete settings.id
+      delete settings.name
+      delete settings.protocol
+      delete settings.token
+      return JSON.stringify(Object.keys(settings).sort().map((key) => [key, settings[key]]))
     },
     async synthesize(request, signal) {
       const { config, connection, singer, language, endpoint, token } = prepareRequest(readConfig, request)

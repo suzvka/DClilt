@@ -68,6 +68,10 @@ export async function renderTimeline(provider, request, signal, options = {}) {
   const concurrency = Math.max(1, Math.floor(Number(options.concurrency) || 1))
   const retries = Math.max(0, Math.floor(Number(options.retries) || 0))
   const cache = options.cache
+  // The provider id alone is not enough: its own resolved settings (voicebank,
+  // speaker, engine, endpoint, tuning) change the audio too. Call `cacheKey`
+  // once per request with the full request, as the contract specifies.
+  const providerKey = `${provider.id ?? 'unknown'}|${typeof provider.cacheKey === 'function' ? provider.cacheKey(request) : ''}`
   const segments = request.segments
   const pcm = provider.capabilities?.().pcm === true
   if (segments === undefined || segments.length < 2 || !pcm) {
@@ -116,7 +120,7 @@ export async function renderTimeline(provider, request, signal, options = {}) {
     for (let index = next++; index < segments.length; index = next++) {
       if (inner.signal.aborted) return
       try {
-        parts[index] = await renderPhrase(provider, request, segments, index, secondsPerBeat, inner.signal, retries, cache, bounds)
+        parts[index] = await renderPhrase(provider, request, segments, index, secondsPerBeat, inner.signal, retries, cache, bounds, providerKey)
       } catch (error) {
         stop()
         throw error
@@ -172,10 +176,11 @@ export async function renderTimeline(provider, request, signal, options = {}) {
  * @param {{ get(signature: string): any, set(signature: string, result: any): void }} [cache]
  * @param {{ leadBeats: number, tailBeats: number, startBeat: number, lastIndex: number }} bounds
  *   The call's boundary rests and where the joined timeline starts.
+ * @param {string} [providerKey] The provider's resolved settings, part of the phrase identity.
  * @returns {Promise<PhrasePart>} Null for a phrase that is nothing but silence.
  * @throws {Error} Naming the phrase, unless the caller aborted.
  */
-async function renderPhrase(provider, request, segments, index, secondsPerBeat, signal, retries, cache, bounds) {
+async function renderPhrase(provider, request, segments, index, secondsPerBeat, signal, retries, cache, bounds, providerKey) {
   const segment = segments[index]
   const body = request.notes.slice(segment.first, segment.last + 1)
   // A phrase with nothing but rests is already silence.
@@ -217,7 +222,6 @@ async function renderPhrase(provider, request, segments, index, secondsPerBeat, 
     // A phrase rendered by an earlier attempt is reused: a retry pays only for
     // what is still missing. The provider's own settings are part of the
     // identity, so a changed voicebank does not reuse another one's audio.
-    const providerKey = `${provider.id ?? 'unknown'}|${typeof provider.cacheKey === 'function' ? provider.cacheKey(phrase) : ''}`
     const signature = cache === undefined ? undefined : phraseSignature(providerKey, phrase)
     const cached = signature === undefined ? undefined : cache.get(signature)
     const result = cached ?? await attempt(() => provider.synthesize(phrase, signal), retries, signal)
