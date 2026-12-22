@@ -213,7 +213,7 @@ def next_steps(plugin_dir, data_dir, node='node'):
         '在 AstrBot WebUI → 插件 页重载 astrbot_plugin_dclilt（或重启 AstrBot）；日志出现 `SVS ready:` 表示已加载。',
         '确认 AstrBot 运行环境有 Node.js >= 22.19（Docker 容器内执行 docker exec <容器> node --version）；'
         '没有就先安装并在插件配置里设置 node_path。',
-        '打开 WebUI → SVS 曲库 → 合成服务设置，填写声库与 Token；或执行：',
+        '打开 WebUI → DClilt 曲库 → 合成服务设置，填写声库与 Token；或执行：',
         f'{exe} {cli} --data-dir {data} config set dcsynthSinger <声库>',
         token,
         '默认只读；需要在聊天里学歌或改曲库时，在 AstrBot 插件配置里打开 allow_writes 并重载。',

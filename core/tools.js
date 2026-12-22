@@ -56,17 +56,14 @@ export function dispatch(tools, name, args, context = {}) {
 function cliTool({ service, jobs, mediaUrl }) {
   return {
     name: 'svs',
-    description: `歌曲库命令行。command = 单行命令（无 "svs" 前缀）；完整语法：svs help。
-唱一首歌：先 "song brief <id 或歌名>" —— 一屏给出每行歌词/音符数/静音/标注，以及 svs_sing 要的 range、每行音节数与可换气的音符号；然后直接调 svs_sing，其余命令不必先查。
-音频缓存与发送：合成完成唤醒后或用户索要音频时，用 "audio <jobId>"（可选 --mode voice 发语音消息或 --mode file 发音频文件）找回或发送已合成的音频。
-id 处可以直接写歌名（精确或不歧义的前缀），只有重名/多义时才会让你在候选里挑。
-改曲库（改词/分行/标注/简介/改名/删除）才用 song·lyrics·annotations 的其它动词。
-notes show 是音高视图：只在用户问音高、时序时用，演唱不需要。
-写新曲目用 command "compose"（input 传谱面 JSON，直接写谱，不需要 MIDI 文件）；写谱前先 "guide compose" 读内置作曲指南。
-造变体用 command "edit <id> [--name N]"（input 或 --ops 传 ops JSON，ops 见 caps）；查合成账户配额与用量用 command "usage"。
-技能库：guide list 列出内置与用户技能，guide <name> 读正文；guide install <目录|SKILL.md|URL> [--name N] [--force] 添加用户技能，guide remove <name> 删除。
-加歌：import analyze 只列候选，learn 只存用户选中的一条；旋律取舍由用户定；未提供歌词的音符默认填“呐”。delete 非用户要求不传 --yes。
-默认文本输出足够；--json 仅在你需要精确解析结构时用。`,
+    description: `歌曲库命令行。command = 单行命令（无 "svs" 前缀）；完整语法：svs help。id/歌名处可写精确或不歧义的前缀，重名时会在候选里让你挑。
+【唱一首歌】先 "song brief <id 或歌名>" 拿每行歌词/音符数/静音/标注、svs_sing 要的 range 与每行音节数、可换气的音符号，再直接调 svs_sing；唱已知歌曲只需这两步。
+【获取音频】合成完成唤醒后或用户索要音频时，用 "audio <jobId>"（可选 --mode voice 发语音或 --mode file 发文件）找回或发送已合成音频。
+【改曲库】改词/分行/标注/简介/改名/删除用 song、lyrics、annotations 的对应动词；notes show 是音高视图，只在用户问音高、时序时用，演唱不需要。
+【写谱与变体】新建曲目用 "compose"（input 传谱面 JSON，直接写谱，不需要 MIDI 文件），写谱前先 "guide compose" 读作曲指南；造变体用 "edit <id> [--name N]"（input 或 --ops 传 ops JSON，ops 见 caps）；查合成配额与用量用 "usage"。
+【技能库】guide list 列出内置与用户技能；guide <name> 读正文；guide install <目录|SKILL.md|URL> [--name N] [--force] 添加用户技能；guide remove <name> 删除。
+【加歌】import analyze 只列候选，learn 只存用户选中的一条；旋律取舍由用户定；未提供歌词的音符默认填“呐”（演唱前用 lyrics update 换成拼音）；delete 非用户要求不传 --yes。
+【输出】默认文本足够；--json 仅在需要精确解析结构时用。`,
     parameters: {
       type: 'object', additionalProperties: false, required: ['command'],
       properties: {
@@ -90,11 +87,11 @@ notes show 是音高视图：只在用户问音高、时序时用，演唱不需
 function singTool({ service, jobs, mediaUrl, phrases }) {
   return {
     name: 'svs_sing',
-    description: `异步提交逐行演唱任务。必须显式传 language（歌词语言短码，如 zh、en；须为所选声库支持的演唱语言）：
-zh 写无声调拼音（如 "wan feng chuan guo"，汉字被拒），en 写英文音节（一音符一音节，多音节词拆开填写，如 "hel lo"），其他语言同理。syllables 由调用方转写，合成 API 原样接收、不转汉字。
+    description: `异步提交逐行演唱任务。通常返回 pending + jobId，命中缓存时直接返回 ready；合成完成或失败时宿主会主动唤醒通知，请勿轮询。
+language（必填）为歌词语言短码（如 zh、en），须为所选声库支持的演唱语言：zh 写无声调拼音；en 写英文音节（一音符一音节，多音节词拆开，如 "hel lo"）；其他语言同理。音节串由调用方给出，服务端原样合成、不做转换。
 行号、每行音符数与 range 见 "svs song brief <songId>"（变体加 --variant <variantId>）。
-标注仅供参考（拼音/气口/音域），不发给合成服务；变体无自有标注，演唱前不带 --variant 读原曲标注。
-校验通过后立即返回 pending 与 jobId（即缓存索引），后台合成完成或失败时宿主会主动唤醒通知，请勿循环轮询；音频文件通过 svs 的 "audio <jobId>"（可选 --mode voice|file）获取或发送。`,
+标注仅供参考（拼音/气口/音域），不发给合成服务；变体无自有标注，演唱前先 "svs song brief <songId>"（不带 --variant）读原曲标注。
+音频通过 svs 的 "audio <jobId>"（可选 --mode voice|file）获取或发送。`,
     parameters: {
       type: 'object', additionalProperties: false, required: ['songId', 'lines', 'language'],
       properties: {
@@ -103,21 +100,21 @@ zh 写无声调拼音（如 "wan feng chuan guo"，汉字被拒），en 写英�
         range: { type: 'string', description: '"all"|"p4"|"p4..p7"，1-based；省略=按 lines 覆盖的行推断。' },
         lines: {
           type: 'array',
-          description: 'range 内每行一项，音节数须等于该行音符数。',
+          description: 'range 内每行一项，音节数须等于该行音符数；行号与音符数见 "svs song brief"。',
           items: {
             type: 'object', additionalProperties: false, required: ['line', 'syllables'],
             properties: {
               line: { type: 'integer', description: '1-based 行号，同 "svs song brief" 编号。' },
-              syllables: { type: 'string', description: '空格分隔，每音符一个发音音节；按 language 书写：zh 为无声调拼音（汉字被拒），en 为英文音节（一音符一音节，多音节词拆开填写）；SP=休止一音符，AP=一音符作气口；音符间静默已含，勿加 token。' },
+              syllables: { type: 'string', description: '空格分隔，每音符一个发音音节；按 language 书写：zh 为无声调拼音（汉字被拒），en 为英文音节（一音符一音节，多音节词拆开）；SP 占一个音符渲染为休止，AP 占一个音符渲染为气口；音符间静默已自动处理，无需额外 token。' },
             },
           },
         },
         breatheAfter: {
           type: 'array',
-          description: '换气的音符号，取 "svs song brief" 末行 breathe 列出的位置；行末的静音要先让 0.3s 给下一句，故需 ≥0.45s，不可用的位置在送唱前即被拒绝。',
+          description: '换气位置的音符号，只能取 "svs song brief" 末行 breathe 列出的值；不可用的位置在送唱前即被拒绝。',
           items: { type: 'integer' },
         },
-        language: { type: 'string', description: '必填。歌词语言短码（如 zh、en），须为所选声库支持的演唱语言；zh 写无声调拼音，en 写英文音节。' },
+        language: { type: 'string', description: '必填。歌词语言短码（如 zh、en），须为所选声库支持的演唱语言；书写规则见 syllables。' },
       },
     },
     output: {
@@ -126,38 +123,38 @@ zh 写无声调拼音（如 "wan feng chuan guo"，汉字被拒），en 写英�
           type: 'object', additionalProperties: false, required: ['status', 'jobId', 'title', 'notes', 'seconds', 'provider'],
           properties: {
             status: { type: 'string', const: 'ready' },
-            jobId: { type: 'string' },
-            title: { type: 'string' },
-            notes: { type: 'integer' },
-            seconds: { type: 'number' },
-            provider: { type: 'string' },
+            jobId: { type: 'string', description: '任务 id，用于 svs 的 "audio <jobId>" 获取或发送音频。' },
+            title: { type: 'string', description: '歌曲标题。' },
+            notes: { type: 'integer', description: '演唱音符数。' },
+            seconds: { type: 'number', description: '音频时长（秒）。' },
+            provider: { type: 'string', description: '合成服务 id。' },
             rests: { type: 'integer', description: '渲染为休止的静默数。' },
             breaths: { type: 'integer', description: '渲染出的气口数。' },
             warning: { type: 'string', description: '渲染提示，如音频短于谱面。' },
-            url: { type: 'string' },
-            file: { type: 'string' },
+            url: { type: 'string', description: '音频 URL。' },
+            file: { type: 'string', description: '本地音频文件路径。' },
           },
         },
         {
           type: 'object', additionalProperties: false, required: ['status', 'jobId'],
           properties: {
             status: { type: 'string', const: 'pending' },
-            jobId: { type: 'string' },
-            title: { type: 'string' },
-            notes: { type: 'integer' },
-            rests: { type: 'integer' },
-            breaths: { type: 'integer' },
-            etaSeconds: { type: 'integer' },
-            hint: { type: 'string' },
+            jobId: { type: 'string', description: '任务 id，用于 svs 的 "audio <jobId>" 获取或发送音频。' },
+            title: { type: 'string', description: '歌曲标题。' },
+            notes: { type: 'integer', description: '演唱音符数。' },
+            rests: { type: 'integer', description: '渲染为休止的静默数。' },
+            breaths: { type: 'integer', description: '渲染出的气口数。' },
+            etaSeconds: { type: 'integer', description: '预计剩余秒数。' },
+            hint: { type: 'string', description: '给调用方的提示。' },
           },
         },
         {
           type: 'object', additionalProperties: false, required: ['status', 'error'],
           properties: {
             status: { type: 'string', const: 'failed' },
-            jobId: { type: 'string' },
-            title: { type: 'string' },
-            error: { type: 'string' },
+            jobId: { type: 'string', description: '任务 id。' },
+            title: { type: 'string', description: '歌曲标题。' },
+            error: { type: 'string', description: '失败原因。' },
           },
         },
       ],
@@ -240,7 +237,7 @@ zh 写无声调拼音（如 "wan feng chuan guo"，汉字被拒），en 写英�
         ...(meta.rests ? { rests: meta.rests } : {}),
         ...(meta.breaths ? { breaths: meta.breaths } : {}),
         etaSeconds: meta.etaSeconds,
-        hint: '合成任务已提交，完成后会主动通知并给出缓存索引 jobId；请勿轮询，完成后再用 svs 的 "audio <jobId>" 决定发送方式。',
+        hint: '合成任务已提交，完成后会主动通知；请勿轮询。',
       }
     },
     render: renderSing,

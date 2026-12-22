@@ -85,7 +85,7 @@ python DClilt/tools/install-astrbot.py
 
    - 在宿主机跑通只证明包完整；**是否已加载**看上一行的 `SVS ready:` 日志、插件页里的工具出现或「SVS 曲库」页面可打开。
 3. **配置合成服务**（声库名、Token 向用户索取，不要编造）：
-   - 界面：WebUI → 插件详情 → **SVS 曲库** → **合成服务设置**；或 CLI：
+   - 界面：WebUI → 插件详情 → **DClilt 曲库** → **合成服务设置**；或 CLI：
 
    ```sh
    node "<root>/data/plugins/astrbot_plugin_dclilt/vendor/bin/svs.mjs" --data-dir "<data-dir>" config set dcsynthSinger "<声库名>"
@@ -109,7 +109,7 @@ python DClilt/tools/install-astrbot.py
 5. **开始使用**：
    - 聊天里发 `.mid` / `.midi` / `.kar` 文件 → agent 解析候选声部并询问用户选哪条 → 执行 `svs import learn <sha256> <candidateId> --title <歌名>` 入库。
    - 说「唱《歌名》」→ agent 先 `svs song brief <id或歌名>`，再 `svs_sing`；音频直接发回会话。
-   - WebUI 的 **SVS 曲库** 页面可导入、编辑断行/逐音歌词/行内注释、配置合成服务。
+   - WebUI 的 **DClilt 曲库** 页面可导入、编辑断行/逐音歌词/行内注释、配置合成服务。
 
 ---
 
