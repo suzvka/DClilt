@@ -89,6 +89,12 @@ export function createDcsynthSynth(readConfig) {
     validate(request) {
       prepareRequest(readConfig, request)
     },
+    cacheKey(request) {
+      const connection = activeConnection(readConfig())
+      const singer = connection.singer || request.voice || ''
+      const base = String(connection.baseUrl || '').replace(/\/+$/, '')
+      return [base, connection.engine || 'diffsinger', singer, connection.speaker || ''].join('|')
+    },
     async synthesize(request, signal) {
       const { config, connection, singer, language, endpoint, token } = prepareRequest(readConfig, request)
       // This service renders durations one after another, so a gap or an

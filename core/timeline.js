@@ -215,8 +215,10 @@ async function renderPhrase(provider, request, segments, index, secondsPerBeat, 
 
   try {
     // A phrase rendered by an earlier attempt is reused: a retry pays only for
-    // what is still missing.
-    const signature = cache === undefined ? undefined : phraseSignature(provider.id ?? 'unknown', phrase)
+    // what is still missing. The provider's own settings are part of the
+    // identity, so a changed voicebank does not reuse another one's audio.
+    const providerKey = `${provider.id ?? 'unknown'}|${typeof provider.cacheKey === 'function' ? provider.cacheKey(phrase) : ''}`
+    const signature = cache === undefined ? undefined : phraseSignature(providerKey, phrase)
     const cached = signature === undefined ? undefined : cache.get(signature)
     const result = cached ?? await attempt(() => provider.synthesize(phrase, signal), retries, signal)
     if (result.bytes === undefined) throw new Error('the service returned no audio to join')

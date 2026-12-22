@@ -724,6 +724,23 @@ try {
   await check('DCsynth offers mono PCM, so a score can be rendered phrase by phrase', () => {
     assert.equal(createDcsynthSynth(() => ({})).capabilities().pcm, true)
   })
+  await check('DCsynth cacheKey tracks the resolved singer, speaker, engine and endpoint', () => {
+    const config = { providers: [{ id: 'dcsynth', baseUrl: 'https://a.test', singer: 'bank-a', engine: 'diffsinger', speaker: '' }], activeProvider: 'dcsynth' }
+    const key = () => createDcsynthSynth(() => config).cacheKey({})
+    const initial = key()
+    assert.equal(key(), initial)
+    config.providers[0].singer = 'bank-b'
+    assert.notEqual(key(), initial)
+    const singerB = key()
+    config.providers[0].speaker = 'voice-a'
+    assert.notEqual(key(), singerB)
+    const speakerB = key()
+    config.providers[0].engine = 'other'
+    assert.notEqual(key(), speakerB)
+    const engineB = key()
+    config.providers[0].baseUrl = 'https://b.test'
+    assert.notEqual(key(), engineB)
+  })
   await check('DCsynth usage reads /v1/usage with the bearer token', async () => {
     const originalFetch = globalThis.fetch
     let seen
@@ -1812,6 +1829,34 @@ try {
       )
     } finally {
       library.writeConfig({ synthProvider: prev.synthProvider, synthKeyEnv: prev.synthKeyEnv, providers: prev.providers })
+    }
+  })
+  await check('switching the voicebank starts a new render instead of reusing the old audio', async () => {
+    const prev = library.readConfig()
+    const originalFetch = globalThis.fetch
+    const singers = []
+    globalThis.fetch = async (_url, options) => {
+      singers.push(JSON.parse(options.body).singer)
+      return new Response(`${JSON.stringify({ type: 'result', audio: { sampleRate: 8000, channels: 1, samples: [0, 0.5, -0.5] } })}\n`, { headers: { 'content-type': 'application/x-ndjson' } })
+    }
+    const bank = prev.providers[0]
+    const choose = (singer) => library.writeConfig({
+      synthProvider: 'dcsynth',
+      providers: [{ ...bank, baseUrl: 'https://dcsynth.example', token: 'test-token', singer }],
+    })
+    try {
+      choose('bank-a')
+      const first = await singAndCollect({ songId: song.id, lines: lineEntries(), language: 'zh' })
+      assert.equal(first.status, 'ready')
+      choose('bank-b')
+      const second = await singAndCollect({ songId: song.id, lines: lineEntries(), language: 'zh' })
+      assert.equal(second.status, 'ready')
+      assert.notEqual(second.jobId, first.jobId)
+      assert.deepEqual([...new Set(singers)], ['bank-a', 'bank-b'])
+      assert.equal(singers.filter((singer) => singer === 'bank-b').length, song.lines.length)
+    } finally {
+      globalThis.fetch = originalFetch
+      library.writeConfig({ synthProvider: prev.synthProvider, providers: prev.providers })
     }
   })
   await check('svs_sing warns when the audio is shorter than the score', async () => {

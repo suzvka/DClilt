@@ -197,7 +197,11 @@ zh 写无声调拼音（如 "wan feng chuan guo"，汉字被拒），en 写英�
       })
       if (typeof provider.validate === 'function') provider.validate(request)
 
-      const key = [song.id, variantId ?? '', range ?? 'all', voice ?? '', language, provider.id, request.notes.length, request.bpm, request.lyrics].join('|')
+      // The key names the render inputs that actually take effect: the voice
+      // the request ended up with, plus whatever the provider resolves from its
+      // own settings (a DCsynth connection's singer, speaker, engine, endpoint).
+      const providerKey = typeof provider.cacheKey === 'function' ? provider.cacheKey(request) : ''
+      const key = [song.id, variantId ?? '', range ?? 'all', request.voice ?? '', language, provider.id, providerKey, request.notes.length, request.bpm, request.lyrics].join('|')
       // The compiler's rests and breaths are part of the request but not of the
       // song the caller wrote lyrics for, so they are counted and reported apart.
       const sung = request.notes.filter((note) => note.role === 'sing').length
