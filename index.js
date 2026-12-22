@@ -28,6 +28,7 @@ import { songView } from './core/document.js'
 import { clearMedia, getSong, listSongs, mediaPath, mediaUsage, readConfig, removeSong } from './core/library.js'
 import { toDshParameters, toDshSchema } from './dsh-schema.js'
 import { connectionOf } from './core/providers.js'
+import { probeConnectionUsage } from './core/usage.js'
 
 /** Stable Loader identity. */
 export const name = 'dsh-dclilt'
@@ -274,6 +275,12 @@ async function route(service, req, res) {
     if (!response.ok) { sendJson(res, 502, { error: `DCsynth voicebank catalog returned HTTP ${response.status}` }); return }
     const body = await response.json()
     sendJson(res, 200, { voicebanks: Array.isArray(body.voicebanks) ? body.voicebanks : [] })
+    return
+  }
+
+  if (path === '/api/usage' && req.method === 'GET') {
+    const providerId = url.searchParams.get('providerId') ?? undefined
+    sendJson(res, 200, await probeConnectionUsage(service, readConfig, providerId))
     return
   }
 

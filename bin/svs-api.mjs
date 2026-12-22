@@ -13,7 +13,7 @@
  * plugin, a shell script) can map the code instead of parsing stderr.
  *
  * Ops: capabilities, songs, song, edit, delete, analyze, preview, create,
- * config.get, config.save, voicebanks, media.usage, media.clear.
+ * config.get, config.save, voicebanks, usage, media.usage, media.clear.
  */
 import { readFileSync } from 'node:fs'
 import { analyze, learn, preview, publicSong } from '../core/ingest.js'
@@ -25,6 +25,7 @@ import { ERROR_CODES, svsError } from '../core/errors.js'
 import { clearMedia, getSong, listSongs, mediaUsage, readConfig, removeSong } from '../core/library.js'
 import { publicConfig, saveSettings } from '../core/settings.js'
 import { connectionOf } from '../core/providers.js'
+import { probeConnectionUsage } from '../core/usage.js'
 
 async function stdinText() {
   if (process.stdin.isTTY) return ''
@@ -89,6 +90,10 @@ async function dispatch(svs, request) {
       }
       const body = await response.json()
       return { voicebanks: Array.isArray(body.voicebanks) ? body.voicebanks : [] }
+    }
+    case 'usage': {
+      const providerId = typeof request.providerId === 'string' && request.providerId !== '' ? request.providerId : undefined
+      return probeConnectionUsage(svs.service, readConfig, providerId)
     }
     case 'media.usage':
       return mediaUsage()

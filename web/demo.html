@@ -272,6 +272,21 @@
             { id: 'demo-night', name: '夜雨 · 示例', arch: 'diffsinger', speakers: ['warm'], languages: ['zh', 'en'], singingLanguages: ['zh', 'en'] },
           ] }
         },
+        async providerUsage(providerId) {
+          if (providerId !== 'dcsynth' || !store.config.providers.find((p) => p.id === providerId)?.tokenConfigured) {
+            return { supported: false }
+          }
+          return {
+            supported: true,
+            usage: {
+              provider: providerId, plan: '免费版', unit: 'credit', unlimited: false, window: 'daily',
+              credits: 10000, usedCredits: 1234, remainingCredits: 8766, resetHour: 4, resetUtcOffsetMinutes: 480,
+              grantCredits: 3000, grantExpiresAt: '2026-12-31T15:59:59.000Z',
+              calls: 42, ok: 40, failed: 2, audioSeconds: 192, gpuSeconds: 66,
+              periodStart: '2026-12-21T20:00:00.000Z', periodEnd: '2026-12-22T20:00:00.000Z',
+            },
+          }
+        },
       }
 
       document.getElementById('panel').transport = transport

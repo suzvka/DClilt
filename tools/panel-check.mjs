@@ -83,6 +83,9 @@ let config = {
     { id: 'dcsynth', builtin: true, name: 'DCsynth', protocol: 'dcsvs',
       baseUrl: 'https://dcsynth.coze.site', tokenConfigured: false,
       singer: 'bank', engine: 'diffsinger', speaker: '' },
+    { id: 'pv_nousage', builtin: false, name: '无配额服务', protocol: 'dcsvs',
+      baseUrl: 'https://other.test', tokenConfigured: false,
+      singer: 'bank', engine: 'diffsinger', speaker: '' },
   ],
   phraseGapBeats: 1.5,
   mediaCacheLimitMB: 512,
@@ -183,6 +186,20 @@ const transport = {
   },
   async listVoicebanks(providerId) {
     return { voicebanks }
+  },
+  async providerUsage(providerId) {
+    calls.push({ name: 'providerUsage', args: providerId })
+    if (providerId !== 'dcsynth') return { supported: false }
+    return {
+      supported: true,
+      usage: {
+        provider: 'dcsynth', plan: '免费版', unit: 'credit', unlimited: false, window: 'daily',
+        credits: 10000, usedCredits: 1234, remainingCredits: 8766, resetHour: 4, resetUtcOffsetMinutes: 480,
+        grantCredits: 3000, grantExpiresAt: '2026-12-31T15:59:59.000Z',
+        calls: 42, ok: 40, failed: 2, audioSeconds: 192, gpuSeconds: 66,
+        periodStart: '2026-12-21T20:00:00.000Z', periodEnd: '2026-12-22T20:00:00.000Z',
+      },
+    }
   },
   async mediaUsage() {
     calls.push({ name: 'mediaUsage' })
@@ -385,6 +402,18 @@ try {
 
   click(root.querySelector('nav button[aria-current]') ? root.querySelector('nav button:not([aria-current])') : root.querySelector('nav button'))
   await waitFor(() => root.querySelector('.preferences'), 'settings page')
+  const meters = await waitFor(() => {
+    const nodes = [...root.querySelectorAll('.pref-meter')]
+    return nodes.length === 2 && nodes[0].hidden === false ? nodes : null
+  }, 'quota meter shown for supported provider')
+  assert.equal(meters[1].hidden, true, 'provider without /v1/usage keeps its meter hidden')
+  assert.match(meters[0].textContent, /配额使用量/)
+  assert.match(meters[0].textContent, /1,234 \/ 13,000 credit/)
+  assert.match(meters[0].textContent, /套餐额度/)
+  assert.match(meters[0].textContent, /其它额度（兑换\/赠予）3,000 credit/)
+  assert.match(meters[0].textContent, /免费版/)
+  assert.match(meters[0].textContent, /每日 04:00 刷新（UTC\+08:00）/)
+  assert.equal(meters[0].querySelector('[role=progressbar]').getAttribute('aria-valuenow'), '9')
   await waitFor(() => root.textContent.includes('当前 2 个文件'), 'media cache usage')
   click(button('清理缓存'))
   const cacheDialog = await waitFor(() => root.querySelector('.svs-dialog'), 'cache clear confirmation')

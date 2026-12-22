@@ -2,7 +2,7 @@
 
 import { assertSequential } from '../compile.js'
 import { decodeWav, encodeWav } from '../wav.js'
-import { activeConnection, DEFAULT_DCSYNTH_BASE_URL } from '../providers.js'
+import { activeConnection, connectionOf, DEFAULT_DCSYNTH_BASE_URL } from '../providers.js'
 
 export { encodeWav } from '../wav.js'
 
@@ -176,19 +176,40 @@ export function createDcsynthSynth(readConfig) {
      * quota window, credits already spent and the counters of that window. It
      * only counts, so asking never spends anything.
      *
+     * `options.providerId` asks about one stored connection instead of the
+     * active one, so the settings panel can show every provider's quota.
+     *
+     * Failures carry a marker the caller can classify without parsing text:
+     * `usageUnsupported` (the server does not implement the optional endpoint),
+     * `usageEndpoint` (the endpoint exists but the query failed) and
+     * `usageUnconfigured` (no base URL or token to ask with).
+     *
      * @param {AbortSignal} [signal]
+     * @param {{ providerId?: string }} [options]
      * @returns {Promise<object>} `{ plan, subscription, period, quota, usage }`.
      */
-    async usage(signal) {
+    async usage(signal, options = {}) {
       const config = readConfig()
-      const connection = activeConnection(config)
+      const connection = options.providerId === undefined || options.providerId === ''
+        ? activeConnection(config)
+        : connectionOf(config, options.providerId)
+      const unconfigured = (message) => {
+        const error = new Error(message)
+        error.usageUnconfigured = true
+        return error
+      }
+      const unsupported = (message) => {
+        const error = new Error(message)
+        error.usageUnsupported = true
+        return error
+      }
       const base = String(connection.baseUrl || '').replace(/\/+$/, '')
-      if (base === '') throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API 基础地址。`)
+      if (base === '') throw unconfigured(`请先在「合成服务设置」填写服务商「${connection.name}」的 API 基础地址。`)
       let root
-      try { root = new URL(base) } catch { throw new Error(`${connection.name} API 地址不是有效 URL。`) }
-      if (root.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(root.hostname)) throw new Error(`${connection.name} API 必须使用 HTTPS（本机回环地址除外）。`)
+      try { root = new URL(base) } catch { throw unconfigured(`${connection.name} API 地址不是有效 URL。`) }
+      if (root.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(root.hostname)) throw unconfigured(`${connection.name} API 必须使用 HTTPS（本机回环地址除外）。`)
       const token = connection.token || process.env[config.synthKeyEnv || 'DCSYNTH_API_TOKEN'] || ''
-      if (!token) throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API Token。`)
+      if (!token) throw unconfigured(`请先在「合成服务设置」填写服务商「${connection.name}」的 API Token。`)
       const timeout = AbortSignal.timeout(USAGE_TIMEOUT_MS)
       let response
       try {
@@ -204,16 +225,26 @@ export function createDcsynthSynth(readConfig) {
       if (!response.ok) {
         const detail = (await response.text().catch(() => '')).slice(0, 300)
         const hint = response.status === 401 || response.status === 403 ? '（Token 无效或已过期）' : ''
-        throw new Error(`DCsynth 配额查询返回 HTTP ${response.status}${hint}${detail ? `：${detail}` : ''}`)
+        const error = new Error(`DCsynth 配额查询返回 HTTP ${response.status}${hint}${detail ? `：${detail}` : ''}`)
+        error.status = response.status
+        if (response.status === 404 || response.status === 405 || response.status === 501) {
+          error.usageUnsupported = true
+        } else if (response.status === 401 || response.status === 403 || response.status >= 500) {
+          // The server answered for the route itself; only the query failed.
+          error.usageEndpoint = true
+        } else {
+          error.usageUnsupported = true
+        }
+        throw error
       }
       let body
       try {
         body = await response.json()
       } catch {
-        throw new Error('DCsynth 配额查询返回的不是 JSON。')
+        throw unsupported('DCsynth 配额查询返回的不是 JSON。')
       }
       if (body === null || typeof body !== 'object' || body.quota === undefined || body.usage === undefined) {
-        throw new Error('DCsynth 配额查询的响应缺少 quota/usage 字段。')
+        throw unsupported('DCsynth 配额查询的响应缺少 quota/usage 字段。')
       }
       return body
     },

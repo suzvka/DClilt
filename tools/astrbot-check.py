@@ -433,6 +433,8 @@ async def check(folder, port):
         assert saved['dcsynthTokenConfigured'] is True and 'dcsynthToken' not in saved, saved
         cleared = await rpc(web, 'config.save', patch={'clearDcsynthToken': True})
         assert cleared['dcsynthTokenConfigured'] is False, cleared
+        # Without credentials the /v1/usage probe cannot confirm the endpoint.
+        assert await rpc(web, 'usage', providerId='dcsynth') == {'supported': False}
 
         # Audio cache: cap setting, usage and manual clear through the bridge.
         capped = await rpc(web, 'config.save', patch={'mediaCacheLimitMB': 256})

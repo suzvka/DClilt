@@ -17,7 +17,7 @@
  *   const panel = document.createElement('svs-panel')
  *   panel.transport = { capabilities, listSongs, getSong, analyze, preview,
  *                       createSong, updateSong, deleteSong, getConfig,
- *                       saveConfig, listVoicebanks, mediaUsage, clearMediaCache }
+ *                       saveConfig, listVoicebanks, providerUsage, mediaUsage, clearMediaCache }
  *
  * Shadow DOM keeps the styles local; the host themes it by setting the
  * `--svs-*` custom properties documented in the `:host` rule below.
@@ -195,6 +195,17 @@ const CSS = `
 .svs-panel .pref-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px;min-width:0}
 .svs-panel button.pref-clear{background:transparent;border-color:transparent;color:var(--svs-danger,var(--svs-fg))}
 .svs-panel button.pref-clear:hover:not(:disabled){background:var(--svs-layer2)}
+.svs-panel .pref-meter{display:flex;flex-direction:column;gap:10px;border-top:1px solid var(--svs-border);padding-top:14px;min-width:0}
+.svs-panel .quota-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.svs-panel .quota-title{font-size:12px;font-weight:600;letter-spacing:.04em;color:var(--svs-muted)}
+.svs-panel .quota-line{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.svs-panel .quota-line strong{font-variant-numeric:tabular-nums}
+.svs-panel .quota-bar{height:8px;border-radius:999px;background:var(--svs-layer2);border:1px solid var(--svs-border);overflow:hidden}
+.svs-panel .quota-bar>span{display:block;height:100%;background:var(--svs-fg);border-radius:inherit}
+.svs-panel .quota-bar.warn>span{background:#e5484d}
+.svs-panel .quota-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr));gap:8px;min-width:0}
+.svs-panel .quota-cell{display:flex;flex-direction:column;gap:2px;min-width:0;padding:8px 10px;border:1px solid var(--svs-border);border-radius:8px;background:var(--svs-layer2)}
+.svs-panel .quota-cell strong{font-size:13px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 @container(max-width:359px){.svs-panel .pref-card{padding:12px}.svs-panel .preferences>.pref-row button{width:100%}}
 
 .svs-panel .phrasing{overflow:visible}
@@ -314,6 +325,40 @@ function fmtBytes(bytes) {
     unit++
   }
   return `${value >= 100 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`
+}
+
+/** Quota quantities keep two decimals and group thousands, like `svs usage`. */
+function fmtQuotaAmount(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '0'
+  return String(Math.round(value * 100) / 100).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
+function fmtQuotaSeconds(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '0 秒'
+  return value >= 60 ? `${Math.round(value / 6) / 10} 分钟` : `${Math.round(value * 10) / 10} 秒`
+}
+
+function fmtQuotaTime(iso) {
+  if (typeof iso !== 'string' || iso === '') return ''
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  return date.toLocaleString('zh-CN', { hour12: false })
+}
+
+function quotaWindowText(usage) {
+  if (usage.window === 'daily') {
+    const hour = Number.isInteger(usage.resetHour) ? usage.resetHour : 4
+    const offset = Number.isInteger(usage.resetUtcOffsetMinutes) ? usage.resetUtcOffsetMinutes : 480
+    const sign = offset < 0 ? '-' : '+'
+    const abs = Math.abs(offset)
+    const zone = `${sign}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`
+    return `每日 ${String(hour).padStart(2, '0')}:00 刷新（UTC${zone}）`
+  }
+  if (usage.window === 'monthly') {
+    const end = fmtQuotaTime(usage.periodEnd)
+    return `订阅周期${end === '' ? '' : `（至 ${end}）`}`
+  }
+  return '当前统计周期'
 }
 
 /** Hover details for one candidate row: the facts that do not fit in a column. */
@@ -506,6 +551,7 @@ export function httpTransport(base = '') {
     getConfig: () => get('/config'),
     saveConfig: (patch) => post('/config', patch),
     listVoicebanks: (providerId) => get(`/dcsynth/voicebanks${providerId ? `?providerId=${encodeURIComponent(providerId)}` : ''}`),
+    providerUsage: (providerId) => get(`/usage${providerId ? `?providerId=${encodeURIComponent(providerId)}` : ''}`),
     mediaUsage: () => get('/media'),
     clearMediaCache: () => fetch(at('/media'), { method: 'DELETE', credentials: 'same-origin' }).then(read),
   }
@@ -590,6 +636,8 @@ export class SvsPanel extends HTMLElement {
       bpmOpen: false,
       bpmDraft: '',
       settingsEdit: null,
+      providerUsage: {},
+      quotaRequest: 0,
       mediaUsage: null,
       mediaError: '',
       loading: true,
@@ -757,7 +805,10 @@ export class SvsPanel extends HTMLElement {
     this._resetLineTools()
     this._render()
     this._focusPage()
-    if (page === 'settings') void this._refreshMediaUsage()
+    if (page === 'settings') {
+      void this._refreshMediaUsage()
+      void this._refreshProviderUsage()
+    }
   }
 
   _focusPage(songId) {
@@ -1490,6 +1541,7 @@ export class SvsPanel extends HTMLElement {
       protocolField,
       field('API Token', tokenInput),
       tokenRow,
+      this._renderQuotaMeter(provider.id),
     )
   }
 
@@ -1530,6 +1582,98 @@ export class SvsPanel extends HTMLElement {
         : state.voicebankError ? `声库加载失败${voicebanks.length ? '，已保留上次结果' : ''}。${state.voicebankError}`
           : voicebanks.length ? `已加载 ${voicebanks.length} 个声库。` : '暂无可用声库，请检查服务配置后刷新。')),
     )
+  }
+
+  _renderQuotaMeter(providerId) {
+    const entry = this._state.providerUsage?.[providerId]
+    const box = h('div', { class: 'pref-meter', dataset: { provider: providerId } })
+    // Shown only once the server proved it has the standard /v1/usage route.
+    if (entry === undefined || entry.loading === true || entry.supported !== true) {
+      box.hidden = true
+      return box
+    }
+    box.append(...this._quotaMeterParts(entry))
+    return box
+  }
+
+  _quotaMeterParts(entry) {
+    const usage = entry.usage
+    const head = h('div', { class: 'quota-head' },
+      h('strong', { class: 'quota-title' }, '配额使用量'),
+      h('div', { class: 'row' },
+        typeof usage?.plan === 'string' && usage.plan !== '' ? h('span', { class: 'pref-status' }, usage.plan) : null,
+        h('button', { type: 'button', onclick: () => { void this._refreshProviderUsage() } }, '刷新')))
+    if (typeof entry.error === 'string' && entry.error !== '') {
+      return [head, h('span', { class: 'hint' }, `配额查询失败：${entry.error}`)]
+    }
+    if (usage === null || typeof usage !== 'object') {
+      return [head, h('span', { class: 'hint' }, '配额用量暂不可用。')]
+    }
+    const unit = typeof usage.unit === 'string' && usage.unit !== '' ? usage.unit : 'credit'
+    const stats = this._quotaStatsLine(usage)
+    if (usage.unlimited) {
+      return [head,
+        h('span', { class: 'quota-line' }, h('span', null, `不限量（本周期已用 ${fmtQuotaAmount(usage.usedCredits)} ${unit}）`)),
+        h('div', { class: 'quota-grid' }, this._quotaOtherCell(usage, unit)),
+        h('span', { class: 'hint' }, quotaWindowText(usage)),
+        stats,
+      ]
+    }
+    const credits = typeof usage.credits === 'number' && Number.isFinite(usage.credits) ? usage.credits : 0
+    const used = typeof usage.usedCredits === 'number' && Number.isFinite(usage.usedCredits) ? usage.usedCredits : 0
+    const grant = typeof usage.grantCredits === 'number' && Number.isFinite(usage.grantCredits) ? usage.grantCredits : 0
+    // grantCredits is the remaining grant balance after window overflow, so the
+    // combined budget is the plan window (never below what was spent) plus it.
+    const total = Math.max(credits, used) + grant
+    const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0
+    const percent = Math.round(pct)
+    const remaining = typeof usage.remainingCredits === 'number' && Number.isFinite(usage.remainingCredits)
+      ? usage.remainingCredits
+      : Math.max(0, credits - used)
+    const period = typeof usage.periodStart === 'string' && usage.periodStart !== ''
+      ? h('span', { class: 'hint' }, `${fmtQuotaTime(usage.periodStart)}${typeof usage.periodEnd === 'string' && usage.periodEnd !== '' ? ` → ${fmtQuotaTime(usage.periodEnd)}` : ''}`)
+      : null
+    return [
+      head,
+      h('div', { class: 'quota-line' },
+        h('span', null, '已消耗 ', h('strong', null, `${fmtQuotaAmount(used)} / ${fmtQuotaAmount(total)} ${unit}`)),
+        h('span', { class: 'hint' }, `${percent}%`)),
+      h('div', {
+        class: pct >= 90 ? 'quota-bar warn' : 'quota-bar',
+        role: 'progressbar', 'aria-label': '配额使用量',
+        'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(percent),
+      }, h('span', { style: { width: `${pct}%` } })),
+      h('div', { class: 'quota-grid' },
+        h('div', { class: 'quota-cell' },
+          h('span', { class: 'hint' }, '套餐额度'),
+          h('strong', null, `${fmtQuotaAmount(used)} / ${fmtQuotaAmount(credits)} ${unit}`),
+          h('span', { class: 'hint' }, `剩余 ${fmtQuotaAmount(remaining)} ${unit}`)),
+        this._quotaOtherCell(usage, unit),
+        h('div', { class: 'quota-cell' },
+          h('span', { class: 'hint' }, '配额窗口'),
+          h('strong', null, quotaWindowText(usage)),
+          period ?? h('span', { class: 'hint' }, '—'))),
+      stats,
+    ]
+  }
+
+  _quotaOtherCell(usage, unit) {
+    const grant = typeof usage.grantCredits === 'number' && Number.isFinite(usage.grantCredits) ? usage.grantCredits : 0
+    const expiry = typeof usage.grantExpiresAt === 'string' && usage.grantExpiresAt !== ''
+      ? `${fmtQuotaTime(usage.grantExpiresAt)} 到期`
+      : '永不过期'
+    return h('div', { class: 'quota-cell' },
+      h('span', { class: 'hint' }, '其它额度（兑换/赠予）'),
+      h('strong', null, `${fmtQuotaAmount(grant)} ${unit}`),
+      h('span', { class: 'hint' }, grant > 0 ? expiry : '暂无额外余额'))
+  }
+
+  _quotaStatsLine(usage) {
+    const calls = typeof usage.calls === 'number' && Number.isFinite(usage.calls) ? Math.round(usage.calls) : 0
+    const ok = typeof usage.ok === 'number' && Number.isFinite(usage.ok) ? Math.round(usage.ok) : 0
+    const failed = typeof usage.failed === 'number' && Number.isFinite(usage.failed) ? Math.round(usage.failed) : 0
+    return h('span', { class: 'hint' },
+      `本窗口：${calls} 次调用（成功 ${ok} / 失败 ${failed}）· 音频 ${fmtQuotaSeconds(usage.audioSeconds)} · GPU ${fmtQuotaSeconds(usage.gpuSeconds)}`)
   }
 
   _renderMediaCacheCard(edit, locked, updateStatus, field) {
@@ -2388,12 +2532,56 @@ export class SvsPanel extends HTMLElement {
       this._discardSettings()
       state.notice = '设置已保存。'
       void this._refreshVoicebanks()
+      void this._refreshProviderUsage()
       await this._refreshCaps()
     } catch (error) {
       state.error = messageOf(error)
     } finally {
       state.busy = ''
       if (state === this._state) this._render()
+    }
+  }
+
+  async _refreshProviderUsage() {
+    const transport = this._transportUsed
+    const state = this._state
+    const providers = Array.isArray(state.config?.providers) ? state.config.providers : []
+    const ids = providers.map((entry) => entry.id)
+    const request = state.quotaRequest = (state.quotaRequest ?? 0) + 1
+    const hasQuery = typeof transport?.providerUsage === 'function'
+    const next = {}
+    for (const id of ids) {
+      const known = state.providerUsage?.[id]
+      next[id] = known !== undefined && known.supported === true && known.loading !== true
+        ? known
+        : { loading: hasQuery }
+    }
+    state.providerUsage = next
+    if (this.isConnected && this._page === 'settings' && state.busy === '') this._render()
+    if (!hasQuery) return
+    await Promise.all(ids.map(async (id) => {
+      let result
+      try {
+        result = await transport.providerUsage(id)
+      } catch {
+        result = { supported: false }
+      }
+      if (state !== this._state || state.quotaRequest !== request) return
+      const supported = result?.supported === true
+      state.providerUsage = {
+        ...state.providerUsage,
+        [id]: supported
+          ? { loading: false, supported: true, usage: result.usage ?? null, error: typeof result.error === 'string' ? result.error : '' }
+          : { loading: false, supported: false },
+      }
+      this._refreshQuotaMeter(id)
+    }))
+  }
+
+  _refreshQuotaMeter(providerId) {
+    if (!this.isConnected || this._page !== 'settings' || this._state.busy !== '') return
+    for (const node of this._root.querySelectorAll('.pref-meter')) {
+      if (node.dataset.provider === providerId) node.replaceWith(this._renderQuotaMeter(providerId))
     }
   }
 }

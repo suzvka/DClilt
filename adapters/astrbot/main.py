@@ -424,6 +424,11 @@ class SingingPlugin(Star):
             if isinstance(provider_id, str) and provider_id != '':
                 return await self._api('voicebanks', providerId=provider_id)
             return await self._api('voicebanks')
+        if op == 'usage':
+            provider_id = payload.get('providerId')
+            if isinstance(provider_id, str) and provider_id != '':
+                return await self._api('usage', providerId=provider_id)
+            return await self._api('usage')
         if op == 'media.usage':
             return await self._api('media.usage')
         if op == 'media.clear':

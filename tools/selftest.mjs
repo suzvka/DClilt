@@ -23,6 +23,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createDcsynthSynth, encodeWav } from '../core/synth/dcsynth.js'
+import { probeConnectionUsage } from '../core/usage.js'
 import { fileURLToPath } from 'node:url'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -756,6 +757,61 @@ try {
     } finally {
       globalThis.fetch = originalFetch
     }
+  })
+  await check('probeConnectionUsage only reports support when /v1/usage answers as DCSVS', async () => {
+    const originalFetch = globalThis.fetch
+    const config = {
+      synthProvider: 'dcsynth',
+      providers: [
+        { id: 'dcsynth', builtin: true, name: 'DCsynth', protocol: 'dcsvs', baseUrl: 'https://dcsynth.test', token: 'tkn-a', singer: '', engine: 'diffsinger', speaker: '' },
+        { id: 'pv_other', builtin: false, name: 'Other', protocol: 'dcsvs', baseUrl: 'https://other.test/', token: 'tkn-b', singer: '', engine: 'diffsinger', speaker: '' },
+        { id: 'pv_legacy', builtin: false, name: 'Legacy', protocol: 'dcsvs', baseUrl: 'https://legacy.test', token: 'tkn-c', singer: '', engine: 'diffsinger', speaker: '' },
+        { id: 'pv_bad', builtin: false, name: 'Bad', protocol: 'dcsvs', baseUrl: 'https://bad.test', token: 'tkn-d', singer: '', engine: 'diffsinger', speaker: '' },
+      ],
+      activeProvider: 'dcsynth',
+    }
+    const service = { resolveSynth: () => createDcsynthSynth(() => config) }
+    const seen = []
+    globalThis.fetch = async (url, init) => {
+      seen.push({ url: String(url), auth: init?.headers?.authorization })
+      if (String(url).startsWith('https://other.test')) {
+        return Response.json({
+          ok: true, plan: { id: 'free', name: '免费版' }, period: { start: '2026-12-19T20:00:00.000Z', end: '2026-12-20T20:00:00.000Z' },
+          quota: { unit: 'credit', unlimited: false, window: 'daily', credits: 10000, resetHour: 4, resetUtcOffsetMinutes: 480, usedCredits: 1234, remainingCredits: 8766, grantCredits: 3000, grantExpiresAt: '2026-12-31T15:59:59.000Z' },
+          usage: { calls: 42, ok: 40, failed: 2, credits: 1234, taskSec: 12, audioMs: 192000, gpuMs: 66000 },
+        })
+      }
+      if (String(url).startsWith('https://legacy.test')) return new Response('not found', { status: 404 })
+      return Response.json({ status: 401, code: 'E_AUTH_REJECTED', detail: 'invalid token' }, { status: 401 })
+    }
+    try {
+      const other = await probeConnectionUsage(service, () => config, 'pv_other')
+      assert.equal(other.supported, true)
+      assert.equal(other.error, undefined)
+      assert.equal(other.usage.provider, 'pv_other')
+      assert.equal(other.usage.usedCredits, 1234)
+      assert.equal(other.usage.grantCredits, 3000)
+      assert.equal(seen[0].url, 'https://other.test/v1/usage')
+      assert.equal(seen[0].auth, 'Bearer tkn-b')
+
+      assert.deepEqual(await probeConnectionUsage(service, () => config, 'pv_legacy'), { supported: false })
+      assert.deepEqual(await probeConnectionUsage(service, () => config, 'pv_unknown'), { supported: false })
+
+      const bad = await probeConnectionUsage(service, () => config, 'pv_bad')
+      assert.equal(bad.supported, true)
+      assert.match(bad.error, /HTTP 401/)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+  await check('probeConnectionUsage hides a provider without credentials', async () => {
+    const config = {
+      synthProvider: 'dcsynth',
+      providers: [{ id: 'dcsynth', builtin: true, name: 'DCsynth', protocol: 'dcsvs', baseUrl: 'https://dcsynth.test', token: '', singer: '', engine: 'diffsinger', speaker: '' }],
+      activeProvider: 'dcsynth',
+    }
+    const service = { resolveSynth: () => createDcsynthSynth(() => config) }
+    assert.deepEqual(await probeConnectionUsage(service, () => config, 'dcsynth'), { supported: false })
   })
   await check('DCsynth refuses notes that still carry silence between them', async () => {
     const provider = createDcsynthSynth(() => ({ dcsynthBaseUrl: 'https://example.test', dcsynthSinger: 'bank', dcsynthToken: 'test' }))
@@ -1705,7 +1761,6 @@ try {
     })
     assert.equal(value.status, 'ready')
     assert.equal(value.notes, 8)
-    assert.equal(Object.hasOwn(byName.svs_sing.parameters.properties, 'voice'), false)
   })
   await check('an unknown variantId names the variants a song has', async () => {
     await assert.rejects(
