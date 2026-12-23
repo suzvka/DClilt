@@ -1,10 +1,10 @@
 /**
  * The model-facing tool catalog, platform neutral.
  *
- * Two tools: one command line for the library (`svs` — import, compose, edit,
- * usage, audio, guide, annotations and the render tool `svs_sing`) that waits
- * for a real singing protocol. Each entry is plain data plus
- * `execute(args, context)` and `render(value)`.
+ * Three tools: one command line for the library (`svs` — import, compose,
+ * edit, usage, audio, guide, annotations), the render tool `svs_sing`, and the
+ * section melody tool `svs_melody` backed by DCsynth. Each entry is plain data
+ * plus `execute(args, context)` and `render(value)`.
  *
  * Schemas are standard JSON Schema (`required: [...]`); adapters translate to
  * their dialect. See `dsh-schema.js` for the one dialect that needs it.
@@ -19,6 +19,7 @@ import { applyOps, singPayload } from './score.js'
 import { renderTimeline } from './timeline.js'
 import { activeConnection } from './providers.js'
 import { DEFAULT_LANGUAGE, parseLanguageCode } from './languages.js'
+import { MELODY_MOODS, MELODY_SECTIONS, buildMelodySong, melodySummary, prepareMelodyInput } from './melody.js'
 
 export { MAX_TITLE } from './library.js'
 
@@ -33,6 +34,7 @@ export function createTools({ service, jobs, mediaUrl, phrases = createPhraseCac
   return [
     cliTool({ service, jobs, mediaUrl }),
     singTool({ service, jobs, mediaUrl, phrases }),
+    melodyTool({ service }),
   ]
 }
 
@@ -61,7 +63,7 @@ function cliTool({ service, jobs, mediaUrl }) {
 【唱一首歌】先 "song brief <id 或歌名>" 拿每行歌词/音符数/静音/标注、svs_sing 要的 range 与每行音节数、可换气的音符号，再直接调 svs_sing；唱已知歌曲只需这两步。
 【获取音频】合成完成唤醒后或用户索要音频时，用 "audio <jobId>"（可选 --mode voice 发语音或 --mode file 发文件）找回或发送已合成音频。
 【改曲库】改词/分行/标注/简介/改名/删除用 song、lyrics、annotations 的对应动词；notes show 是音高视图，只在用户问音高、时序时用，演唱不需要。
-【写谱与变体】新建曲目用 "compose"（input 传谱面 JSON，直接写谱，不需要 MIDI 文件），写谱前先 "guide compose" 读作曲指南；造变体用 "edit <id> [--name N]"（input 或 --ops 传 ops JSON，ops 见 caps）；查合成配额与用量用 "usage"。
+【写谱与变体】按段落目的 AI 创作旋律优先用 svs_melody 工具（写前先 "guide compose" 读指南）；手写谱面用 "compose"（input 传谱面 JSON，不需要 MIDI 文件）；造变体微调音符用 "edit <id> [--name N]"（input 或 --ops 传 ops JSON，如 setNotes 重写行内音高/时值、transpose 移调，ops 见 caps）；查合成配额与用量用 "usage"。
 【技能库】guide list 列出内置与用户技能；guide <name> 读正文；guide install <目录|SKILL.md|URL> [--name N] [--force] 添加用户技能；guide remove <name> 删除。
 【加歌】import analyze 只列候选，learn 只存用户选中的一条；旋律取舍由用户定；未提供歌词的音符默认填“呐”（zh 歌曲；其他语言填 "la"），演唱前用 lyrics update 换成拼音或发音音节；delete 非用户要求不传 --yes。
 【输出】默认文本足够；--json 仅在需要精确解析结构时用。`,
@@ -341,6 +343,92 @@ function shortAudioWarning(request, seconds) {
 function estimateSeconds(request) {
   const end = request.notes.reduce((max, note) => Math.max(max, note.start + note.dur), 0)
   return Math.round(((end * 60) / Math.max(1, request.bpm)) * 10) / 10
+}
+
+/* ------------------------------------------------------------------- melody */
+
+function melodyTool({ service }) {
+  return {
+    name: 'svs_melody',
+    description: `为单个连续乐段创作旋律（DCsynth /v1/melody/generate，固定 4/4、中文歌词），同步返回并存入曲库为普通歌曲（songId）。
+【定位】与 svs_sing 同级：先按段落功能给参数（intent），而不是逐音手填旋律；写整曲前先 "svs guide compose" 读段落参数指南。
+【歌词 lines】中文汉字，一行一句，1–64 行，每行去标点后 1–127 字；标点与空白由服务端清洗。一次只生成一个连续乐段，主歌/副歌等不同段落请分次调用、保持同一 key 与 tempo。
+【intent 各字段可选，不能传其他字段】
+- section：${MELODY_SECTIONS.join(' / ')}（缺省 verse）。只是条件标签，模型对标签响应有限，需配合 mood/vocalRange 拉开主副歌对比。
+- mood：${MELODY_MOODS.join(' / ')}（缺省 neutral）。主歌叙事多用 neutral/negative，明朗副歌多用 positive。
+- key：调性名字符串（如 "C"、"Am"、"F#m"），缺省 "C"；大调偏明亮、小调偏暗，同曲各段保持一致。
+- tempo：30–300 BPM，缺省 90；仅写入乐谱速度标记，不影响模型节奏疏密（节奏疏密主要由每句歌词字数与分行决定）。
+- vocalRange：[最低音 MIDI, 最高音 MIDI]，满足 35 ≤ 最低 < 最高 ≤ 94（如 [57,72] 中低音叙事、[64,79] 高音副歌）；省略用模型默认。
+- creativity：0–1，越高越偏离常规进行（缺省对应 temperature 1.2/top_p 0.9；求稳 0.2–0.35，副歌钩子或求新意 0.3–0.5）。
+【换版本】对结果不满意优先换 seed（0–4294967295，缺省 0；同 seed 同参数可复现）或调整 mood/vocalRange/creativity 重生成。
+【微调与演唱】生成结果含拖音时一字多音，续音符歌词为 "-"（传 svs_sing 时对应位置音节也写 "-"，其余音符写无声调拼音，每音符一个 token）。可用 svs notes show <songId> --full 看逐音高时值，用 svs edit 的 setNotes（重写指定范围 pitch:beats 与 R 休止）、transpose（整段移调）等 ops 造变体微调，再用 svs_sing（带 variantId）试唱。`,
+    parameters: {
+      type: 'object', additionalProperties: false, required: ['title', 'lines'],
+      properties: {
+        title: { type: 'string', description: '存入曲库的曲目/乐段标题，如「窗边的月亮·副歌」。' },
+        lines: {
+          type: 'array', items: { type: 'string' },
+          description: '中文歌词，一行一句；1–64 行，每行去标点后 1–127 字。',
+        },
+        intent: {
+          type: 'object', additionalProperties: false,
+          properties: {
+            key: { type: 'string', description: '调性名，如 "C"、"Am"、"F#m"；缺省 "C"。' },
+            tempo: { type: 'number', description: 'BPM 30–300；仅写入乐谱速度标记，不改变模型节奏生成；缺省 90。' },
+            mood: { type: 'string', enum: MELODY_MOODS, description: '情绪；缺省 neutral。' },
+            section: { type: 'string', enum: MELODY_SECTIONS, description: '乐段类型标签；缺省 verse。需配合音域/情绪拉开对比。' },
+            vocalRange: { type: 'array', items: { type: 'integer' }, description: '[最低音 MIDI, 最高音 MIDI]（35 ≤ 最低 < 最高 ≤ 94），如 [60, 74]。' },
+            creativity: { type: 'number', description: '创意度 0–1；越高越偏离常规进行，省略用模型默认。' },
+          },
+        },
+        seed: { type: 'integer', description: '随机种子 0–4294967295，缺省 0；换 seed 换一版旋律，同 seed 同参数可复现。' },
+        melody: { type: 'string', description: '可选旋律服务 ID；省略用平台默认服务。' },
+      },
+    },
+    output: {
+      type: 'object', additionalProperties: false,
+      required: ['songId', 'title', 'key', 'bpm', 'meter', 'section', 'mood', 'lines', 'notes', 'durationSec', 'seed', 'created', 'lineNotes', 'hint'],
+      properties: {
+        songId: { type: 'string', description: '新曲目的 id，用于 svs song brief / edit 与 svs_sing。' },
+        title: { type: 'string' },
+        key: { type: 'string', description: '实际生效的调性。' },
+        bpm: { type: 'number', description: '乐谱速度标记 BPM。' },
+        meter: { type: 'string', description: '固定 "4/4"。' },
+        section: { type: 'string', description: '段落类型标签。' },
+        mood: { type: 'string', description: '情绪标签。' },
+        lines: { type: 'integer', description: '曲目行数。' },
+        notes: { type: 'integer', description: '总音符数（含拖音续音符，不含休止）。' },
+        durationSec: { type: 'number', description: '谱面时长（秒）。' },
+        seed: { type: 'integer', description: '本次实际使用的随机种子。' },
+        created: { type: 'boolean', description: '是否新写入曲库；相同谱面重复生成时为 false（复用已有曲目）。' },
+        lineNotes: { type: 'array', items: { type: 'integer' }, description: '每行（1-based）的音符数，演唱音节数须与之一致。' },
+        warning: { type: 'string', description: '非致命提示（如标点清洗、生僻字近似），有才返回。' },
+        hint: { type: 'string', description: '下一步查看、微调与演唱指引。' },
+      },
+    },
+    async execute(args, context = {}) {
+      const { title, request } = prepareMelodyInput(args)
+      let provider
+      try {
+        provider = service.resolveSynth('dcsynth')
+      } catch {
+        provider = service.resolveSynth(store.readConfig().synthProvider)
+      }
+      if (typeof provider.generateMelody !== 'function') {
+        throw new Error(`合成服务 ${provider.id} 不支持旋律生成；svs_melody 需要 DCsynth 服务商。`)
+      }
+      const result = await provider.generateMelody(request, context.signal ?? new AbortController().signal)
+      const built = buildMelodySong({ title, request, result })
+      const existing = store.getSong(built.record.id)
+      if (existing !== undefined) return melodySummary({ ...built, record: existing }, false)
+      store.putSong(built.record)
+      return melodySummary(built, true)
+    },
+    render(value) {
+      const warning = value.warning === undefined ? '' : `\n注意：${value.warning}`
+      return `已生成乐段旋律《${value.title}》(${value.songId})：${value.key} 调 · ${value.section} · ${value.mood} · ${value.bpm} BPM · ${value.lines} 行 ${value.notes} 音符 · ${value.durationSec}s（seed ${value.seed}）${value.created ? '' : '（相同谱面已在曲库）'}${warning}\n${value.hint}`
+    },
+  }
 }
 
 /* ------------------------------------------------------------------ helpers */

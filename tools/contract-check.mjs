@@ -146,6 +146,35 @@ await assert.rejects(() => run('audio j_missing_00000000 --json'), /Cached audio
 contract(byName.svs, await run('usage --json'))
 contract(byName.svs, await run('usage'))
 
+// svs_melody output and the generated song's brief validate against their schemas.
+const originalFetch = globalThis.fetch
+const previousProviders = library.readConfig().providers
+globalThis.fetch = async () => Response.json({
+  type: 'result',
+  melody: {
+    score: {
+      ppq: 480, meter: '4/4', tempo: 90, key: 'C', sentences: ['晚风'],
+      notes: [
+        { pitch: 60, startTick: 0, durationTicks: 480, bar: 0, beat: 0, sentenceIndex: 0, syllableIndex: 0 },
+        { pitch: 62, startTick: 480, durationTicks: 480, bar: 0, beat: 1, sentenceIndex: 0, syllableIndex: 0 },
+        { pitch: 64, startTick: 960, durationTicks: 480, bar: 0, beat: 2, sentenceIndex: 0, syllableIndex: 1 },
+      ],
+    },
+    seed: 3, meta: { key: 'C', sections: [{ lineFrom: 0, lineTo: 0, type: 'Verse' }] }, warnings: [],
+  },
+})
+library.writeConfig({ providers: previousProviders.map((p) => p.id === 'dcsynth' ? { ...p, baseUrl: 'https://dcsynth.example.test', token: 'contract-token' } : p) })
+let melodyResult
+try {
+  melodyResult = await byName.svs_melody.execute({ title: 'Contract Melody', lines: ['晚风'], intent: { section: 'verse', vocalRange: [60, 72] }, seed: 3 }, { signal })
+} finally {
+  globalThis.fetch = originalFetch
+  library.writeConfig({ providers: previousProviders })
+}
+contract(byName.svs_melody, melodyResult)
+contract(byName.svs, await run(`song brief ${melodyResult.songId}`))
+library.removeSong(melodyResult.songId)
+
 // The other branches of the svs_sing union.
 for (const shape of [
   { status: 'ready', jobId: 'j_1_abcdef01', title: 'Contract Song', notes: 4, seconds: 2.5, provider: 'mock', url: 'http://127.0.0.1/svs/media/j_1_abcdef01.wav' },

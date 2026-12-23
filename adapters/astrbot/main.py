@@ -274,6 +274,10 @@ class SingingPlugin(Star):
         tools = []
         for spec in specs:
             name = spec['name']
+            # Composing a section writes a new song into the library, so like the
+            # other write verbs it is only offered when allow_writes is enabled.
+            if name == 'svs_melody' and not self.writes:
+                continue
             if name == 'svs_sing':
                 spec['parameters']['required'] = ['songId', 'lines']
                 spec['parameters']['properties']['songId']['description'] = '歌曲 id 或歌名（精确或不歧义的前缀）'
@@ -293,7 +297,10 @@ class SingingPlugin(Star):
                     '再交给 svs_sing。合成完成唤醒后或用户索要音频时，用 "audio <jobId>"（默认发语音，加 --mode file 发音频文件）将缓存音频发送到当前会话。'
                     'notes show 是音高视图，演唱不需要。'
                 )
-            timeout = 60 if (name != 'svs_sing' or wake_main_agent is not None) else self.wait / 1000 + 15
+            if name == 'svs_melody':
+                timeout = max(120, self.wait / 1000 + 15)
+            else:
+                timeout = 60 if (name != 'svs_sing' or wake_main_agent is not None) else self.wait / 1000 + 15
             tools.append(SvsTool(name=name, description=spec['description'],
                                  parameters=spec['parameters'], plugin=self,
                                  execution_timeout=timeout))
@@ -335,7 +342,7 @@ class SingingPlugin(Star):
         if self.closed:
             raise RuntimeError('插件已关闭')
         cmd = [self.node, str(CLI), '--data-dir', str(self.home), 'tool', name]
-        if name == 'svs_sing':
+        if name in ('svs_sing', 'svs_melody'):
             cmd += ['--wait', str(self.wait)]
         elif not self.writes:
             cmd.append('--read-only')

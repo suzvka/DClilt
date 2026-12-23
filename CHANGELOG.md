@@ -7,6 +7,7 @@
 - 多语言演唱：歌曲支持默认演唱语言（默认 `zh`）、逐行语言覆盖与逐音符语言覆盖，可在同一首歌里混唱多种语言。
 - 写谱与编辑支持语言：`compose` 可设置歌曲 `language` 与行 `language`；新增 `svs song language`；`lyrics update` 支持 `# START_UPDATE <line> [lang]`；面板新增「演唱语言」「本句语言」选择，并显示声库可演唱语言与缺词典提示。
 - `svs_sing` 的 `language` 改为可选，省略时使用歌曲默认语言；`lines[].language` 可逐行覆盖。
+- 乐段旋律创作工具 `svs_melody`（与 `svs_sing` 同级）：对接 DCsynth `/v1/melody/generate`，按中文歌词行与段落 `intent`（section/mood/key/tempo/vocalRange/creativity）+ `seed` 生成旋律并写入曲库；支持拖音 `-` 音节与 `setNotes` 音符微调；`compose` 技能改为段落参数创作指南（AstrBot 需在 `allow_writes` 开启时注册）。
 
 ### 变更
 

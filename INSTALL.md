@@ -122,7 +122,7 @@ dsh plugin --profile web add dsh-dclilt
 ```
 
 - 安装后即挂载，无需重启。
-- **验证**：打开 **设置 → 歌声合成**，能看到曲库面板；工具 `svs`、`svs_sing` 已注册。
+- **验证**：打开 **设置 → 歌声合成**，能看到曲库面板；工具 `svs`、`svs_sing`、`svs_melody`（乐段旋律创作）已注册。
 - **配置**：在设置页的 **合成服务设置** 填声库名与 Token（同样先向用户索取，不要编造）。
 - 如果 `add dsh-dclilt` 报找不到包（404 / not found）：说明当前环境的包源里没有发布 `dsh-dclilt`，**不要重复重试或猜测其它包名**，
   如实告诉用户该安装通道当前不可用。
@@ -134,7 +134,7 @@ dsh plugin --profile web add dsh-dclilt
 
 - [ ] AstrBot：插件运行环境有 Node ≥ 22.19（Docker 用 `docker exec <容器> node --version` 验证）。
 - [ ] AstrBot：插件列表中 `astrbot_plugin_dclilt` 已启用，日志出现 `SVS ready:`；工具 `svs`、`svs_sing` 出现
-  （`allow_writes` 解锁 `svs` 的写动词）；「SVS 曲库」页面可打开。
+  （`allow_writes` 解锁 `svs` 的写动词与乐段旋律创作工具 `svs_melody`）；「SVS 曲库」页面可打开。
 - [ ] 验证命令 `song list --json` 返回 JSON（不是报错）。
 - [ ] DSH：设置页可见「歌声合成」；工具已注册。
 - [ ] 已向用户确认：声库名、DCsynth Token（`dcsynthToken` / `DCSYNTH_API_TOKEN`）、是否需要 `allow_writes`。

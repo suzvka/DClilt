@@ -9,7 +9,7 @@
  * | Seam | Direction | Built in | Extend when |
  * |---|---|---|---|
  * | {@link ScoreImporter} | bytes → candidates → notes | Standard MIDI File | adding MusicXML, USTX, SVP, or a project-file reader |
- * | {@link EditOperation} | notes → notes | transpose / shift / drop / setLyrics | adding quantize, legato, pitch-curve, harmony |
+ * | {@link EditOperation} | notes → notes | transpose / shift / drop / setLyrics / setNotes | adding quantize, legato, pitch-curve, harmony |
  * | {@link SynthProvider} | notes → audio | reference HTTP + mock | wiring a real singing service protocol |
  *
  * None of the three is imported by the others, and the core (storage, phrase
@@ -135,6 +135,9 @@
  * @property {(signal?: AbortSignal) => Promise<object>} [usage] Report the
  *   account's quota and usage; absent means this service cannot answer "how
  *   much is left" (only DCsynth implements it).
+ * @property {(request: { lines: string[], intent?: object, seed?: number, melody?: string }, signal?: AbortSignal) => Promise<object>} [generateMelody]
+ *   Generate one section's melody from Chinese lyric lines and intent; returns
+ *   `{ score, seed, meta, warnings }`. Absent means this service cannot compose melody.
  * @property {boolean} [configured] Whether it can serve requests now; defaults to true.
  */
 
@@ -243,6 +246,9 @@ export function assertSynth(provider) {
   }
   if (provider.usage !== undefined && typeof provider.usage !== 'function') {
     throw new TypeError(`synth ${provider.id}: usage must be a function when present`)
+  }
+  if (provider.generateMelody !== undefined && typeof provider.generateMelody !== 'function') {
+    throw new TypeError(`synth ${provider.id}: generateMelody must be a function when present`)
   }
 }
 

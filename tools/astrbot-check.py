@@ -159,9 +159,28 @@ def load(folder, legacy=False, wakeups=None):
 
 async def respond(reader, writer):
     try:
-        await reader.readuntil(b'\r\n\r\n')
-        await asyncio.sleep(0.25)
-        writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: 12\r\nConnection: close\r\n\r\nRIFF1234WAVE')
+        head = await reader.readuntil(b'\r\n\r\n')
+        if b'/v1/melody/generate' in head:
+            payload = json.dumps({'type': 'result', 'melody': {
+                'score': {'ppq': 480, 'meter': '4/4', 'tempo': 92, 'key': 'C',
+                          'sentences': ['晚风轻轻吹', '月亮慢慢睡'],
+                          'notes': [
+                              {'pitch': 60, 'startTick': 0, 'durationTicks': 480, 'bar': 0, 'beat': 0, 'sentenceIndex': 0, 'syllableIndex': 0},
+                              {'pitch': 62, 'startTick': 480, 'durationTicks': 480, 'bar': 0, 'beat': 1, 'sentenceIndex': 0, 'syllableIndex': 0},
+                              {'pitch': 64, 'startTick': 960, 'durationTicks': 480, 'bar': 0, 'beat': 2, 'sentenceIndex': 0, 'syllableIndex': 1},
+                              {'pitch': 62, 'startTick': 1440, 'durationTicks': 480, 'bar': 0, 'beat': 3, 'sentenceIndex': 0, 'syllableIndex': 2},
+                              {'pitch': 64, 'startTick': 1920, 'durationTicks': 480, 'bar': 1, 'beat': 0, 'sentenceIndex': 1, 'syllableIndex': 0},
+                              {'pitch': 62, 'startTick': 2400, 'durationTicks': 480, 'bar': 1, 'beat': 1, 'sentenceIndex': 1, 'syllableIndex': 1},
+                              {'pitch': 60, 'startTick': 2880, 'durationTicks': 960, 'bar': 1, 'beat': 2, 'sentenceIndex': 1, 'syllableIndex': 2},
+                          ]},
+                'seed': 11,
+                'meta': {'key': 'C', 'tempo': 92, 'mood': 'positive', 'sections': [{'lineFrom': 0, 'lineTo': 1, 'type': 'Verse'}]},
+                'warnings': [],
+            }}).encode('utf-8')
+            writer.write(f'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n'.encode('ascii') + payload)
+        else:
+            await asyncio.sleep(0.25)
+            writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: 12\r\nConnection: close\r\n\r\nRIFF1234WAVE')
         await writer.drain()
     except (ConnectionError, asyncio.IncompleteReadError):
         pass
@@ -387,7 +406,7 @@ async def check(folder, port):
     # allow_writes unlocks the library's write verbs through svs.
     write_tools = {}
     writer = load(folder)(host(write_tools), {'data_dir': str(home), 'allow_writes': True, 'wait_ms': 5000})
-    assert set(write_tools) == {'svs', 'svs_sing'}, write_tools
+    assert set(write_tools) == {'svs', 'svs_melody', 'svs_sing'}, write_tools
     edit = json.loads(await write_tools['svs'].call(
         ctx, command=f'edit {song} --name high --json',
         input=json.dumps([{'kind': 'transpose', 'range': 'p1', 'semitones': 1}])))
@@ -405,6 +424,35 @@ async def check(folder, port):
         ]})))
     assert composed_en['created'] is True and composed_en['notes'] == 4, composed_en
     await write_tools['svs'].call(ctx, command=f"song delete {composed_en['songId']} --yes")
+
+    # svs_melody bridges through the catalog schema to DCsynth /v1/melody/generate.
+    assert 'svs_melody' not in tools, 'read-only AstrBot instance must not register svs_melody'
+    melody_tool = write_tools['svs_melody']
+    assert melody_tool.execution_timeout >= 120 and 'lines' in melody_tool.parameters['properties']
+    config_path = home / 'config.json'
+    saved_config = config_path.read_bytes()
+    try:
+        cfg = json.loads(saved_config)
+        cfg['providers'][0]['baseUrl'] = f'http://127.0.0.1:{port}'
+        cfg['providers'][0]['token'] = 'melody-bridge-token'
+        config_path.write_text(json.dumps(cfg), encoding='utf-8')
+        await fails(melody_tool.call(ctx, title='坏参数', lines=['晚风'], intent={'meter': '3/4'}), '不支持的字段')
+        raw_melody = await melody_tool.call(
+            ctx, title='桥接旋律段', lines=['晚风轻轻吹', '月亮慢慢睡'],
+            intent={'section': 'verse', 'mood': 'positive', 'tempo': 92, 'key': 'C'}, seed=11)
+        melody_out = json.loads(raw_melody)
+        assert melody_out['created'] is True and melody_out['notes'] == 7, melody_out
+        assert melody_out['lineNotes'] == [4, 3] and melody_out['seed'] == 11, melody_out
+        notes_json = json.loads(await write_tools['svs'].call(
+            ctx, command=f"notes show {melody_out['songId']} --lines 1 --json"))
+        assert notes_json['lines'][0]['notes'][1]['syllable'] == '-', notes_json
+        tweaked = json.loads(await write_tools['svs'].call(
+            ctx, command=f"edit {melody_out['songId']} --name low --json",
+            input=json.dumps([{'kind': 'setNotes', 'range': 'p1', 'notes': 'E4:1 F#4:1 G4:2 A4:1'}])))
+        assert tweaked['variantId'] == 'v1', tweaked
+        await write_tools['svs'].call(ctx, command=f"song delete {melody_out['songId']} --yes")
+    finally:
+        config_path.write_bytes(saved_config)
     skill_dir = home / 'fixture-skill'
     skill_dir.mkdir()
     (skill_dir / 'SKILL.md').write_text(
@@ -616,7 +664,7 @@ async def main():
         allowed = {'string', 'text', 'int', 'float', 'bool', 'list', 'file', 'object', 'template_list', 'dict'}
         assert all(item['type'] in allowed and item.get('description') for item in schema.values()), schema
         catalog = json.loads(archive.read('catalog.json'))
-        assert [tool['name'] for tool in catalog] == ['svs', 'svs_sing'], catalog
+        assert [tool['name'] for tool in catalog] == ['svs', 'svs_sing', 'svs_melody'], catalog
         assert all({'name', 'description', 'parameters'} <= set(tool) for tool in catalog)
         panel = archive.read('views/library/svs-panel.js').decode('utf-8')
         assert "customElements.define('svs-panel'" in panel

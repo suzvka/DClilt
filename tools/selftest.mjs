@@ -426,7 +426,7 @@ try {
   console.log('\noperations')
   for (const operation of (await import('../core/ops.js')).builtinOperations) service.registerOperation(operation)
   await check('every built-in operation is registered', () => {
-    assert.deepEqual(service.operations.ids(), ['transpose', 'shift', 'drop', 'setLyrics'])
+    assert.deepEqual(service.operations.ids(), ['transpose', 'shift', 'drop', 'setLyrics', 'setNotes'])
   })
   await check('transposes only the selected line', () => {
     const edited = score.applyOps(service, song, [{ kind: 'transpose', range: 'p2', semitones: -2 }])
@@ -452,7 +452,7 @@ try {
     assert.throws(() => score.applyOps(service, song, [{ kind: 'transpose', range: 'p0', semitones: 1 }]), /below line 1/)
   })
   await check('rejects an unknown operation with the available kinds', () => {
-    assert.throws(() => score.applyOps(service, song, [{ kind: 'quantize', range: 'p1' }]), /unknown operation .*available: transpose, shift, drop, setLyrics/)
+    assert.throws(() => score.applyOps(service, song, [{ kind: 'quantize', range: 'p1' }]), /unknown operation .*available: transpose, shift, drop, setLyrics, setNotes/)
   })
   await check('rejects a syllable mismatch with both counts', () => {
     assert.throws(() => score.applyOps(service, song, [{ kind: 'setLyrics', range: 'p2', text: '一二三' }]), /expected 4 syllable\(s\) for 4 note\(s\), got 3/)
@@ -480,6 +480,37 @@ try {
     // those lines; the gap segmentation takes over instead of mislabeling them.
     const crossed = score.applyOps(service, manual, [{ kind: 'shift', range: 'p2', beats: -2 }])
     assert.deepEqual(crossed.lines.map((line) => [line.first, line.last]), [[0, 7], [8, 11]])
+  })
+  await check('setNotes rewrites pitch, duration and rests while shifting later lines', () => {
+    const manual = score.buildSong({
+      id: 'sq_set_notes_ops',
+      title: 'SetNotes Ops',
+      source: { sha256: 'e'.repeat(64), name: 'test.mid', bytes: midi.byteLength, importer: 'midi' },
+      imported,
+      candidateId: 't1c0',
+      breaks: [4, 8],
+    }).song
+    const originalLines = manual.lines.map((line) => [line.first, line.last])
+    // Line 2 (4 notes) becomes 3 notes + a half-beat rest; line 3 shifts by the delta.
+    const edited = score.applyOps(service, manual, [{
+      kind: 'setNotes', range: 'p2', notes: 'C5:1 R:0.5 D5:0.5 E5:1',
+    }])
+    assert.equal(edited.lines.length, 3)
+    assert.equal(edited.notes.length, manual.notes.length - 1)
+    assert.deepEqual(edited.notes.slice(4, 7).map((n) => [n.pitch, n.dur, n.syllable]), [
+      ['C5', 1, manual.notes[4].syllable],
+      ['D5', 0.5, manual.notes[5].syllable],
+      ['E5', 1, manual.notes[6].syllable],
+    ])
+    const oldLine2End = manual.notes[7].start + manual.notes[7].dur
+    const newLine2End = edited.notes[6].start + edited.notes[6].dur
+    const delta = newLine2End - oldLine2End
+    assert.ok(Math.abs(edited.notes[7].start - (manual.notes[8].start + delta)) < 1e-6)
+    // Line tags stay on the source lines, so manual breaks survive.
+    assert.deepEqual(edited.lines.map((line) => [line.first, line.last]), [[0, 3], [4, 6], [7, edited.notes.length - 1]])
+    assert.deepEqual(originalLines, [[0, 3], [4, 7], [8, 11]])
+    assert.throws(() => score.applyOps(service, manual, [{ kind: 'setNotes', range: 'p1', notes: 'R:1' }]), /at least one note/)
+    assert.throws(() => score.applyOps(service, manual, [{ kind: 'setNotes', range: 'p1', notes: 'SP:1 C4:1' }]), /SP/)
   })
 
   console.log('\npayload')
@@ -860,6 +891,49 @@ try {
     const engineB = key()
     config.providers[0].baseUrl = 'https://b.test'
     assert.notEqual(key(), engineB)
+  })
+  await check('DCsynth generateMelody posts to /v1/melody/generate without needing a singer and reads NDJSON', async () => {
+    const originalFetch = globalThis.fetch
+    let seen
+    const melodyPayload = {
+      score: { ppq: 480, meter: '4/4', tempo: 90, key: 'C', sentences: ['晚风'], notes: [{ pitch: 60, startTick: 0, durationTicks: 480, bar: 0, beat: 0, sentenceIndex: 0, syllableIndex: 0 }] },
+      seed: 5, meta: { key: 'C' }, warnings: [],
+    }
+    globalThis.fetch = async (url, init) => {
+      seen = { url: String(url), auth: init.headers.authorization, accept: init.headers.accept, body: JSON.parse(init.body) }
+      return new Response(`${JSON.stringify({ type: 'progress', progress: 0.5 })}\n${JSON.stringify({ type: 'result', melody: melodyPayload })}\n`, { headers: { 'content-type': 'application/x-ndjson' } })
+    }
+    try {
+      const provider = createDcsynthSynth(() => ({ dcsynthBaseUrl: 'https://example.test/', dcsynthToken: 'tok', dcsynthSinger: '' }))
+      const got = await provider.generateMelody({ lines: ['晚风'], intent: { section: 'chorus' }, seed: 5 }, new AbortController().signal)
+      assert.deepEqual(got, melodyPayload)
+      assert.equal(seen.url, 'https://example.test/v1/melody/generate')
+      assert.equal(seen.auth, 'Bearer tok')
+      assert.deepEqual(seen.body, { version: 1, lyrics: { lines: ['晚风'] }, intent: { section: 'chorus' }, seed: 5 })
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+  await check('DCsynth generateMelody classifies 422 and streaming 5xx like synth', async () => {
+    const originalFetch = globalThis.fetch
+    try {
+      globalThis.fetch = async () => Response.json({ status: 422, code: 'E_PROJECT_INVALID', detail: 'unknown intent field meter' }, { status: 422 })
+      const provider = createDcsynthSynth(() => ({ dcsynthBaseUrl: 'https://example.test', dcsynthToken: 'tok' }))
+      const bad = await provider.generateMelody({ lines: ['晚风'] }).then(() => undefined, (e) => e)
+      assert.equal(bad.retryable, undefined)
+      assert.match(bad.message, /HTTP 422/)
+      assert.match(bad.message, /unknown intent field meter/)
+
+      globalThis.fetch = async () => new Response(`${JSON.stringify({ type: 'error', problem: { code: 'E_RENDER_FAILED', message: 'infer busy', status: 503 } })}\n`, { headers: { 'content-type': 'application/x-ndjson' } })
+      const busy = await provider.generateMelody({ lines: ['晚风'] }).then(() => undefined, (e) => e)
+      assert.equal(busy.retryable, true)
+      assert.match(busy.message, /E_RENDER_FAILED/)
+
+      globalThis.fetch = async () => Response.json({ type: 'result', melody: { score: { notes: [] } } })
+      await assert.rejects(() => provider.generateMelody({ lines: ['晚风'] }), /score/)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
   })
   await check('DCsynth usage reads /v1/usage with the bearer token', async () => {
     const originalFetch = globalThis.fetch
@@ -1659,9 +1733,9 @@ try {
   apply(ctx)
   const published = provided.get('svs')
   const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]))
-  await check('provides ctx.svs and registers two tools', () => {
+  await check('provides ctx.svs and registers three tools', () => {
     assert.ok(published instanceof SvsService)
-    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['svs', 'svs_sing'])
+    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['svs', 'svs_melody', 'svs_sing'])
   })
   await check('registers the /svs route', () => {
     assert.equal(routes.length, 1)
@@ -2075,6 +2149,104 @@ try {
       )
     } finally {
       library.writeConfig({ synthProvider: prev.synthProvider, synthKeyEnv: prev.synthKeyEnv, providers: prev.providers })
+    }
+  })
+  await check('svs_melody validates intent locally before calling DCsynth', async () => {
+    const originalFetch = globalThis.fetch
+    let calls = 0
+    globalThis.fetch = async () => { calls += 1; throw new Error('must not call network') }
+    try {
+      // Real defineTool rejects undeclared intent fields at the schema gate; the core check is the fallback.
+      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], intent: { meter: '3/4' } }), /intent\.meter|不支持的字段/)
+      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], intent: { key: 7 } }), /intent.key/)
+      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], intent: { vocalRange: [75, 60] } }), /vocalRange/)
+      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], intent: { creativity: 1.5 } }), /creativity/)
+      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], seed: -1 }), /seed/)
+      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: Array.from({ length: 65 }, () => '晚') }), /64/)
+      assert.equal(calls, 0)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+  await check('svs_melody composes a section with melisma, supports setNotes fine-tuning and melisma singing', async () => {
+    const prev = library.readConfig()
+    const originalFetch = globalThis.fetch
+    let captured
+    const melodyResult = {
+      score: {
+        ppq: 480, meter: '4/4', tempo: 96, key: 'Am', sentences: ['云开风初起', '山水一程歌'],
+        notes: [
+          { pitch: 60, startTick: 0, durationTicks: 480, bar: 0, beat: 0, sentenceIndex: 0, syllableIndex: 0 },
+          { pitch: 62, startTick: 480, durationTicks: 240, bar: 0, beat: 1, sentenceIndex: 0, syllableIndex: 0 },
+          { pitch: 64, startTick: 720, durationTicks: 240, bar: 0, beat: 1, sentenceIndex: 0, syllableIndex: 1 },
+          { pitch: 65, startTick: 960, durationTicks: 480, bar: 0, beat: 2, sentenceIndex: 0, syllableIndex: 2 },
+          { pitch: 67, startTick: 1440, durationTicks: 480, bar: 0, beat: 3, sentenceIndex: 0, syllableIndex: 3 },
+          { pitch: 69, startTick: 1920, durationTicks: 480, bar: 1, beat: 0, sentenceIndex: 0, syllableIndex: 4 },
+          { pitch: 64, startTick: 2880, durationTicks: 480, bar: 1, beat: 2, sentenceIndex: 1, syllableIndex: 0 },
+          { pitch: 62, startTick: 3360, durationTicks: 480, bar: 1, beat: 3, sentenceIndex: 1, syllableIndex: 1 },
+          { pitch: 60, startTick: 3840, durationTicks: 480, bar: 2, beat: 0, sentenceIndex: 1, syllableIndex: 2 },
+          { pitch: 62, startTick: 4320, durationTicks: 480, bar: 2, beat: 1, sentenceIndex: 1, syllableIndex: 3 },
+          { pitch: 60, startTick: 4800, durationTicks: 960, bar: 2, beat: 2, sentenceIndex: 1, syllableIndex: 4 },
+        ],
+      },
+      seed: 7,
+      meta: { key: 'Am', tempo: 96, mood: 'positive', sections: [{ lineFrom: 0, lineTo: 1, type: 'Chorus' }] },
+      warnings: [{ code: 'punctuation_removed', line: 0, count: 1 }, { code: 'attributes_approximated' }],
+    }
+    // Deliberately keep synthProvider away from 'dcsynth' and singer empty: melody is a platform service.
+    library.writeConfig({ providers: [{ ...prev.providers[0], baseUrl: 'https://melody.example.test/', token: 'melody-token', singer: '' }] })
+    globalThis.fetch = async (url, init) => {
+      captured = { url: String(url), auth: init.headers.authorization, body: JSON.parse(init.body) }
+      return Response.json({ type: 'result', melody: melodyResult })
+    }
+    let songId
+    try {
+      const created = await byName.svs_melody.execute({
+        title: 'Melody Tool Song', lines: ['云开风初起', '山水一程歌'],
+        intent: { key: 'Am', tempo: 96, mood: 'positive', section: 'chorus', vocalRange: [57, 74], creativity: 0.4 }, seed: 7,
+      }, { signal: new AbortController().signal })
+      songId = created.songId
+      assert.equal(created.created, true)
+      assert.equal(created.notes, 11)
+      assert.deepEqual(created.lineNotes, [6, 5])
+      assert.equal(created.key, 'Am')
+      assert.equal(created.section, 'chorus')
+      assert.equal(created.bpm, 96)
+      assert.match(created.warning, /标点/)
+      assert.doesNotMatch(created.warning, /近似映射/)
+      assert.equal(captured.url, 'https://melody.example.test/v1/melody/generate')
+      assert.equal(captured.auth, 'Bearer melody-token')
+      assert.equal(captured.body.version, 1)
+      assert.equal('singer' in captured.body, false)
+      assert.deepEqual(captured.body.lyrics, { lines: ['云开风初起', '山水一程歌'] })
+      const renderedBlocks = byName.svs_melody.output.render({}, created)
+      assert.ok(renderedBlocks[0].text.includes(songId))
+
+      // Same score and title twice reuses the library entry instead of duplicating it.
+      const again = await byName.svs_melody.execute({ title: 'Melody Tool Song', lines: ['云开风初起', '山水一程歌'], intent: { key: 'Am', tempo: 96, mood: 'positive', section: 'chorus', vocalRange: [57, 74], creativity: 0.4 }, seed: 7 }, {})
+      assert.equal(again.songId, songId)
+      assert.equal(again.created, false)
+
+      const line1 = JSON.parse(await run(`notes show ${songId} --lines 1 --json`)).lines[0]
+      assert.deepEqual(line1.notes.map((note) => note.syllable), ['云', '-', '开', '风', '初', '起'])
+      const line1Sung = line1.notes.map((note) => (note.syllable === '-' ? '-' : { 云: 'yun', 开: 'kai', 风: 'feng', 初: 'chu', 起: 'qi' }[note.syllable]))
+      const stored = library.requireSong(songId)
+      const sung = score.singPayload(stored, stored.notes, stored.lines, { range: 'p1', lyrics: [{ line: 1, syllables: line1Sung.join(' ') }], language: 'zh' })
+      assert.ok(sung.notes.some((note) => note.syllable === '-'))
+
+      // Fine-tune line 1 from 6 notes down to 5 notes (with an R rest) via svs edit setNotes.
+      const variant = JSON.parse(await run(`edit ${songId} --name fine --json`, JSON.stringify([
+        { kind: 'setNotes', range: 'p1', notes: 'E4:1 F#4:0.5 R:0.5 G4:0.5 A4:1 B4:1' },
+      ])))
+      assert.equal(variant.variantId, 'v1')
+      const brief = await run(`song brief ${songId} --variant ${variant.variantId}`)
+      assert.match(brief, /2 lines · 10 notes/)
+      const variantScore = score.applyOps(published, stored, [{ kind: 'setNotes', range: 'p1', notes: 'E4:1 F#4:0.5 R:0.5 G4:0.5 A4:1 B4:1' }])
+      assert.deepEqual(variantScore.lines.map((line) => line.last - line.first + 1), [5, 5])
+    } finally {
+      globalThis.fetch = originalFetch
+      library.writeConfig({ providers: prev.providers })
+      if (songId) library.removeSong(songId)
     }
   })
   await check('switching the voicebank starts a new render instead of reusing the old audio', async () => {
