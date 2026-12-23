@@ -324,6 +324,10 @@ async def check(folder, port):
     assert file_chain.chain[0].name == f'{job_id}.wav'
     assert Path(file_chain.chain[0].file).read_bytes() == b'RIFF1234WAVE'
     await fails(fresh_tools['svs'].call(ctx, command='audio j_missing_00000000'), 'Cached audio missing')
+    # A URL-only ready job has no cached file; audio returns the link itself.
+    fresh._remember_job('j_url_12345678', {'status': 'ready', 'title': '链接', 'url': 'https://example.com/a.wav'})
+    assert await fresh_tools['svs'].call(ctx, command='audio j_url_12345678 --mode file') == '音频链接：https://example.com/a.wav'
+    assert fresh_service.send_message.await_count == 1
     await fails(fresh_tools['svs'].call(ctx, command='audio'), '需要 jobId')
     await fails(fresh_tools['svs'].call(ctx, command=f'audio {job_id} --mode bogus'), '只支持')
     await fresh.terminate()

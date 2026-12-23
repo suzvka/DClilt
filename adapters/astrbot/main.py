@@ -854,6 +854,10 @@ class SingingPlugin(Star):
                 return f'任务 {job_id} 仍在后台合成中，完成后会自动唤醒你，请勿轮询。'
             if tracked.get('status') == 'failed':
                 raise RuntimeError(f'任务 {job_id} 合成失败：' + str(tracked.get('error') or '未知错误')[:300])
+            # A URL-only render never lands in media/, so the CLI lookup below
+            # would report it missing; the link is the whole deliverable.
+            if not tracked.get('file') and tracked.get('url'):
+                return '音频链接：' + str(tracked['url'])
 
         raw = await self.run('svs', {'command': f'audio {job_id} --mode {mode} --json'})
         if isinstance(raw, dict) and isinstance(raw.get('output'), str):
@@ -871,8 +875,6 @@ class SingingPlugin(Star):
         if status == 'failed':
             raise RuntimeError(f'任务 {job_id} 合成失败：' + str(data.get('error') or '未知错误')[:300])
         if status == 'missing':
-            if tracked is not None and tracked.get('url'):
-                return '音频链接：' + str(tracked['url'])
             raise RuntimeError(str(data.get('error') or f'未在缓存中找到任务 {job_id} 对应的音频文件。'))
         if status != 'ready':
             raise RuntimeError(f'音频 {job_id} 状态异常，请稍后重试。')

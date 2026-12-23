@@ -448,6 +448,12 @@ try {
     assert.deepEqual(transposed.lines.map((line) => [line.first, line.last]), [[0, 3], [4, 7], [8, 11]])
     const dropped = score.applyOps(service, manual, [{ kind: 'drop', range: 'p2' }])
     assert.deepEqual(dropped.lines.map((line) => [line.first, line.last]), [[0, 3], [4, 7]])
+    const shifted = score.applyOps(service, manual, [{ kind: 'shift', range: 'p3', beats: 1 }])
+    assert.deepEqual(shifted.lines.map((line) => [line.first, line.last]), [[0, 3], [4, 7], [8, 11]])
+    // A shift that interleaves the notes of two hand-broken lines cannot keep
+    // those lines; the gap segmentation takes over instead of mislabeling them.
+    const crossed = score.applyOps(service, manual, [{ kind: 'shift', range: 'p2', beats: -2 }])
+    assert.deepEqual(crossed.lines.map((line) => [line.first, line.last]), [[0, 7], [8, 11]])
   })
 
   console.log('\npayload')

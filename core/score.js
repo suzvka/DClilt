@@ -317,52 +317,70 @@ export function applyOps(service, song, ops) {
     if (op === null || typeof op !== 'object') throw new Error(`operation ${index} must be an object`)
     const operation = service.operation(op.kind)
     const range = resolveRange(op.range, lines)
-    const before = notes.length
-    const next = operation.apply({ notes: notes.map((note) => ({ ...note })), range, op })
+    const input = notes.map((note) => ({ ...note }))
+    if (keepsLines) markLines(input, lines)
+    const next = operation.apply({ notes: input, range, op })
     notes = assertNotes(next, `operation ${op.kind}`)
     if (notes.length === 0) throw new Error(`operation ${op.kind} removed every note`)
-    lines = keepsLines ? carryLines(notes, lines, range, before) : segmentLines(notes, gap)
+    lines = keepsLines ? carryLines(notes, gap) : segmentLines(notes, gap)
   }
+  for (const note of notes) delete note[NOTE_LINE]
 
   return { notes, lines, changed: { notes: notes.length, lines: lines.length, operations: ops.length } }
 }
 
+/** Line index a note belongs to, carried through operations that clone notes. */
+const NOTE_LINE = Symbol('line')
+
 /**
- * Carry a song's own line breaks through one operation.
+ * Tag each note with the index of the line it belongs to.
  *
- * An operation that keeps the note count (transpose, shift, setLyrics) keeps
- * the breaks as they are. A line-aligned drop removes the lines it covers and
- * shifts the lines after it by the count of notes gone.
+ * Operations rebuild note objects with `{ ...note }`, which copies own
+ * enumerable symbols, so the tag survives to tell a line-preserving song which
+ * line every note came from even after a `shift` reorders the score.
  *
- * @param {SongNote[]} notes Notes after the operation.
- * @param {object[]} lines Lines before the operation.
- * @param {{ first: number, last: number }} range Note bounds targeted by the operation.
- * @param {number} before Note count before the operation.
+ * @param {SongNote[]} notes Notes in current order; tagged in place.
+ * @param {object[]} lines Line bounds partitioning those notes.
+ */
+function markLines(notes, lines) {
+  let lineIndex = 0
+  for (let index = 0; index < notes.length; index++) {
+    while (lineIndex + 1 < lines.length && index > lines[lineIndex].last) lineIndex++
+    notes[index][NOTE_LINE] = lineIndex
+  }
+}
+
+/**
+ * Rebuild a song's own lines after one operation.
+ *
+ * Lines are the runs of notes still sharing a source line: a line that lost
+ * notes keeps its rest, a dropped line disappears, and a shift that moves a
+ * whole line past its neighbours moves the line with it. When a note has no
+ * tag (an operation created it) or one source line ends up split across
+ * separated runs, the old structure no longer describes the score and the
+ * silence gaps take over.
+ *
+ * @param {SongNote[]} notes Notes after the operation, still tagged.
+ * @param {number} gap Silence in beats that starts a new line on fallback.
  * @returns {object[]}
  */
-function carryLines(notes, lines, range, before) {
-  const removed = before - notes.length
-  if (removed === 0) return buildLines(notes, breaksOf(lines))
-  if (removed < 0) return buildLines(notes, breaksOf(lines).filter((value) => value < notes.length))
-  const cutFirst = range.first
-  const cutLast = cutFirst + removed - 1
-  /** @type {{ first: number, last: number }[]} */
-  const kept = []
-  for (const line of lines) {
-    if (line.last < cutFirst) {
-      kept.push({ first: line.first, last: line.last })
-    } else if (line.first > cutLast) {
-      kept.push({ first: line.first - removed, last: line.last - removed })
-    } else if (line.first < cutFirst || line.last > cutLast) {
-      // A line straddling the cut keeps its surviving notes.
-      kept.push(
-        line.first < cutFirst
-          ? { first: line.first, last: cutFirst - 1 }
-          : { first: cutFirst, last: line.last - removed },
-      )
-    }
+function carryLines(notes, gap) {
+  /** @type {number[]} */
+  const owner = []
+  for (const note of notes) {
+    const line = note[NOTE_LINE]
+    if (line === undefined) return segmentLines(notes, gap)
+    owner.push(line)
   }
-  const breaks = kept.slice(1).map((line) => line.first).filter((value) => value > 0 && value < notes.length)
+  /** @type {number[]} */
+  const breaks = []
+  const seen = new Set([owner[0]])
+  for (let index = 1; index < owner.length; index++) {
+    if (owner[index] === owner[index - 1]) continue
+    if (seen.has(owner[index])) return segmentLines(notes, gap)
+    seen.add(owner[index])
+    breaks.push(index)
+  }
   return buildLines(notes, breaks)
 }
 
