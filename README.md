@@ -11,7 +11,13 @@ DClilt 是一款为 AI Bot 框架打造的通用唱歌插件。你可以在聊�
 
 > 唱两句《小星星》给我听。
 
-自己安装时，先按[安装指南](INSTALL.md)启用插件，再到「合成服务设置」填入你的 DCsynth 声库名和 Token。请在设置页填写 Token，不要发到群聊里。
+自己安装时，DeepSeek Harness（DSH）用户可直接运行：
+
+```sh
+dsh plugin --profile web add dsh-dclilt
+```
+
+AstrBot 用户与其他安装方式见[安装指南](INSTALL.md)。装好后到「合成服务设置」填入你的 DCsynth 声库名和 Token。请在设置页填写 Token，不要发到群聊里。
 
 ## 从一句话开始写歌
 
@@ -58,3 +64,5 @@ DClilt 是一款为 AI Bot 框架打造的通用唱歌插件。你可以在聊�
 ---
 
 收录声明：本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
+
+This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repository and display its plugin information.
