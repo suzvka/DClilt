@@ -148,7 +148,7 @@ const cleanup = () => {
 if (!usingRealTools) {
   mkdirSync(shimDir, { recursive: true })
   writeFileSync(join(shimDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-tools', type: 'module', main: 'index.js' }))
-  writeFileSync(join(shimDir, 'index.js'), 'export function defineTool(definition) { return definition }\n')
+  writeFileSync(join(shimDir, 'index.js'), 'export function defineTool(definition) { return { ...definition, async execute(...args) { return definition.execute(...args) } } }\n')
   installedShim = true
 }
 
