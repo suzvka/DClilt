@@ -426,7 +426,7 @@ try {
   console.log('\noperations')
   for (const operation of (await import('../core/ops.js')).builtinOperations) service.registerOperation(operation)
   await check('every built-in operation is registered', () => {
-    assert.deepEqual(service.operations.ids(), ['transpose', 'shift', 'drop', 'setLyrics', 'setNotes'])
+    assert.deepEqual(service.operations.ids(), ['transpose', 'shift', 'drop', 'setLyrics', 'setNotes', 'patchNotes', 'setText'])
   })
   await check('transposes only the selected line', () => {
     const edited = score.applyOps(service, song, [{ kind: 'transpose', range: 'p2', semitones: -2 }])
@@ -452,7 +452,7 @@ try {
     assert.throws(() => score.applyOps(service, song, [{ kind: 'transpose', range: 'p0', semitones: 1 }]), /below line 1/)
   })
   await check('rejects an unknown operation with the available kinds', () => {
-    assert.throws(() => score.applyOps(service, song, [{ kind: 'quantize', range: 'p1' }]), /unknown operation .*available: transpose, shift, drop, setLyrics, setNotes/)
+    assert.throws(() => score.applyOps(service, song, [{ kind: 'quantize', range: 'p1' }]), /unknown operation .*available: transpose, shift, drop, setLyrics, setNotes, patchNotes, setText/)
   })
   await check('rejects a syllable mismatch with both counts', () => {
     assert.throws(() => score.applyOps(service, song, [{ kind: 'setLyrics', range: 'p2', text: '一二三' }]), /expected 4 syllable\(s\) for 4 note\(s\), got 3/)
@@ -1733,9 +1733,9 @@ try {
   apply(ctx)
   const published = provided.get('svs')
   const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]))
-  await check('provides ctx.svs and registers three tools', () => {
+  await check('provides ctx.svs and registers four tools', () => {
     assert.ok(published instanceof SvsService)
-    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['svs', 'svs_melody', 'svs_sing'])
+    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['svs', 'svs_canvas', 'svs_melody', 'svs_sing'])
   })
   await check('registers the /svs route', () => {
     assert.equal(routes.length, 1)
@@ -1750,7 +1750,14 @@ try {
     assert.equal(routes[0].auth({ headers: { host: 'voice.example' } }), 'required')
   })
 
+  const { runCli } = await import('../core/cli.js')
   const run = async (command, input) => {
+    // Core CLI behaviour tests run legacy write commands directly on runCli;
+    // the model-facing `svs` tool itself blocks them (asserted separately below).
+    const tokens = String(command).trim().split(/\s+/).filter(Boolean)
+    if (tokens[0] === 'edit' || tokens[0] === 'compose' || (tokens[0] === 'lyrics' && tokens[1] === 'update')) {
+      return (await runCli(command, input, { service: published })).output
+    }
     const args = input === undefined ? { command } : { command, input }
     return (await byName.svs.execute(args, {})).output
   }
@@ -2168,7 +2175,31 @@ try {
       globalThis.fetch = originalFetch
     }
   })
-  await check('svs_melody composes a section with melisma, supports setNotes fine-tuning and melisma singing', async () => {
+  await check('melody seed defaults to random non-zero; L1 flags >=3 identical lines until patchNotes fixes one', async () => {
+    const { prepareMelodyInput } = await import('../core/melody.js')
+    const omitted = prepareMelodyInput({ title: 'T', lines: ['晚风'] }).request.seed
+    assert.ok(Number.isInteger(omitted) && omitted >= 1 && omitted <= 0xffffffff, `expected random non-zero seed, got ${omitted}`)
+    assert.equal(prepareMelodyInput({ title: 'T', lines: ['晚风'], seed: 42 }).request.seed, 42)
+    assert.equal(prepareMelodyInput({ title: 'T', lines: ['晚风'], seed: 0 }).request.seed, 0)
+
+    const canvasMod = await import('../core/canvas.js')
+    const mkLine = (startBeat, pitches) => pitches.map((midi, i) => ({
+      midi, pitch: ['C4', 'D4', 'E4', 'F4'][i] ?? 'G4', start: startBeat + i, dur: 1, syllable: '风', pinyin: 'feng',
+    }))
+    const state = {
+      title: 'Rep', bpm: 90, meter: [4, 4], language: 'zh', savedSongId: '',
+      notes: [...mkLine(0, [60, 62, 64, 65]), ...mkLine(4, [60, 62, 64, 65]), ...mkLine(8, [60, 62, 64, 65]), ...mkLine(12, [67, 67, 67, 67])],
+      breaks: [4, 8, 12], tags: ['主歌', '主歌', '主歌', '主歌'], snapshots: [],
+    }
+    const before = canvasMod.renderCanvasView(state, {}).text
+    assert.match(before, /旋律提示：第 1–3 行内各行旋律/)
+    assert.match(before, /patchNotes/)
+    assert.doesNotMatch(before, /换 seed 重生成/)
+    canvasMod.applyCanvasEdits(service, state, { ops: [{ kind: 'patchNotes', range: 'p2', changes: '4:G4' }] })
+    assert.doesNotMatch(canvasMod.renderCanvasView(state, {}).text, /旋律提示/)
+  })
+
+  await check('canvas workflow: melody to canvas, session isolation, patchNotes/setText, undo, pinyin cache and save', async () => {
     const prev = library.readConfig()
     const originalFetch = globalThis.fetch
     let captured
@@ -2193,60 +2224,115 @@ try {
       meta: { key: 'Am', tempo: 96, mood: 'positive', sections: [{ lineFrom: 0, lineTo: 1, type: 'Chorus' }] },
       warnings: [{ code: 'punctuation_removed', line: 0, count: 1 }, { code: 'attributes_approximated' }],
     }
-    // Deliberately keep synthProvider away from 'dcsynth' and singer empty: melody is a platform service.
     library.writeConfig({ providers: [{ ...prev.providers[0], baseUrl: 'https://melody.example.test/', token: 'melody-token', singer: '' }] })
     globalThis.fetch = async (url, init) => {
       captured = { url: String(url), auth: init.headers.authorization, body: JSON.parse(init.body) }
       return Response.json({ type: 'result', melody: melodyResult })
     }
-    let songId
+    const signal = new AbortController().signal
+    // DSH-wrapped tools map exec.agent.id into the host session abstraction.
+    const s1 = { signal, agent: { id: 'canvas-session-1' } }
+    const s2 = { signal, agent: { id: 'canvas-session-2' } }
+    const canvasMod = await import('../core/canvas.js')
+    let savedSongId = ''
     try {
+      const beforeCount = library.readLibrary().songs.length
       const created = await byName.svs_melody.execute({
-        title: 'Melody Tool Song', lines: ['云开风初起', '山水一程歌'],
+        title: 'Melody Canvas Song', lines: ['云开风初起', '山水一程歌'],
         intent: { key: 'Am', tempo: 96, mood: 'positive', section: 'chorus', vocalRange: [57, 74], creativity: 0.4 }, seed: 7,
-      }, { signal: new AbortController().signal })
-      songId = created.songId
-      assert.equal(created.created, true)
+      }, s1)
+      assert.equal(created.writtenRange, 'p1..p2')
+      assert.equal(created.lines, 2)
       assert.equal(created.notes, 11)
-      assert.deepEqual(created.lineNotes, [6, 5])
       assert.equal(created.key, 'Am')
-      assert.equal(created.section, 'chorus')
       assert.equal(created.bpm, 96)
       assert.match(created.warning, /标点/)
-      assert.doesNotMatch(created.warning, /近似映射/)
+      assert.match(created.view, /云 - 开 风 初 起/)
+      assert.match(created.view, /\[副歌\]/)
+      assert.equal(library.readLibrary().songs.length, beforeCount, 'svs_melody must not write into the library')
       assert.equal(captured.url, 'https://melody.example.test/v1/melody/generate')
-      assert.equal(captured.auth, 'Bearer melody-token')
-      assert.equal(captured.body.version, 1)
-      assert.equal('singer' in captured.body, false)
-      assert.deepEqual(captured.body.lyrics, { lines: ['云开风初起', '山水一程歌'] })
-      const renderedBlocks = byName.svs_melody.output.render({}, created)
-      assert.ok(renderedBlocks[0].text.includes(songId))
+      assert.ok(byName.svs_melody.output.render({}, created)[0].text.includes('云 - 开'))
 
-      // Same score and title twice reuses the library entry instead of duplicating it.
-      const again = await byName.svs_melody.execute({ title: 'Melody Tool Song', lines: ['云开风初起', '山水一程歌'], intent: { key: 'Am', tempo: 96, mood: 'positive', section: 'chorus', vocalRange: [57, 74], creativity: 0.4 }, seed: 7 }, {})
-      assert.equal(again.songId, songId)
-      assert.equal(again.created, false)
+      // Appending a second section puts it on the canvas after line 2.
+      const appended = await byName.svs_melody.execute({ title: 'Melody Canvas Song', lines: ['云开风初起', '山水一程歌'], seed: 8 }, s1)
+      assert.equal(appended.writtenRange, 'p3..p4')
+      assert.equal(appended.lines, 4)
+      assert.doesNotMatch(appended.view, /旋律提示/, 'two pairs of identical lines must not trigger repetition hint')
 
-      const line1 = JSON.parse(await run(`notes show ${songId} --lines 1 --json`)).lines[0]
-      assert.deepEqual(line1.notes.map((note) => note.syllable), ['云', '-', '开', '风', '初', '起'])
-      const line1Sung = line1.notes.map((note) => (note.syllable === '-' ? '-' : { 云: 'yun', 开: 'kai', 风: 'feng', 初: 'chu', 起: 'qi' }[note.syllable]))
-      const stored = library.requireSong(songId)
-      const sung = score.singPayload(stored, stored.notes, stored.lines, { range: 'p1', lyrics: [{ line: 1, syllables: line1Sung.join(' ') }], language: 'zh' })
-      assert.ok(sung.notes.some((note) => note.syllable === '-'))
+      // Another session sees an empty canvas.
+      const otherShow = await byName.svs_canvas.execute({ action: 'show' }, s2)
+      assert.equal(otherShow.lines, 0)
+      assert.match(otherShow.view, /画布当前为空/)
+      assert.equal((await byName.svs_canvas.execute({ action: 'show' }, s1)).lines, 4)
 
-      // Fine-tune line 1 from 6 notes down to 5 notes (with an R rest) via svs edit setNotes.
-      const variant = JSON.parse(await run(`edit ${songId} --name fine --json`, JSON.stringify([
-        { kind: 'setNotes', range: 'p1', notes: 'E4:1 F#4:0.5 R:0.5 G4:0.5 A4:1 B4:1' },
-      ])))
-      assert.equal(variant.variantId, 'v1')
-      const brief = await run(`song brief ${songId} --variant ${variant.variantId}`)
-      assert.match(brief, /2 lines · 10 notes/)
-      const variantScore = score.applyOps(published, stored, [{ kind: 'setNotes', range: 'p1', notes: 'E4:1 F#4:0.5 R:0.5 G4:0.5 A4:1 B4:1' }])
-      assert.deepEqual(variantScore.lines.map((line) => line.last - line.first + 1), [5, 5])
+      // Legacy edit/compose/lyrics-update verbs are refused on the model svs tool.
+      await assert.rejects(() => byName.svs.execute({ command: 'edit sq_x --name a' }, {}), /画布/)
+      await assert.rejects(() => byName.svs.execute({ command: 'compose --json' }, {}), /画布/)
+      await assert.rejects(() => byName.svs.execute({ command: 'lyrics update sq_x' }, {}), /画布/)
+
+      // patchNotes changes only pitch; setText keeps melisma '-' positions.
+      const edited = await byName.svs_canvas.execute({
+        action: 'edit',
+        ops: [
+          { kind: 'patchNotes', range: 'p1', changes: '4:E4' },
+          { kind: 'setText', range: 'p1', text: '明月照大江' },
+        ],
+      }, s1)
+      assert.match(edited.view, /明 - 月 照 大 江/)
+      assert.match(edited.view, /音: C4 D4 E4 E4 G4 A4/)
+      await assert.rejects(() => byName.svs_canvas.execute({
+        action: 'edit', ops: [{ kind: 'setText', range: 'p1', text: '字多了六个字' }],
+      }, s1), /character slot/)
+
+      const undone = await byName.svs_canvas.execute({ action: 'undo' }, s1)
+      assert.equal(undone.action, 'undo')
+      assert.match(undone.view, /云 - 开 风 初 起/)
+
+      // First full canvas sing caches model-written pinyin; partial re-sing reuses cache.
+      // The mock provider was already registered above.
+      library.writeConfig({ synthProvider: 'mock' })
+      const lines2pinyin = [
+        { line: 1, syllables: 'yun - kai feng chu qi' },
+        { line: 2, syllables: 'shan shui yi cheng ge' },
+        { line: 3, syllables: 'yun - kai feng chu qi' },
+        { line: 4, syllables: 'shan shui yi cheng ge' },
+      ]
+      const firstSing = await byName.svs_sing.execute({ canvas: true, lines: lines2pinyin, language: 'zh' }, s1)
+      assert.equal((await settleAudio(firstSing)).status, 'ready')
+      await assert.rejects(() => byName.svs_sing.execute({ canvas: true, lines: [{ line: 1, syllables: 'only three' }] }, s1), /6 个音符/)
+      const cachedState = canvasMod.readCanvas('canvas-session-1')
+      assert.equal(cachedState.notes[0].pinyin, 'yun')
+      assert.equal(cachedState.notes[1].pinyin, '-')
+
+      // patchNotes keeps cached pinyin intact: a re-sing with NO lines reuses cache.
+      await byName.svs_canvas.execute({ action: 'edit', ops: [{ kind: 'patchNotes', range: 'p2', changes: '1:E4' }] }, s1)
+      const afterPatch = canvasMod.readCanvas('canvas-session-1')
+      assert.notEqual(afterPatch.notes[6].midi, 60)
+      const cachedResing = await byName.svs_sing.execute({ canvas: true, language: 'zh' }, s1)
+      assert.equal((await settleAudio(cachedResing)).status, 'ready')
+
+      // Changing line 4 lyrics invalidates only line 4's pinyin cache.
+      await byName.svs_canvas.execute({ action: 'edit', ops: [{ kind: 'setText', range: 'p4', text: '江湖夜雨灯' }] }, s1)
+      await assert.rejects(() => byName.svs_sing.execute({ canvas: true, language: 'zh' }, s1), /第 4 行/)
+      const partial = await byName.svs_sing.execute({ canvas: true, language: 'zh', lines: [{ line: 4, syllables: 'jiang hu ye yu deng' }] }, s1)
+      assert.equal((await settleAudio(partial)).status, 'ready')
+
+      // Save explicitly writes to the library once.
+      const saved = await byName.svs_canvas.execute({ action: 'save' }, s1)
+      savedSongId = saved.savedSongId
+      assert.ok(savedSongId.startsWith('sq_'))
+      assert.equal(library.getSong(savedSongId).notes.length, 22)
+      assert.equal(library.readLibrary().songs.length, beforeCount + 1)
+
+      // Loading a library song into canvas never touches the original song.
+      const loaded = await byName.svs_canvas.execute({ action: 'load', songId: savedSongId, range: 'p1' }, s2)
+      assert.match(loaded.view, /云 - 开/)
+      await byName.svs_canvas.execute({ action: 'edit', ops: [{ kind: 'transpose', range: 'p1', semitones: 2 }] }, s2)
+      assert.equal(library.getSong(savedSongId).notes[0].midi, 60, 'original library song untouched')
     } finally {
       globalThis.fetch = originalFetch
-      library.writeConfig({ providers: prev.providers })
-      if (songId) library.removeSong(songId)
+      library.writeConfig({ providers: prev.providers, synthProvider: prev.synthProvider })
+      if (savedSongId) library.removeSong(savedSongId)
     }
   })
   await check('switching the voicebank starts a new render instead of reusing the old audio', async () => {

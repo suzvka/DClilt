@@ -100,6 +100,8 @@ function registerTool(ctx, tool) {
     },
     execute: (args, exec) => tool.execute(args, {
       ...(exec?.signal === undefined ? {} : { signal: exec.signal }),
+      // Host-level session abstraction: one canvas per calling agent session.
+      ...(exec?.agent?.id ? { session: String(exec.agent.id) } : {}),
       // `svs_sing` returns pending immediately; once settled (ready or failed),
       // wake the calling agent with the cache index / result so it decides how to reply.
       ...(exec?.agent === undefined ? {} : {

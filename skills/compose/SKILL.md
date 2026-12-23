@@ -1,87 +1,68 @@
 ---
 name: compose
-description: 写原创歌曲、给中文歌词配旋律时使用。优先用 svs_melody 按段落目的填参数生成乐段旋律，必要时再微调音符。
+description: 创作旋律、改词改音、多乐段拼接与试听（基于会话画布：svs_melody 生成写画布，svs_canvas 编辑，svs_sing 试听，满意后才入库）。当用户让写歌、作曲、改旋律或微调歌词语句时使用。
 ---
 
-# 作曲：先定段落意图，再按需微调
+# 作曲与改谱：画布工作流
 
-目标：把用户的主题或歌词写成**能唱、段落对比清楚、有记忆点**的旋律。首选工具 `svs_melody` 调 DCsynth 旋律模型按乐段生成，**不要一上来逐音手写整曲**；你对音符仍有完整微调能力，但微调放在生成之后、只动需要动的地方。
+目标：把主题或歌词写成**能唱、段落对比清楚、有记忆点**的旋律。所有创作和修改都在**当前会话的画布**上完成（每个会话由宿主自动隔离，你不用管 session 参数）；临时旋律和修改草稿**不进曲库**。
 
-## 标准流程
+## 分工铁律
 
-1. **分段规划**：根据曲式把整曲拆成若干乐段（如 Verse 1 → Chorus → Verse 2 → Chorus → Bridge → Outro）。确定统一的速度标记 `tempo` 和调性 `key`，并写出每个乐段的中文歌词与段落目的。
-2. **逐段生成**：每个乐段单独调一次 `svs_melody`（接口一次只生成一个连续乐段，固定 4/4），按下面「参数指南」填 `intent`。各段保持同一 `key` 和 `tempo`，用音域、情绪、歌词句长制造对比。
-3. **挑选与试听**：对某段不满意，先**换 `seed` 重生成**（或微调 `mood` / `vocalRange` / `creativity`），同参数同 `seed` 可复现；满意后用 `svs song brief <songId>` 看每行音符数与可换气位置，用 `svs_sing` 试唱（分段唱即可，或先合并成一首再唱）。
-4. **局部微调**：个别句子或音不顺耳时，按「微调音符」做少量修改（生成变体，不动原版），再带 `variantId` 试唱。
+- **直接唱已有歌、不改词不改音**：不进画布。`svs` 工具执行 `"song brief <id或歌名>"` 拿音节数与气口位 → `svs_sing({ songId, range, lines })`。
+- **写新歌、改旋律、改词、拼多段、改已有曲目**：**一律在画布上**。`svs` 工具的 `edit` / `compose` / `lyrics update` 已关闭（调用会被拒绝并指回画布），不要手抄音高拼 `compose`。
+- 四个工具职责：`svs_melody` 生成乐段写画布；`svs_canvas` 看画布/改画布/回退/保存；`svs_sing` 唱画布或曲库；`svs` 查曲库、发送音频、读本指南。
 
-## svs_melody 参数指南
+## 标准创作流程
 
-必填：`title`（标题）、`lines`（中文歌词数组，一行一句，1–64 行，每行去标点后 1–127 字）。
-可选：`intent`（**只能含下列 6 个字段，多传任何其他字段会 422**）、`seed`（0–4294967295 整数，缺省 0）、`melody`（旋律服务 ID，一般省略）。
+1. **分段规划**：按曲式拆乐段（主歌 Verse → 副歌 Chorus → 桥段 Bridge…），想好各段中文歌词、段落目的，以及全曲统一的 `key` 和 `tempo`。
+2. **逐段生成（写入画布）**：每个乐段调一次 `svs_melody`。默认**追加**到画布末尾（自动排在上一段结束后的下一小节线上，段内相对节奏不变）；写错想换一版时传 `range`（如 `"p1..p4"`）**替换**画布对应行。生成结果直接带该段的 L1 视图，不必再调 `show`。
+3. **挑版本看对齐视图**（无需拉全量音符 JSON）：
+   - 每次视图每行三行一组：行号与标签行、`音:`（音名）、`词:`（汉字与拖音 `-`）。`音` 与 `词` **按 token 位置 1 对 1 对齐**。
+   - 若视图末尾出现「旋律提示」（≥3 行音高与节奏完全相同）或肉眼看到多行 `音` 串一样：**优先按乐理用 `patchNotes` 给重复行改几个音高**错开（不动歌词、拖音和拼音缓存，改完直接唱），不要为几行雷同整段重生成。只有整段都想推倒重来时，才保持 `lines` 歌词不变只换 `seed` 用 `range` 重生成（同时改词又改 seed 会失去对照），或微调 `vocalRange` / `creativity`。
+   - **句幅避免整段等长**：例如 6 句全写 10 字，模型容易逐行解出同一条旋律；主歌叙事句幅交错（如 9/12/8/11 字）更易出自然起伏，副歌用短句/重复句做钩子。
+   - 挑 seed 阶段每次最多保留最近 5 份自动快照，改坏随时 `undo` 回退一步。
+4. **局部微调**（`svs_canvas`，`action: "edit"`，`ops` 按顺序执行）：
+   - **定点改音高（首选）`patchNotes`**：`{"kind":"patchNotes","range":"p2","changes":"4:F4 9:G4"}` —— 只改第 2 行第 4、9 个音的音高。`changes` 里的位置是**该 range 内 1-based 序号**（range 写单行 `"p2"` 时就是行内位置）。时值、歌词、拖音与已缓存拼音完全不动（改完直接唱无需重给拼音）。改音建议贴邻音级进或三度跳进、落在调内。
+   - **改词不动拖音 `setText`**：`{"kind":"setText","range":"p2","text":"就让黄昏慢慢落下来"}` —— **只写汉字，绝不写 `-`**；字数必须等于该行**非 `-` 的汉字位数**（`字/音` 元信息里的“字”数），系统自动在原拖音位置补 `-`。
+   - **整段移调 `transpose`**：`{"kind":"transpose","range":"p5..p8","semitones":-2}`（负降正升半音，适合副歌偏高下移）。
+   - **删行 `drop`**：`{"kind":"drop","range":"p4"}`。
+   - **整行重排节奏 `setNotes`**（只在需要改时值/休止时用）：`{"kind":"setNotes","range":"p2","notes":"C4:1 D4:0.5 R:0.5 E4:1"}`（`R` 为静音拍数；会保留能对上的原歌词，新位置填默认字，之后可 `setText` 修词）。
+   - **看精确参数**：`svs_canvas({"action":"show","range":"p2","detail":true})` 展开该行每个音的位置号、音名(MIDI)、行内相对起始拍、拍长和已缓存拼音（`detail` 一次最多 4 行）。
+   - **统一调速**：`svs_canvas({"action":"edit","bpm":96})`（只改速度标记，不动音符相对拍位）。
+5. **试听画布**：调 `svs_sing`，传 `canvas: true`（不传 `songId`）：
+   - `zh` **拒汉字，服务端不做汉字转拼音，多音字由你选读音**（如「行」写 `xing` 还是 `hang`）。把视图 `词` 行的汉字原位换成无声调拼音，**`-` 原位照抄**。
+     - 例：`词: 天 边 刚 染 上 - - 一 点 橘 红`（9 字 11 音）→ `syllables: "tian bian gang ran shang - - yi dian ju hong"`。
+   - 只唱部分行传 `range`（如 `"p1..p4"`）或只给部分 `lines`。`breatheAfter` 只能填视图里出现的 `breathe`/气口音符号（省略则自然断句，句间静音已自动编译为休止）。
+   - **拼音缓存复用**：`svs_sing` 校验通过后，本次给的拼音会按音符缓存进画布。重唱时 `lines` **只给改动的那几行**（如改歌词后用 `setText` 的行），其余行自动用缓存拼音；全不传 `lines` 则重唱整首已缓存内容。某行还没缓存或被改过结构/歌词时，报错会点名第几行需补拼音。
+   - 提交后返回 `jobId`，后台完成会**主动唤醒你**（不要轮询）。唤醒后调 `svs`：`"audio <jobId>"`（发语音）或 `"audio <jobId> --mode file"`（发音频文件），再用普通消息告诉用户。
+6. **满意再入库**：`svs_canvas({"action":"save"})` 把当前画布保存为正式曲目（返回 `savedSongId`，再次保存更新同一首）。不需要入库的单次哼唱到第 5 步结束即可。
+7. **修改曲库已有曲目**：`svs_canvas({"action":"load","songId":"<id或歌名>"})`（把原曲复制进画布，**原曲不动**；可选 `range` 只载部分行）→ 画布 `edit` → `svs_sing({"canvas":true})` 试听 → 满意后 `save` 另存为新曲。
+8. **开新坑**：`svs_canvas({"action":"clear"})` 清空当前会话画布（清空前内容自动进快照，误清可 `undo`）。
 
-### 歌词 `lines` 怎么写
+## `svs_melody` 参数指南（按段落目的填，不逐音手填）
 
-- 只写**中文汉字歌词**（标点、空格会被服务端自动去掉，并在 `warning` 里提示）；不支持直接喂英文单词或拼音。
-- 一行 = 一句 = 曲库里的一行。句内**字数与句子长短是控制节奏疏密的主要手段**：字多句子密、字少长音多；副歌想有钩子就用短句、重复句或排比句，主歌叙事可稍长、句幅有变化。
-- 不要在每行歌词里硬塞 `R` 或休止符；模型自己安排音与音之间的呼吸，句间静音入库后由编译器自动补休止。
+必填：`title`（画布标题）、`lines`（中文汉字数组，1–64 行，每行去标点 1–127 字；标点服务端自动清洗）。
+可选：`intent`（**只能含下列 6 个字段，多传 422**）、`seed`（0–4294967295 整数；**省略时每次自动随机非 0 种子**，返回值与回执 hint 里会给出实际 seed，想复现或保歌词对比某版时显式传回该 seed）、`range`（替换画布行范围，省略则追加）、`melody`（旋律服务 ID，一般省略）。
 
-### intent 各参数：按段落目的选值
-
-| 字段 | 取值 | 怎么按段落目的填 |
+| intent 字段 | 取值 | 怎么按段落目的选 |
 |---|---|---|
-| `section` | `verse` / `chorus` / `insertion` / `bridge` / `outro`（缺省 `verse`） | 乐段类型标签。**只是条件标签，模型对标签响应有限**，不能只靠它区分主副歌。没有 pre-chorus 标签：预副歌可用 `bridge` 或 `verse` 并逐步提高音域/情绪推进。 |
-| `mood` | `neutral` / `negative` / `positive`（缺省 `neutral`） | 主歌叙事、铺陈常用 `neutral`（冷叙事）或 `negative`（忧郁）；明朗副歌常用 `positive`；苦情爆发副歌可用 `negative` 配更高音域；尾段收束用 `neutral`/`negative`。 |
-| `vocalRange` | `[最低 MIDI, 最高 MIDI]`，35 ≤ 最低 < 最高 ≤ 94 | 音区是拉开主副歌最有效的旋钮之一。参考音名：A3=57、C4=60、E4=64、G4=67、A4=69、C5=72、E5=76、G5=79。主歌叙事用中低音区如 `[57,72]`（A3–C5）；副歌高潮比主歌整体上移 3–5 半音，如 `[64,79]`（E4–G5）或 `[62,76]`；桥段可短暂换另一片音区制造反差。省略则用模型默认。 |
-| `creativity` | 0–1 数字 | 创意度（映射采样 temperature/top_p），越高越敢跳出常规进行。求稳、抓耳主歌 0.2–0.35；副歌或想要独特走向 0.3–0.5；桥段求意外可到 0.4–0.6；尾段求收稳 0.1–0.25。太散就调低、太平就调高并换 `seed`。 |
-| `key` | 调性名字符串，如 `"C"`、`"Am"`、`"G"`、`"F#m"`（缺省 `"C"`） | 只收名字字符串，不收数字 ID。明亮选大调、忧郁选小调。同一首歌各段统一调性；不要靠给每段换调来制造高潮。 |
-| `tempo` | 30–300 数字（缺省 90） | **只写入输出乐谱的速度标记，不改变模型生成的节奏型**！明快 110–130、叙事流行 90–110、抒情 70–90。整曲各段请填一致的 `tempo`。 |
+| `section` | `verse`/`chorus`/`insertion`/`bridge`/`outro`（缺省 `verse`） | 乐段类型弱标签，**模型响应有限**，不能只靠它分主副歌；没有 pre-chorus 标签，预副歌用 `bridge` 或 `verse` 配渐升音域。 |
+| `mood` | `neutral`/`negative`/`positive`（缺省 `neutral`） | 主歌铺陈 `neutral` 或 `negative`；明朗副歌 `positive`；苦情爆发副歌 `negative` 配更高音域；尾段收束 `neutral`/`negative`。 |
+| `vocalRange` | `[低,高]` MIDI，`35 ≤ 低 < 高 ≤ 94` | 拉开主副歌最有效的旋钮。音名参考：A3=57、C4=60、E4=64、G4=67、A4=69、C5=72、E5=76、G5=79。主歌如 `[57,72]`（A3–C5）；副歌整体上移 3–5 半音如 `[62,77]` 或 `[64,79]`。 |
+| `creativity` | 0–1 | 映射采样温度/top_p。求稳抓耳 0.2–0.35；副歌或求新意 0.3–0.5；**并非越高越抓耳**，太散太碎就调低并换 seed。 |
+| `key` | 调名字符串 `"C"`、`"Am"`、`"F#m"`（缺省 `"C"`） | 明亮选大调、忧郁选小调。同一首歌各段统一 `key`，不靠给每段换调制造高潮。 |
+| `tempo` | 30–300（缺省 90） | **只写速度标记，不改变模型生成的节奏型**！各段填一致的 `tempo`；画布整体 BPM 可用 `svs_canvas` `edit` 的 `bpm` 改。 |
 
-### 常用段落搭配示例
+搭配示例（JSON 可直接作 `intent`）：
+- 主歌：`{"section":"verse","mood":"neutral","key":"Am","tempo":92,"vocalRange":[57,72],"creativity":0.3}`
+- 副歌：`{"section":"chorus","mood":"positive","key":"Am","tempo":92,"vocalRange":[64,79],"creativity":0.4}`
+- 桥段/预副歌：`{"section":"bridge","mood":"negative","key":"Am","tempo":92,"vocalRange":[60,76],"creativity":0.45}`
 
-- 主歌（verse）：`intent: { "section": "verse", "mood": "neutral", "key": "Am", "tempo": 92, "vocalRange": [57, 72], "creativity": 0.3 }`
-- 副歌（chorus）：`intent: { "section": "chorus", "mood": "positive", "key": "Am", "tempo": 92, "vocalRange": [64, 79], "creativity": 0.4 }`
-- 桥段/预副歌推进（bridge）：`intent: { "section": "bridge", "mood": "negative", "key": "Am", "tempo": 92, "vocalRange": [60, 76], "creativity": 0.45 }`
+## 常见错误（避免踩）
 
-## 生成后的检查与微调（保留逐音微调能力）
-
-### 看懂结果与拖音（一字多音）
-
-- `svs_melody` 返回 `songId`、`lineNotes`（每行音符数）和 `hint`。
-- 模型可能给一个汉字配多个音符（拖音）。入库后**组内第一个音符带汉字，后续拖音音符歌词为 `-`**；所以一行歌词字数可能少于音符数，`song brief` 会显示如 `云-洲 (5 notes)`。
-- 用 `svs notes show <songId> [--lines 2] --full` 看逐音的 `pitch`、`start`、`dur`、歌词与 `rest`（句内静音秒数）。
-
-### 微调手段（生成的是变体 variantId，原曲不变）
-
-用 `svs` 工具 `edit <songId> --name <变体名>`（`input` 或 `--ops` 传 ops JSON 数组），按顺序执行：
-
-- **重写一行/一段的音高、时值、休止（`setNotes`）**：`{"kind":"setNotes","range":"p2","notes":"C4:0.5 D4:0.5 E4:1 R:0.5 G4:1.5"}`。
-  - `range` 是 1-based 行范围（`p2`、`p1..p3`、`all`）；`notes` 是 `音高:拍数` token（`C4`、`F#4`、`Bb3` 或 MIDI 数字），`R:拍数` 表示休止（`R` 不写 `SP`/`AP`，也不产音符）。
-  - 替换后音符数与原来相同时**逐位保留原歌词**；新增音符自动填默认“呐”，之后用 `lyrics update` 改词。后续行自动平移防止重叠。
-- **整段移调（`transpose`）**：`{"kind":"transpose","range":"p2..p3","semitones":-2}`（负降正升半音），适合副歌偏高时整体下移。
-- **删行（`drop`）**：`{"kind":"drop","range":"p4"}`；**换音节（`setLyrics`）**：`{"kind":"setLyrics","range":"p1","text":"wan feng..."}` 或汉字串，数量须等于该范围音符数。
-- **原地改词（不产生变体）**：`lyrics update <songId>`，`input` 传 `"# START_UPDATE 2\n字 - 词 ...\n# END_UPDATE\n"`，每行 token 数须等于该行音符数（拖音续音符位置写 `-` 并用空格分开最稳）。
-
-### 用 svs_sing 试唱
-
-1. 先 `"svs song brief <songId>"`（读变体用命令 `"song brief <songId> --variant v1"`）确认每行音符数与 range。
-2. 调 `svs_sing`：`songId`、`lines: [{ line, syllables }]`（可选 `range` 如 `"p2..p3"`、`variantId`、`breatheAfter`）。
-3. `syllables` **每个音符一个 token**（数量 = 该行音符数）：
-   - 普通汉字音符写**无声调拼音**（多音字按语境选读音；写汉字会被拒）。
-   - **拖音续音符（歌词为 `-`）在对应位置写 `-`**，DCsynth 会把它并入前一个音节的时长预算、不重复发声母韵母。例如“云”唱两音、“洲”唱一音时写 `yun - zhou`。
-   - 句间静音已自动处理；换气写进 `breatheAfter`（只能取 `song brief` 末行 `breathe` 列出的音符号），或在个别音符上用 `SP`/`AP`（会占该音符渲染）。
-   - `language` 省略即用歌曲默认语言（`zh`）。
-
-## 兜底：手写整份谱面 `svs compose`
-
-只在用户给了明确谱面、必须精确拼接多段成一首曲目，或自动旋律完全不合要求时再用 `svs` 的 `compose`（`input` 传 JSON）：
-`{"title","bpm","meter?","language"?,"intro"?,"lines":[{"notes":"C4:1 D4:0.5 R:0.5 E4:1","lyrics":"晚 风 吹 起","language"?,"annotation"?}]}`。
-- `notes` token 为 `音高:拍数`（拍数省略=1，可写分数如 `1/2`）或 `R:拍数`；音符连续排布，行界即分行；第 1 行不能以 `R` 开头、最后一行不能以 `R` 结尾。
-- `lyrics` 音节数必须等于该行音符数（`zh` 按汉字逐字拆，非 `zh` 按空格拆，省略时填默认“呐”/`la`）。手写多段拼接时把各段生成的音符转成这种 token 合并成一份 `lines` 即可（`notes show --full --json` 可取精确 `start`/`dur`/`midi`）。
-
-## 常见错误
-
-- 给 `intent` 传 `meter`、`style`、`phonemes` 或未列字段 → 422；拍号固定 4/4，只传 6 个允许字段。
-- `vocalRange` 顺序写反或超出 35–94、`key` 写成数字 ID、`tempo` 超出 30–300 → 本地或 422 拒绝。
-- 以为调 `tempo` 或 `section` 就会明显改变节奏快慢/主副歌对比 → 它们影响有限，要靠歌词句长、`vocalRange`、`mood` 和 `creativity`。
-- `svs_sing` 音节数对不上音符数 → 有拖音时漏写了 `-` 续音符；先 `song brief` 或 `notes show` 核对每行音符数。
-- 在 `setNotes` 里写 `SP:1` 休止 → 写 `R:1`；`SP`/`AP` 只用于 `svs_sing` 的音节 token。
+- `intent` 传 `meter`、`style`、`phonemes` 等未列字段 → 422；拍号固定 4/4。
+- `patchNotes` 的 `changes` 位置超出该 range 音符数 → 报错；单行修改就把 `range` 写成单行 `"pN"`，位置按行内 1 数起。
+- `setText` 自己往里加 `-` 或字数写成了音符数 → 报错；只写汉字，字数对齐非 `-` 的字位数。
+- `svs` 执行 `edit` / `compose` / `lyrics update` → 被拒绝；改词改音请用画布。
+- 唱画布 `syllables` 漏写拖音 `-` 或写了汉字 → 报错；照着视图的 `词` 行逐 token 替换汉字、保留 `-` 即可。

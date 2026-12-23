@@ -104,7 +104,14 @@ function contract(tool, value) {
 }
 
 const signal = new AbortController().signal
-const run = (command, input) => byName.svs.execute(input === undefined ? { command } : { command, input }, {})
+const { runCli } = await import('../core/cli.js')
+const run = async (command, input) => {
+  const tokens = String(command).trim().split(/\s+/).filter(Boolean)
+  if (tokens[0] === 'edit' || tokens[0] === 'compose' || (tokens[0] === 'lyrics' && tokens[1] === 'update')) {
+    return (await runCli(command, input, { service }))
+  }
+  return byName.svs.execute(input === undefined ? { command } : { command, input }, {})
+}
 contract(byName.svs, await run('help'))
 contract(byName.svs, await run('caps'))
 contract(byName.svs, await run('guide'))
@@ -172,8 +179,55 @@ try {
   library.writeConfig({ providers: previousProviders })
 }
 contract(byName.svs_melody, melodyResult)
-contract(byName.svs, await run(`song brief ${melodyResult.songId}`))
-library.removeSong(melodyResult.songId)
+// Melody generation writes the session canvas, not the song library.
+assert.equal('songId' in melodyResult, false)
+assert.match(melodyResult.view, /晚 - 风/)
+assert.ok(melodyResult.writtenRange)
+// Model svs tool refuses edit/compose/lyrics update.
+await assert.rejects(() => byName.svs.execute({ command: 'edit ' + song.id }, {}), /画布/)
+await assert.rejects(() => byName.svs.execute({ command: 'compose' }, {}), /画布/)
+
+// svs_canvas contract checks across actions.
+const cs = { signal, agent: { id: 'contract-canvas' } }
+const beforeCount = library.readLibrary().songs.length
+// regenerate into contract-canvas session since previous call used default session
+const prevFetch2 = globalThis.fetch
+globalThis.fetch = async () => Response.json({
+  type: 'result',
+  melody: {
+    score: { ppq: 480, meter: '4/4', tempo: 90, key: 'C', sentences: ['晚风'], notes: [
+      { pitch: 60, startTick: 0, durationTicks: 480, bar: 0, beat: 0, sentenceIndex: 0, syllableIndex: 0 },
+      { pitch: 62, startTick: 480, durationTicks: 480, bar: 0, beat: 1, sentenceIndex: 0, syllableIndex: 0 },
+      { pitch: 64, startTick: 960, durationTicks: 480, bar: 0, beat: 2, sentenceIndex: 0, syllableIndex: 1 },
+    ] },
+    seed: 3, meta: { key: 'C' }, warnings: [],
+  },
+})
+library.writeConfig({ providers: previousProviders.map((p) => p.id === 'dcsynth' ? { ...p, baseUrl: 'https://dcsynth.example.test', token: 'contract-token' } : p) })
+try {
+  contract(byName.svs_melody, await byName.svs_melody.execute({ title: 'C Melody', lines: ['晚风'] }, cs))
+} finally {
+  globalThis.fetch = prevFetch2
+  library.writeConfig({ providers: previousProviders })
+}
+assert.equal(library.readLibrary().songs.length, beforeCount)
+contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'show' }, cs))
+contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'show', range: 'p1', detail: true }, cs))
+contract(byName.svs_canvas, await byName.svs_canvas.execute({
+  action: 'edit', ops: [{ kind: 'patchNotes', range: 'p1', changes: '1:F4' }, { kind: 'setText', range: 'p1', text: '月明' }],
+}, cs))
+contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'undo' }, cs))
+contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'load', songId: song.id, range: 'p1' }, cs))
+const csSaved = await byName.svs_canvas.execute({ action: 'save' }, cs)
+contract(byName.svs_canvas, csSaved)
+library.removeSong(csSaved.savedSongId)
+// canvas singing (mock provider) validates against svs_sing output schema
+library.writeConfig({ synthProvider: 'mock' })
+await byName.svs_canvas.execute({ action: 'clear' }, cs)
+contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'load', songId: song.id }, cs))
+const cLines = song.lines.map((l, i) => ({ line: i + 1, syllables: Array.from({ length: l.last - l.first + 1 }, () => 'la').join(' ') }))
+contract(byName.svs_sing, await byName.svs_sing.execute({ canvas: true, lines: cLines }, cs))
+contract(byName.svs_sing, await byName.svs_sing.execute({ canvas: true }, cs))
 
 // The other branches of the svs_sing union.
 for (const shape of [

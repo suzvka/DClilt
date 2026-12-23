@@ -92,7 +92,10 @@ export const builtinOperations = [
       }
       const next = notes.map((note) => ({ ...note }))
       for (let i = range.first; i <= range.last; i++) {
-        next[i] = { ...next[i], syllable: syllables[i - range.first] }
+        const syllable = syllables[i - range.first]
+        const patch = { syllable }
+        if (next[i].syllable !== syllable) patch.pinyin = ''
+        next[i] = { ...next[i], ...patch }
       }
       return next
     },
@@ -131,7 +134,10 @@ export const builtinOperations = [
           start: cursor,
           dur: round6(event.beats),
         }
-        if (source === undefined) next.syllable = defaultLyricFor(anchorLanguage || 'zh')
+        if (source === undefined) {
+          next.syllable = defaultLyricFor(anchorLanguage || 'zh')
+          next.pinyin = ''
+        }
         replacement.push(next)
         cursor = round6(cursor + event.beats)
       }
@@ -139,6 +145,57 @@ export const builtinOperations = [
       const delta = round6(cursor - (notes[last].start + notes[last].dur))
       const tail = notes.slice(last + 1).map((note) => ({ ...note, start: round6(Math.max(0, note.start + delta)) }))
       return [...notes.slice(0, first), ...replacement, ...tail]
+    },
+  },
+  {
+    kind: 'patchNotes',
+    summary: 'Change only pitches at positions within the range ("4:F4 9:G4", 1-based inside range); keeps timing, rests and melisma untouched.',
+    fields: ['range', 'changes'],
+    apply({ notes, range, op }) {
+      const text = typeof op.changes === 'string' ? op.changes.trim() : ''
+      if (text === '') throw new Error('patchNotes: "changes" must be like "4:F4 9:G4" (1-based position within range : pitch)')
+      const count = range.last - range.first + 1
+      const next = notes.map((note) => ({ ...note }))
+      const seen = new Set()
+      for (const part of text.split(/[\s,，;；]+/).filter(Boolean)) {
+        const match = /^(\d+):([^\s:]+)$/.exec(part)
+        if (match === null) throw new Error(`patchNotes: invalid item ${JSON.stringify(part)}; expected "位置:音高" like "4:F4"`)
+        const pos = Number(match[1])
+        if (!Number.isInteger(pos) || pos < 1 || pos > count) throw new Error(`patchNotes: position ${pos} is outside the range (1..${count})`)
+        if (seen.has(pos)) throw new Error(`patchNotes: position ${pos} given twice`)
+        seen.add(pos)
+        const events = parseNoteTokens(`${match[2]}:1`, 'patchNotes')
+        if (events.length !== 1 || events[0].kind !== 'note') {
+          throw new Error(`patchNotes: ${JSON.stringify(match[2])} is not a pitch (to change rests or rhythm, use setNotes on one line)`)
+        }
+        const index = range.first + pos - 1
+        const midi = events[0].midi
+        next[index] = { ...next[index], midi, pitch: pitchName(midi) }
+      }
+      return next
+    },
+  },
+  {
+    kind: 'setText',
+    summary: 'Replace the Chinese lyric of a range (characters only, no "-"); melisma continuation notes stay "-" automatically.',
+    fields: ['range', 'text'],
+    apply({ notes, range, op }) {
+      const text = typeof op.text === 'string' ? op.text.trim() : ''
+      if (text === '') throw new Error('setText: "text" must be a non-empty string of characters (without "-")')
+      if (text.includes('-')) throw new Error('setText: write only the characters without "-" — melisma positions are filled automatically')
+      const chars = splitSyllables(text)
+      const first = range.first
+      const count = range.last - range.first + 1
+      const slots = []
+      for (let i = 0; i < count; i++) if (notes[first + i].syllable !== '-') slots.push(first + i)
+      if (chars.length !== slots.length) {
+        throw new Error(`setText: range has ${slots.length} character slot(s) plus ${count - slots.length} melisma note(s) (auto-kept as "-"), but "text" has ${chars.length} character(s); give exactly ${slots.length} characters`)
+      }
+      const next = notes.map((note) => ({ ...note }))
+      slots.forEach((noteIndex, k) => {
+        next[noteIndex] = { ...next[noteIndex], syllable: chars[k], pinyin: '' }
+      })
+      return next
     },
   },
 ]

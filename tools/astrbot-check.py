@@ -262,7 +262,8 @@ async def check(folder, port):
     assert set(tools) == {'svs', 'svs_sing'}, tools
     assert 'jobId' not in sing.parameters['properties']
     assert 'lines' in sing.parameters['properties'], sing.parameters
-    assert sing.parameters['required'] == ['songId', 'lines']
+    assert sing.parameters['required'] == []
+    assert 'canvas' in sing.parameters['properties']
     assert sing.execution_timeout == 60 and svs_cli.execution_timeout == 60
     assert song in await svs_cli.call(ctx, command='song list')
     assert 'sing: range' in await svs_cli.call(ctx, command=f'song brief {song}')
@@ -406,27 +407,16 @@ async def check(folder, port):
     # allow_writes unlocks the library's write verbs through svs.
     write_tools = {}
     writer = load(folder)(host(write_tools), {'data_dir': str(home), 'allow_writes': True, 'wait_ms': 5000})
-    assert set(write_tools) == {'svs', 'svs_melody', 'svs_sing'}, write_tools
-    edit = json.loads(await write_tools['svs'].call(
-        ctx, command=f'edit {song} --name high --json',
-        input=json.dumps([{'kind': 'transpose', 'range': 'p1', 'semitones': 1}])))
-    assert edit['variantId'] == 'v1', edit
-    composed = json.loads(await write_tools['svs'].call(
-        ctx, command='compose --json',
-        input=json.dumps({'title': '写谱测试', 'lines': [{'notes': 'C4:1 D4:1', 'lyrics': '啦 啦'}]})))
-    assert composed['created'] is True and composed['songId'].startswith('sq_'), composed
-    await write_tools['svs'].call(ctx, command=f"song delete {composed['songId']} --yes")
-    composed_en = json.loads(await write_tools['svs'].call(
-        ctx, command='compose --json',
-        input=json.dumps({'title': 'English Compose', 'language': 'en', 'lines': [
-            {'notes': 'C4:1 D4:1', 'lyrics': 'hel lo'},
-            {'notes': 'E4:1 F4:1', 'lyrics': '晚 风', 'language': 'zh'},
-        ]})))
-    assert composed_en['created'] is True and composed_en['notes'] == 4, composed_en
-    await write_tools['svs'].call(ctx, command=f"song delete {composed_en['songId']} --yes")
+    assert set(write_tools) == {'svs', 'svs_melody', 'svs_sing', 'svs_canvas'}, write_tools
+    # Legacy edit / compose / lyrics update on the model svs tool redirect to the canvas.
+    await fails(write_tools['svs'].call(ctx, command=f'edit {song} --name high --json',
+        input=json.dumps([{'kind': 'transpose', 'range': 'p1', 'semitones': 1}])), '画布')
+    await fails(write_tools['svs'].call(ctx, command='compose --json',
+        input=json.dumps({'title': '写谱测试', 'lines': [{'notes': 'C4:1 D4:1', 'lyrics': '啦 啦'}]})), '画布')
+    await fails(write_tools['svs'].call(ctx, command=f'lyrics update {song}', input='# START_UPDATE 1\n啦\n# END_UPDATE'), '画布')
 
-    # svs_melody bridges through the catalog schema to DCsynth /v1/melody/generate.
-    assert 'svs_melody' not in tools, 'read-only AstrBot instance must not register svs_melody'
+    # svs_melody writes into the session canvas via subprocess; library is untouched.
+    assert 'svs_melody' not in tools and 'svs_canvas' not in tools, 'read-only AstrBot instance must not register canvas write tools'
     melody_tool = write_tools['svs_melody']
     assert melody_tool.execution_timeout >= 120 and 'lines' in melody_tool.parameters['properties']
     config_path = home / 'config.json'
@@ -437,20 +427,41 @@ async def check(folder, port):
         cfg['providers'][0]['token'] = 'melody-bridge-token'
         config_path.write_text(json.dumps(cfg), encoding='utf-8')
         await fails(melody_tool.call(ctx, title='坏参数', lines=['晚风'], intent={'meter': '3/4'}), '不支持的字段')
+        listed_before = await write_tools['svs'].call(ctx, command='song list --json')
+        count_before = len(json.loads(listed_before)['songs'] if 'songs' in json.loads(listed_before) else json.loads(listed_before))
         raw_melody = await melody_tool.call(
             ctx, title='桥接旋律段', lines=['晚风轻轻吹', '月亮慢慢睡'],
             intent={'section': 'verse', 'mood': 'positive', 'tempo': 92, 'key': 'C'}, seed=11)
-        melody_out = json.loads(raw_melody)
-        assert melody_out['created'] is True and melody_out['notes'] == 7, melody_out
-        assert melody_out['lineNotes'] == [4, 3] and melody_out['seed'] == 11, melody_out
-        notes_json = json.loads(await write_tools['svs'].call(
-            ctx, command=f"notes show {melody_out['songId']} --lines 1 --json"))
-        assert notes_json['lines'][0]['notes'][1]['syllable'] == '-', notes_json
-        tweaked = json.loads(await write_tools['svs'].call(
-            ctx, command=f"edit {melody_out['songId']} --name low --json",
-            input=json.dumps([{'kind': 'setNotes', 'range': 'p1', 'notes': 'E4:1 F#4:1 G4:2 A4:1'}])))
-        assert tweaked['variantId'] == 'v1', tweaked
-        await write_tools['svs'].call(ctx, command=f"song delete {melody_out['songId']} --yes")
+        assert '词: 晚 - 风 轻' in raw_melody and '词: 月 亮 慢' in raw_melody, raw_melody
+        listed_after = await write_tools['svs'].call(ctx, command='song list --json')
+        count_after = len(json.loads(listed_after)['songs'] if 'songs' in json.loads(listed_after) else json.loads(listed_after))
+        assert count_after == count_before, 'svs_melody must not add library songs'
+
+        # Canvas edit (setText auto melisma) and undo through the bridge.
+        edited_view = await write_tools['svs_canvas'].call(
+            ctx, action='edit', ops=[{'kind': 'setText', 'range': 'p1', 'text': '夜雨声'}])
+        assert '夜 - 雨 声' in edited_view, edited_view
+        undone_view = await write_tools['svs_canvas'].call(ctx, action='undo')
+        assert '晚 - 风 轻' in undone_view, undone_view
+
+        # Another AstrBot session (different unified_msg_origin) has its own isolated canvas.
+        ctx_other = SimpleNamespace(context=SimpleNamespace(
+            event=SimpleNamespace(unified_msg_origin='test:group:99', role='member'), send_to_user=True))
+        other_view = await write_tools['svs_canvas'].call(ctx_other, action='show')
+        assert '画布当前为空' in other_view, other_view
+
+        # Canvas singing through AstrBot _submit_sing passes --session and caches pinyin.
+        sung1 = await write_tools['svs_sing'].call(
+            ctx, canvas=True, lines=[{'line': 1, 'syllables': 'wan - feng qing'}, {'line': 2, 'syllables': 'yue liang man'}])
+        assert 'jobId' in sung1, sung1
+        sung2 = await write_tools['svs_sing'].call(ctx, canvas=True)
+        assert 'jobId' in sung2, sung2
+
+        # Saving the canvas explicitly creates a library song we then clean up.
+        saved_view = await write_tools['svs_canvas'].call(ctx, action='save')
+        assert 'songId: sq_' in saved_view, saved_view
+        m_saved = re.search(r'songId: (sq_[a-z0-9]+)', saved_view).group(1)
+        await write_tools['svs'].call(ctx, command=f"song delete {m_saved} --yes")
     finally:
         config_path.write_bytes(saved_config)
     skill_dir = home / 'fixture-skill'
@@ -664,7 +675,7 @@ async def main():
         allowed = {'string', 'text', 'int', 'float', 'bool', 'list', 'file', 'object', 'template_list', 'dict'}
         assert all(item['type'] in allowed and item.get('description') for item in schema.values()), schema
         catalog = json.loads(archive.read('catalog.json'))
-        assert [tool['name'] for tool in catalog] == ['svs', 'svs_sing', 'svs_melody'], catalog
+        assert [tool['name'] for tool in catalog] == ['svs', 'svs_sing', 'svs_melody', 'svs_canvas'], catalog
         assert all({'name', 'description', 'parameters'} <= set(tool) for tool in catalog)
         panel = archive.read('views/library/svs-panel.js').decode('utf-8')
         assert "customElements.define('svs-panel'" in panel

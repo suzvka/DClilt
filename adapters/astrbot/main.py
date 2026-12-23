@@ -232,6 +232,13 @@ def _sung_receipt(data, lines):
     return '，'.join(facts)
 
 
+def _session_of(agent):
+    """Host-level session id for canvas isolation (AstrBot unified_msg_origin)."""
+    event = getattr(agent, 'event', None) if agent is not None else None
+    umo = getattr(event, 'unified_msg_origin', None) if event is not None else None
+    return str(umo) if umo else None
+
+
 @dataclass
 class SvsTool(FunctionTool[AstrAgentContext]):
     plugin: Any = None
@@ -274,22 +281,19 @@ class SingingPlugin(Star):
         tools = []
         for spec in specs:
             name = spec['name']
-            # Composing a section writes a new song into the library, so like the
-            # other write verbs it is only offered when allow_writes is enabled.
-            if name == 'svs_melody' and not self.writes:
+            # Melody generation and canvas edits write into the session's canvas
+            # scratch files, so like the other write verbs they need allow_writes.
+            if name in ('svs_melody', 'svs_canvas') and not self.writes:
                 continue
             if name == 'svs_sing':
-                spec['parameters']['required'] = ['songId', 'lines']
-                spec['parameters']['properties']['songId']['description'] = '歌曲 id 或歌名（精确或不歧义的前缀）'
+                spec['parameters']['required'] = []
                 spec['description'] = (
-                    '异步提交演唱任务，按行提交歌词：lines 为每行一项 {"line": 2, "syllables": "wan feng chuan guo"}，'
-                    '每行一个音符一个发音音节，数量必须与该行音符数一致；language 可选（歌词语言短码，如 zh、en），省略时用歌曲默认语言（song brief 会列出），'
-                    'lines[].language 可逐行覆盖以混唱；须为所选声库支持的演唱语言：'
-                    'zh 写无声调拼音（汉字被拒），en 写英文音节（一音符一音节、多音节词拆开填写，如 "hel lo"），其他语言同理；'
-                    '休止写 SP、呼吸写 AP。'
-                    '行号、每行音符数与 range 取自 svs 的 "song brief <id 或歌名>"；不传 range 时按 lines 覆盖的行推断。'
-                    '可选 breatheAfter 只取 brief 末行 breathe 列出的音符号（行末静音要先让 0.3 秒给下一句，不可用的位置会被拒绝）。'
-                    '校验通过后立即返回已提交与 jobId（即缓存索引），后台合成完成后会自动唤醒你，届时请调用 svs（command="audio <jobId>"，可选 --mode voice 或 --mode file）决定发送语音或音频文件；请勿轮询或重复提交。'
+                    '异步提交演唱任务（曲库歌曲或当前会话画布二选一）：唱曲库歌曲传 songId，且 lines 给 range 内每行一项 {"line": 2, "syllables": "wan feng chuan guo"}；'
+                    '唱创作中的画布传 canvas: true（不传 songId），lines 只需给改过或还没拼音缓存的行，其余行自动复用画布缓存的上次拼音。'
+                    'zh 写无声调拼音（汉字被拒，多音字由你判断），en 写英文音节；拖音续音符位置写 "-"；SP 休止、AP 呼吸。'
+                    '曲库歌的行号、音符数与 range 取自 svs 的 "song brief <id>"；画布取自 svs_canvas 的视图（「音」行与「词」行逐位对齐）。'
+                    '可选 breatheAfter 只取 brief / 画布视图里列出的可用气口音符号。'
+                    '校验通过后立即返回 jobId，后台完成后会自动唤醒你，届时调用 svs（command="audio <jobId>"，可选 --mode voice 或 --mode file）发送音频；请勿轮询。'
                 )
             elif name == 'svs' and not self.writes:
                 spec['description'] = (
@@ -299,6 +303,8 @@ class SingingPlugin(Star):
                 )
             if name == 'svs_melody':
                 timeout = max(120, self.wait / 1000 + 15)
+            elif name == 'svs_canvas':
+                timeout = 60
             else:
                 timeout = 60 if (name != 'svs_sing' or wake_main_agent is not None) else self.wait / 1000 + 15
             tools.append(SvsTool(name=name, description=spec['description'],
@@ -338,10 +344,12 @@ class SingingPlugin(Star):
             return fallback
         return max(low, min(number, high))
 
-    async def run(self, name, args):
+    async def run(self, name, args, session=None):
         if self.closed:
             raise RuntimeError('插件已关闭')
         cmd = [self.node, str(CLI), '--data-dir', str(self.home), 'tool', name]
+        if session:
+            cmd += ['--session', str(session)]
         if name in ('svs_sing', 'svs_melody'):
             cmd += ['--wait', str(self.wait)]
         elif not self.writes:
@@ -661,11 +669,13 @@ class SingingPlugin(Star):
             proc.kill()
             await proc.wait()
 
-    async def _spawn_sing(self, args):
+    async def _spawn_sing(self, args, session=None):
         """Start one async-streaming `svs_sing` Node process and read its submit line."""
         if self.closed:
             raise RuntimeError('插件已关闭')
         cmd = [self.node, str(CLI), '--data-dir', str(self.home), 'tool', 'svs_sing', '--async', '--wait', str(self.wait)]
+        if session:
+            cmd += ['--session', str(session)]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.PIPE,
@@ -778,7 +788,7 @@ class SingingPlugin(Star):
     async def _submit_sing(self, args, agent):
         if not getattr(agent, 'send_to_user', True):
             raise RuntimeError('当前会话禁止发送音频。')
-        proc, first = await self._spawn_sing(args)
+        proc, first = await self._spawn_sing(args, session=_session_of(agent))
         status = first.get('status')
         job_id = first.get('jobId')
         title = first.get('title') or '这首歌'
@@ -928,9 +938,13 @@ class SingingPlugin(Star):
                 data = await self.run(name, args)
             else:
                 async with self.lock:
-                    data = await self.run(name, args)
+                    data = await self.run(name, args, session=_session_of(agent))
             if 'output' in data:
                 return data['output']
+            if name in ('svs_melody', 'svs_canvas') and isinstance(data.get('view'), str):
+                warn = f"\n注意：{data['warning']}" if data.get('warning') else ''
+                hint = f"\n{data['hint']}" if data.get('hint') else ''
+                return data['view'] + warn + hint
             return json.dumps(data, ensure_ascii=False)
         except asyncio.TimeoutError as exc:
             raise RuntimeError('合成等待超时。') from exc

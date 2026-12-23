@@ -3,16 +3,16 @@
  *
  * The model writes one continuous 4/4 section from Chinese lyric lines plus a
  * section intent (`section`, `mood`, `key`, `tempo`, `vocalRange`, `creativity`),
- * then `seed` picks among candidate realizations. The returned canonical score
- * is stored as an ordinary library song — one DClilt line per lyric sentence
- * that produced notes, implicit silence for gaps, and `groupId` + `'-'` for
- * melisma continuation notes — so `song brief`, `lyrics update`, `svs edit` and
- * `svs_sing` all work on it unchanged.
+ * then `seed` picks among candidate realizations (omitted `seed` draws a fresh
+ * non-zero seed; pass the returned `seed` back explicitly to reproduce a take).
+ * The returned score is placed onto the session canvas — a draft workspace that
+ * never touches the song library until `svs_canvas` save — with `groupId` + `'-'`
+ * for melisma continuation notes.
  *
  * @module svs/core/melody
  */
 
-import { createHash } from 'node:crypto'
+import { createHash, randomInt } from 'node:crypto'
 import { DOC_TICKS_PER_BEAT, hydrateSong, scoreDurationSeconds } from './document.js'
 import { MAX_TITLE, readConfig } from './library.js'
 import { PIPELINE_VERSION } from './score.js'
@@ -115,6 +115,10 @@ export function prepareMelodyInput(args) {
       throw new Error(`seed 必须是 0–${MAX_SEED} 的整数（收到 ${JSON.stringify(input.seed)}）。`)
     }
     seed = input.seed
+  } else {
+    // Omitted seed draws a fresh non-zero seed: fixed default 0 plus uniform line
+    // lengths repeatedly made the model produce the exact same melody per line.
+    seed = randomInt(1, MAX_SEED + 1)
   }
 
   let melodyId
@@ -239,35 +243,6 @@ export function buildMelodySong({ title, request, result }) {
     variants: [],
   })
   return { record, warnings, info }
-}
-
-/**
- * The tool-shaped summary of a stored (or already present) melody song.
- *
- * @param {{ record: object, warnings: string[], info: { key: string, section: string, mood: string, seed: number } }} built
- * @param {boolean} created
- */
-export function melodySummary(built, created) {
-  const { record, warnings, info } = built
-  const lines = record.lines.map((line) => line.last - line.first + 1)
-  const sung = record.lines.map((line, index) => `${index + 1}:${lines[index]}音符/${line.lyric.replace(/-/g, '')}`).join('，')
-  return {
-    songId: record.id,
-    title: record.title,
-    key: info.key,
-    bpm: record.score.tempo,
-    meter: `${record.meter[0]}/${record.meter[1]}`,
-    section: info.section,
-    mood: info.mood,
-    lines: record.lines.length,
-    notes: record.score.notes.length,
-    durationSec: record.durationSec,
-    seed: info.seed,
-    created,
-    lineNotes: lines,
-    ...(warnings.length === 0 ? {} : { warning: warnings.join(' ') }),
-    hint: `已写入曲库。各行明细：${sung}。演唱前先 "svs song brief ${record.id}"；拖音续音符（歌词为 -）在 svs_sing 的 syllables 对应位置写 "-"；个别音微调可用 "svs notes show ${record.id} --full" 查看后，用 "svs edit ${record.id}"（setNotes/transpose 等 ops）生成变体，再带 variantId 演唱。`,
-  }
 }
 
 /** @param {unknown} warnings Raw `melody.warnings` entries from DCsynth. */

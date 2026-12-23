@@ -9,7 +9,7 @@
  * | Seam | Direction | Built in | Extend when |
  * |---|---|---|---|
  * | {@link ScoreImporter} | bytes → candidates → notes | Standard MIDI File | adding MusicXML, USTX, SVP, or a project-file reader |
- * | {@link EditOperation} | notes → notes | transpose / shift / drop / setLyrics / setNotes | adding quantize, legato, pitch-curve, harmony |
+ * | {@link EditOperation} | notes → notes | transpose / shift / drop / setLyrics / setNotes / patchNotes / setText | adding quantize, legato, pitch-curve, harmony |
  * | {@link SynthProvider} | notes → audio | reference HTTP + mock | wiring a real singing service protocol |
  *
  * None of the three is imported by the others, and the core (storage, phrase

@@ -15,7 +15,7 @@ PLUGIN = ROOT / 'adapters' / 'astrbot'
 OUT = ROOT / 'astrbot_plugin_dclilt.zip'
 FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 PLUGIN_FILES = ['main.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'logo.png']
-TOOL_NAMES = {'svs', 'svs_sing', 'svs_melody'}
+TOOL_NAMES = {'svs', 'svs_sing', 'svs_melody', 'svs_canvas'}
 
 # Runtime dependencies of the shared core. The AstrBot ZIP is extracted
 # straight into the plugin directory without npm, so the packages the core

@@ -39,7 +39,7 @@ async function execute(svs, [verb, ...args]) {
   if (verb === 'config') return config(args.filter(x => x !== '--json'))
   const { values: opt, positionals: [id, ...extra] } = parseArgs({ args, allowPositionals: true, options: {
     'read-only': { type: 'boolean' }, json: { type: 'boolean' }, async: { type: 'boolean' },
-    ...Object.fromEntries('range variant wait args syllables language job-id'.split(' ').map(k => [k, { type: 'string' }]))
+    ...Object.fromEntries('range variant wait args syllables language job-id session'.split(' ').map(k => [k, { type: 'string' }]))
   } })
   if (!id || extra.length) throw Error('Expected one song id or tool name')
   const tool = verb === 'tool' ? id : 'svs_' + verb
@@ -58,7 +58,7 @@ async function execute(svs, [verb, ...args]) {
   const wait = Number(opt.wait ?? readConfig().timeoutMs)
   if (!Number.isSafeInteger(wait) || wait < 1 || wait > 2147483647) throw Error('Invalid --wait milliseconds')
   const signal = AbortSignal.timeout(wait)
-  const ctx = { signal, ...(opt['job-id'] ? { jobId: opt['job-id'] } : {}) }
+  const ctx = { signal, ...(opt.session ? { session: opt.session } : {}), ...(opt['job-id'] ? { jobId: opt['job-id'] } : {}) }
   let result = await svs.invoke(tool, input, ctx)
   if (tool === 'svs_sing' && opt.async) {
     process.stdout.write(JSON.stringify(result) + '\n')
