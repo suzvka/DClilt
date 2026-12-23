@@ -1,5 +1,7 @@
 # DClilt
 
+[![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/suzvka/dclilt)
+
 DClilt 是一款为 AI Bot 框架打造的通用唱歌插件。你可以在聊天里给出一个主题，让 AI 写歌唱给你听，也可以带上自己的乐谱，换上新词，试听不同版本。歌曲存进曲库后，下次直接报歌名就能点唱。
 > 已支持：
 - AstrBot
