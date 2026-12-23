@@ -1,10 +1,11 @@
 /**
- * Minimal Standard MIDI File reader (zero dependencies).
+ * Minimal Standard MIDI File reader and writer (zero dependencies).
  *
  * Reads format 0/1/2 files into flat, tick-based facts: per (track, channel)
  * note lists, the tempo map, meter changes, track names, GM program changes and
  * lyric/text meta events. Everything is objective measurement — this module
- * never guesses which track "is" the melody.
+ * never guesses which track "is" the melody. The writer is the counterpart:
+ * tick-based notes in, one format-0 file out.
  *
  * @module svs/core/midi
  */
@@ -353,4 +354,104 @@ export function pitchNumber(name) {
   if (base < 0) return undefined
   const accidental = match[2] === '#' ? 1 : match[2] === 'b' ? -1 : 0
   return (Number(match[3]) + 1) * 12 + base + accidental
+}
+
+/**
+ * Write a Standard MIDI File (format 0, one track) from tick-based notes.
+ *
+ * The output is the counterpart of {@link parseMidi}: a track name, a tick-0
+ * tempo, a 4/4 meter, one melodic channel, and each note's lyric written as a
+ * lyric meta event on the same track right before its note-on, so a reader that
+ * attaches lyric events per track (including DClilt's own importer) recovers
+ * the syllables. At the same tick note-offs sort before lyric events and
+ * note-ons, so back-to-back notes of one pitch never steal each other's end.
+ *
+ * @param {{
+ *   title?: string,
+ *   tempo?: number,
+ *   ppq?: number,
+ *   channel?: number,
+ *   program?: number,
+ *   velocity?: number,
+ *   notes?: { midi: number, start: number, length: number, lyric?: string }[],
+ * }} [input] Notes use ticks in the file's own PPQ; `length` is tick duration.
+ * @returns {Uint8Array} File bytes.
+ */
+export function writeMidi({ title = '', tempo = 120, ppq = 480, channel = 0, program = 0, velocity = 96, notes = [] } = {}) {
+  const division = clampInt(ppq, 1, 0x7fff)
+  const usPerQuarter = clampInt(Math.round(60_000_000 / positiveNumber(tempo, 120)), 1, 0xffffff)
+  const ch = clampInt(channel, 0, 15)
+  const programNumber = clampInt(program, 0, 127)
+  const noteVelocity = clampInt(velocity, 1, 127)
+
+  /** @type {{ tick: number, order: number, bytes: number[] }[]} */
+  const events = [
+    { tick: 0, order: 0, bytes: metaEvent(0x51, [usPerQuarter >> 16 & 0xff, usPerQuarter >> 8 & 0xff, usPerQuarter & 0xff]) },
+    { tick: 0, order: 0, bytes: metaEvent(0x58, [4, 2, 24, 8]) },
+    { tick: 0, order: 0, bytes: [0xc0 | ch, programNumber] },
+  ]
+  if (String(title).trim() !== '') events.unshift({ tick: 0, order: 0, bytes: metaEvent(0x03, utf8(String(title).trim())) })
+  for (const note of notes) {
+    const pitch = clampInt(note?.midi, 0, 127)
+    const start = Math.max(0, Math.round(Number(note?.start) || 0))
+    const end = Math.max(start + 1, Math.round(start + (Number(note?.length) || 0)))
+    const text = typeof note?.lyric === 'string' ? note.lyric.trim() : ''
+    if (text !== '') events.push({ tick: start, order: 1, bytes: metaEvent(0x05, utf8(text)) })
+    events.push({ tick: start, order: 2, bytes: [0x90 | ch, pitch, noteVelocity] })
+    events.push({ tick: end, order: 0, bytes: [0x80 | ch, pitch, 0] })
+  }
+  events.sort((a, b) => a.tick - b.tick || a.order - b.order)
+
+  const body = []
+  let cursor = 0
+  for (const event of events) {
+    body.push(...vlqBytes(event.tick - cursor), ...event.bytes)
+    cursor = event.tick
+  }
+  body.push(0x00, 0xff, 0x2f, 0x00)
+
+  return Uint8Array.from([
+    ...utf8('MThd'), 0, 0, 0, 6,
+    0, 0, // format 0 (single track)
+    0, 1, // one track
+    division >> 8 & 0xff, division & 0xff,
+    ...utf8('MTrk'),
+    body.length >>> 24 & 0xff, body.length >>> 16 & 0xff, body.length >>> 8 & 0xff, body.length & 0xff,
+    ...body,
+  ])
+}
+
+/** @param {number} value @param {number} min @param {number} max @returns {number} */
+function clampInt(value, min, max) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return min
+  return Math.min(max, Math.max(min, Math.round(number)))
+}
+
+/** @param {unknown} value @param {number} fallback @returns {number} */
+function positiveNumber(value, fallback) {
+  const number = Number(value)
+  return Number.isFinite(number) && number > 0 ? number : fallback
+}
+
+/** @param {string} text @returns {number[]} UTF-8 bytes. */
+function utf8(text) {
+  return [...new TextEncoder().encode(text)]
+}
+
+/** @param {number} type @param {number[]} payload @returns {number[]} */
+function metaEvent(type, payload) {
+  return [0xff, type, ...vlqBytes(payload.length), ...payload]
+}
+
+/** @param {number} value @returns {number[]} Variable-length quantity bytes. */
+function vlqBytes(value) {
+  let rest = Math.max(0, Math.trunc(value))
+  const out = [rest & 0x7f]
+  rest = Math.floor(rest / 128)
+  while (rest > 0) {
+    out.unshift((rest & 0x7f) | 0x80)
+    rest = Math.floor(rest / 128)
+  }
+  return out
 }

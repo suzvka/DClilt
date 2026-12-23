@@ -334,6 +334,29 @@ try {
     assert.equal(song.score.notes[8].lyric, '呐')
   })
 
+  console.log('\nmidi exporter')
+  const { midiFileName, songMidi } = await import('../core/export/midi-exporter.js')
+  await check('exports a song as a MIDI file its importer reads back', () => {
+    const bytes = songMidi(song)
+    assert.equal(Buffer.from(bytes.subarray(0, 4)).toString('latin1'), 'MThd')
+    const { imported: reopened } = service.import(bytes, { name: 'export.mid' })
+    assert.equal(reopened.meta.bpm, 120)
+    assert.equal(reopened.candidates.length, 1)
+    const candidate = reopened.candidates[0]
+    assert.equal(candidate.notes, 12)
+    assert.equal(candidate.lyrics, 12)
+    assert.equal(candidate.name, 'Test Song')
+    const { notes } = reopened.materialize(candidate.id)
+    assert.deepEqual(notes.map((note) => note.pitch), song.notes.map((note) => note.pitch))
+    assert.deepEqual(notes.map((note) => note.start), song.notes.map((note) => note.start))
+    assert.deepEqual(notes.map((note) => note.dur), song.notes.map((note) => note.dur))
+    assert.deepEqual(notes.map((note) => note.syllable), song.notes.map((note) => note.syllable))
+  })
+  await check('names an exported file safely from the title', () => {
+    assert.equal(midiFileName('晚风 / 星辰'), '晚风 星辰.mid')
+    assert.equal(midiFileName('  '), 'song.mid')
+  })
+
   console.log('\nline model')
   await check('buildLines splits at explicit breaks', () => {
     const built = score.buildLines(song.notes, [4, 8])

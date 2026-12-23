@@ -167,6 +167,10 @@ const transport = {
     calls.push({ name: 'deleteSong', args: id })
     return { removed: id === song.id }
   },
+  async exportSong(id) {
+    calls.push({ name: 'exportSong', args: id })
+    return Uint8Array.from([0x4d, 0x54, 0x68, 0x64])
+  },
   async getConfig() {
     return { ...config }
   },
@@ -457,6 +461,12 @@ try {
 
   click(button('曲库'))
   await waitFor(() => root.querySelector('.track'), 'library page')
+
+  click(root.querySelector('.flat[aria-label^="更多操作"]'))
+  click(await waitFor(() => button('导出 MIDI'), 'export action'))
+  await waitFor(() => calls.some((call) => call.name === 'exportSong'), 'export call')
+  assert.equal(calls.find((call) => call.name === 'exportSong').args, 'sq_panel')
+  await waitFor(() => root.textContent.includes('已导出'), 'export notice')
 
   click(root.querySelector('.flat[aria-label^="更多操作"]'))
   click(await waitFor(() => button('删除曲目'), 'song actions'))

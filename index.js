@@ -25,6 +25,7 @@ import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createSvs, editSong, seedExamples } from './core/index.js'
 import { songView } from './core/document.js'
+import { midiFileName, songMidi } from './core/export/midi-exporter.js'
 import { clearMedia, getSong, listSongs, mediaPath, mediaUsage, readConfig, removeSong } from './core/library.js'
 import { toDshParameters, toDshSchema } from './dsh-schema.js'
 import { connectionOf } from './core/providers.js'
@@ -298,6 +299,21 @@ async function route(service, req, res) {
     return sendJson(res, 200, preview(service, body))
   }
 
+  if (path === '/api/songs/midi' && req.method === 'GET') {
+    const song = getSong(url.searchParams.get('id') ?? '')
+    if (song === undefined) { sendJson(res, 404, { error: 'no such song' }); return }
+    const bytes = songMidi(song)
+    const name = encodeRfc5987(midiFileName(song.title))
+    res.writeHead(200, {
+      'content-type': 'audio/midi',
+      'content-length': String(bytes.byteLength),
+      'content-disposition': `attachment; filename="song.mid"; filename*=UTF-8''${name}`,
+      'cache-control': 'no-store',
+    })
+    res.end(bytes)
+    return
+  }
+
   if (path === '/api/songs') {
     if (req.method === 'GET' && url.searchParams.get('id') === null) {
       sendJson(res, 200, { songs: listSongs().map(publicSong) })
@@ -401,7 +417,20 @@ async function readBody(req, limit) {
   return new Uint8Array(Buffer.concat(chunks))
 }
 
-/** @param {any} req @returns {Promise<any>} */
+/**
+ * Percent-encode a header parameter value per RFC 5987 (encodeURIComponent
+ * leaves `'()*` bare, which the header grammar does not allow).
+ * @param {string} value
+ * @returns {string}
+ */
+function encodeRfc5987(value) {
+  return encodeURIComponent(value).replace(/['()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)
+}
+
+/**
+ * @param {any} req
+ * @returns {Promise<any>}
+ */
 async function readJson(req) {
   const bytes = await readBody(req, MAX_BODY)
   try {

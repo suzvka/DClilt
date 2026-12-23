@@ -13,13 +13,14 @@
  * plugin, a shell script) can map the code instead of parsing stderr.
  *
  * Ops: capabilities, songs, song, edit, delete, analyze, preview, create,
- * config.get, config.save, voicebanks, usage, media.usage, media.clear.
+ * export.midi, config.get, config.save, voicebanks, usage, media.usage, media.clear.
  */
 import { readFileSync } from 'node:fs'
 import { analyze, learn, preview, publicSong } from '../core/ingest.js'
 import { createSvs } from '../core/index.js'
 import { seedExamples } from '../core/examples.js'
 import { editSong } from '../core/editing.js'
+import { midiFileName, songMidi } from '../core/export/midi-exporter.js'
 import { songView } from '../core/document.js'
 import { ERROR_CODES, svsError } from '../core/errors.js'
 import { clearMedia, getSong, listSongs, mediaUsage, readConfig, removeSong } from '../core/library.js'
@@ -72,6 +73,11 @@ async function dispatch(svs, request) {
       return preview(svs.service, request.body ?? {})
     case 'create':
       return learn(svs.service, request.body ?? {})
+    case 'export.midi': {
+      const song = getSong(requireString(request.id, 'id'))
+      if (song === undefined) throw svsError(ERROR_CODES.NOT_FOUND, 'no such song')
+      return { name: midiFileName(song.title), base64: Buffer.from(songMidi(song)).toString('base64') }
+    }
     case 'config.get':
       return publicConfig(readConfig())
     case 'config.save':

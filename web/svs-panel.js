@@ -16,7 +16,7 @@
  *   // or, with a base that is not HTTP-shaped:
  *   const panel = document.createElement('svs-panel')
  *   panel.transport = { capabilities, listSongs, getSong, analyze, preview,
- *                       createSong, updateSong, deleteSong, getConfig,
+ *                       createSong, updateSong, deleteSong, exportSong, getConfig,
  *                       saveConfig, listVoicebanks, providerUsage, mediaUsage, clearMediaCache }
  *
  * Shadow DOM keeps the styles local; the host themes it by setting the
@@ -310,6 +310,48 @@ function messageOf(error) {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** Download name for a song's MIDI export, safe on every desktop OS. */
+function midiFileName(title) {
+  const base = String(title ?? '')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[. ]+$/g, '')
+  return `${(base || 'song').slice(0, 80)}.mid`
+}
+
+/** Hand MIDI bytes to the browser as a download. */
+function saveMidiFile(name, bytes) {
+  const type = 'audio/midi'
+  let url
+  let objectUrl = false
+  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof Blob === 'function') {
+    try {
+      url = URL.createObjectURL(new Blob([bytes], { type }))
+      objectUrl = true
+    } catch {
+      url = undefined
+    }
+  }
+  if (url === undefined) {
+    let binary = ''
+    for (const byte of bytes) binary += String.fromCharCode(byte)
+    url = `data:${type};base64,${btoa(binary)}`
+  }
+  const link = document.createElement('a')
+  link.href = url
+  link.download = name
+  link.rel = 'noopener'
+  link.hidden = true
+  document.body.append(link)
+  try {
+    link.click()
+  } finally {
+    link.remove()
+    if (objectUrl && typeof URL.revokeObjectURL === 'function') setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+}
+
 function fmt(value, digits) {
   return typeof value === 'number' ? value.toFixed(digits) : '-'
 }
@@ -548,6 +590,11 @@ export function httpTransport(base = '') {
       method: 'DELETE',
       credentials: 'same-origin',
     }).then(read),
+    exportSong: async (id) => {
+      const response = await fetch(at(`/songs/midi?id=${encodeURIComponent(id)}`), { credentials: 'same-origin' })
+      if (!response.ok) await read(response)
+      return new Uint8Array(await response.arrayBuffer())
+    },
     getConfig: () => get('/config'),
     saveConfig: (patch) => post('/config', patch),
     listVoicebanks: (providerId) => get(`/dcsynth/voicebanks${providerId ? `?providerId=${encodeURIComponent(providerId)}` : ''}`),
@@ -876,8 +923,10 @@ export class SvsPanel extends HTMLElement {
         song.segmentation === 'manual' && '手动分句', song.annotations > 0 && `${song.annotations} 条注释`,
         song.variants > 0 && `${song.variants} 个变体`].filter(Boolean).join(' · ')
       const more = h('button', { class: 'flat', disabled: locked, 'aria-label': `更多操作：${song.title}`, 'aria-expanded': 'false' }, glyph('more'))
+      const canExport = typeof this._transportUsed?.exportSong === 'function'
       const menu = h('div', { class: 'actions', hidden: true },
         h('span', { class: 'hint' }, [song.id, song.line].filter(Boolean).join(' · ')),
+        canExport ? h('button', { disabled: locked, onclick: () => this._exportSong(song.id, song.title) }, '导出 MIDI') : null,
         h('button', { class: 'remove', disabled: locked, onclick: () => this._deleteSong(song.id, song.title) }, '删除曲目'))
       const toggle = open => {
         menu.hidden = !open
@@ -2392,6 +2441,40 @@ export class SvsPanel extends HTMLElement {
       this._state.songs = body.songs ?? []
     } catch (error) {
       this._state.error = messageOf(error)
+    }
+  }
+
+  async _exportSong(id, label) {
+    const state = this._state
+    if (state.busy) return
+    const transport = this._transportUsed
+    if (typeof transport?.exportSong !== 'function') {
+      state.error = '当前服务尚未加载 MIDI 导出功能。'
+      this._render()
+      return
+    }
+    state.busy = `export:${id}`
+    state.error = ''
+    state.notice = ''
+    this._render()
+    try {
+      const result = await transport.exportSong(id)
+      const bytes = result instanceof Uint8Array
+        ? result
+        : result instanceof ArrayBuffer
+          ? new Uint8Array(result)
+          : ArrayBuffer.isView(result)
+            ? new Uint8Array(result.buffer, result.byteOffset, result.byteLength)
+            : null
+      if (bytes === null || bytes.byteLength === 0) throw new Error('导出结果不是有效的 MIDI 数据')
+      const name = midiFileName(label)
+      saveMidiFile(name, bytes)
+      state.notice = `已导出：${name}`
+    } catch (error) {
+      state.error = messageOf(error)
+    } finally {
+      state.busy = ''
+      this._render()
     }
   }
 

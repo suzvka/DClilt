@@ -59,7 +59,7 @@ WRITE_OPS = frozenset({'edit', 'delete', 'create', 'config.save', 'media.clear'}
 # Web RPC ops that only read the library or ask external services. They skip the
 # lock so a slow quota probe cannot hold up edits or the song list.
 UNLOCKED_RPC_OPS = frozenset({
-    'capabilities', 'songs', 'song', 'config.get', 'voicebanks', 'usage', 'media.usage',
+    'capabilities', 'songs', 'song', 'export.midi', 'config.get', 'voicebanks', 'usage', 'media.usage',
 })
 
 # `svs` commands that never write the library. They skip the lock so a model's
@@ -413,6 +413,8 @@ class SingingPlugin(Star):
             return await self._api('songs')
         if op == 'song':
             return await self._api('song', id=payload.get('id'))
+        if op == 'export.midi':
+            return await self._api('export.midi', id=payload.get('id'))
         if op == 'edit':
             return await self._api('edit', id=payload.get('id'), patch=payload.get('patch') or {})
         if op == 'delete':

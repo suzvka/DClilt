@@ -50,6 +50,13 @@ const transport = {
   createSong: (body) => rpc('create', { body }),
   updateSong: (id, patch) => rpc('edit', { id, patch }),
   deleteSong: (id) => rpc('delete', { id }),
+  exportSong: async (id) => {
+    const value = await rpc('export.midi', { id })
+    const binary = atob(value?.base64 ?? '')
+    const bytes = new Uint8Array(binary.length)
+    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
+    return bytes
+  },
   getConfig: () => rpc('config.get'),
   saveConfig: (patch) => rpc('config.save', { patch }),
   listVoicebanks: (providerId) => rpc('voicebanks', providerId ? { providerId } : {}),

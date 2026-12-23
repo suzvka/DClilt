@@ -170,5 +170,23 @@ const analyzed = JSON.parse(response.body)
 assert.equal(analyzed.importer, 'midi')
 assert.equal(analyzed.candidates.length, 1)
 
+// Library MIDI export: HTTP route bytes and parse round trip.
+const exportResponse = {
+  statusCode: 0, headers: {}, body: Buffer.alloc(0),
+  writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers ?? {}) },
+  end(payload) {
+    this.body = payload === undefined ? Buffer.alloc(0)
+      : ArrayBuffer.isView(payload) ? Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength)
+        : Buffer.from(String(payload))
+  },
+}
+await routes[0].handler({ method: 'GET', url: `/svs/api/songs/midi?id=${song.id}`, headers: { host: '127.0.0.1:3080' } }, exportResponse)
+assert.equal(exportResponse.statusCode, 200)
+assert.equal(exportResponse.headers['content-type'], 'audio/midi')
+assert.equal(exportResponse.body.subarray(0, 4).toString('latin1'), 'MThd')
+const { parseMidi } = await import('../core/midi.js')
+const exportedMidi = parseMidi(new Uint8Array(exportResponse.body))
+assert.equal(exportedMidi.tracks[0].channels[0].notes.length, song.notes.length)
+
 console.log(`contract ok: ${tools.length} tools, ${analyzed.candidates.length} candidate row(s)`)
 rmSync(home, { recursive: true, force: true })

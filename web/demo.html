@@ -157,6 +157,42 @@
 
       const clone = (value) => JSON.parse(JSON.stringify(value))
 
+      // Minimal format-0 MIDI writer so export downloads a real file in the demo.
+      function midiBytes(song, ppq = 480) {
+        const enc = new TextEncoder()
+        const vlq = (value) => {
+          const out = [value & 0x7f]
+          let rest = value >>> 7
+          while (rest > 0) { out.unshift((rest & 0x7f) | 0x80); rest >>>= 7 }
+          return out
+        }
+        const u16 = (n) => [n >> 8 & 0xff, n & 0xff]
+        const u32 = (n) => [n >>> 24 & 0xff, n >>> 16 & 0xff, n >>> 8 & 0xff, n & 0xff]
+        const meta = (type, data) => [0xff, type, ...vlq(data.length), ...data]
+        const tempo = Math.round(60_000_000 / (Number(song.bpm) > 0 ? Number(song.bpm) : 120))
+        const events = [
+          { tick: 0, order: 0, data: meta(0x03, [...enc.encode(song.title)]) },
+          { tick: 0, order: 0, data: meta(0x51, [tempo >> 16 & 0xff, tempo >> 8 & 0xff, tempo & 0xff]) },
+          { tick: 0, order: 0, data: [0xc0, 0] },
+        ]
+        for (const note of song.notes) {
+          const start = Math.round(note.start * ppq)
+          const end = Math.max(start + 1, Math.round((note.start + note.dur) * ppq))
+          if (note.syllable) events.push({ tick: start, order: 1, data: meta(0x05, [...enc.encode(note.syllable)]) })
+          events.push({ tick: start, order: 2, data: [0x90, note.midi, 100] })
+          events.push({ tick: end, order: 0, data: [0x80, note.midi, 0] })
+        }
+        events.sort((a, b) => a.tick - b.tick || a.order - b.order)
+        const body = []
+        let cursor = 0
+        for (const event of events) { body.push(...vlq(event.tick - cursor), ...event.data); cursor = event.tick }
+        body.push(0, 0xff, 0x2f, 0)
+        return Uint8Array.from([
+          ...enc.encode('MThd'), ...u32(6), ...u16(0), ...u16(1), ...u16(ppq),
+          ...enc.encode('MTrk'), ...u32(body.length), ...body,
+        ])
+      }
+
       function applyPatch(song, patch) {
         if (Array.isArray(patch.breaks)) {
           song.lines = buildLines(song.notes, patch.breaks)
@@ -245,6 +281,12 @@
           record('deleteSong', id)
           store.songs = store.songs.filter((entry) => entry.id !== id)
           return { removed: true }
+        },
+        async exportSong(id) {
+          record('exportSong', id)
+          const entry = store.songs.find((entry) => entry.id === id)
+          if (!entry) throw new Error('曲目不存在')
+          return midiBytes(entry)
         },
         async getConfig() { return clone(store.config) },
         async saveConfig(patch) {

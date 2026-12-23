@@ -10,9 +10,10 @@ the file and load it as a module.
 <svs-panel api-base="/svs/api"></svs-panel>
 ```
 
-`api-base` uses the HTTP shape served by the dsh adapter: `/songs`, `/config`,
-`/analyze`, `/preview`, `/dcsynth/voicebanks` and `/capabilities`. The DSH host
-serves the component itself at `/svs/web/svs-panel.js`.
+`api-base` uses the HTTP shape served by the dsh adapter: `/songs`,
+`/songs/midi`, `/config`, `/analyze`, `/preview`, `/dcsynth/voicebanks` and
+`/capabilities`. The DSH host serves the component itself at
+`/svs/web/svs-panel.js`.
 
 A base with different routes supplies a transport instead of an `api-base`:
 
@@ -27,6 +28,7 @@ panel.transport = {
   createSong: async (body) => ({ song }),
   updateSong: async (id, patch) => ({ song }),
   deleteSong: async (id) => ({ removed }),
+  exportSong: async (id) => midiBytes,
   getConfig: async () => config,
   saveConfig: async (patch) => config,
   listVoicebanks: async () => ({ voicebanks }),
@@ -34,6 +36,8 @@ panel.transport = {
 ```
 
 Every method may reject with an `Error`; its `message` is shown to the user.
+`exportSong(id)` resolves to the song's Standard MIDI File bytes (a
+`Uint8Array`); when a transport omits it the library hides the 导出 MIDI action.
 Tokens never round-trip: `getConfig`/`saveConfig` return
 `dcsynthTokenConfigured`, not the credential.
 

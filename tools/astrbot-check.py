@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the AstrBot plugin: tools, Web API bridge, page assets and packaging."""
 import asyncio
+import base64
 import importlib.util
 import json
 import re
@@ -421,6 +422,9 @@ async def check(folder, port):
         assert len(example['song']['notes']) == 42 and len(example['song']['lines']) == 6, example
         full = await rpc(web, 'song', id=song)
         assert len(full['song']['notes']) == 2 and full['song']['updatedAt'], full
+        exported = await rpc(web, 'export.midi', id=song)
+        assert exported['name'].endswith('.mid'), exported
+        assert base64.b64decode(exported['base64'])[:4] == b'MThd', exported
 
         edited = await rpc(web, 'edit', id=song, patch={
             'title': '页面改名', 'breaks': [], 'syllableEdits': [{'index': 0, 'syllable': '啦'}],
@@ -488,6 +492,8 @@ async def check(folder, port):
         proxy.json_payload = {'op': 'media.usage'}
         assert (await web.web_rpc())['ok'] is True
         proxy.json_payload = {'op': 'songs'}
+        assert (await web.web_rpc())['ok'] is True
+        proxy.json_payload = {'op': 'export.midi', 'id': song}
         assert (await web.web_rpc())['ok'] is True
         proxy.username = 'tester'
 
