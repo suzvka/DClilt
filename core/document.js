@@ -23,6 +23,7 @@
 import { emptyDoc, noteId, tickToSec } from '@yungui/omni-score'
 import { pitchName } from './midi.js'
 import { buildLines } from './lines.js'
+import { DEFAULT_LANGUAGE, normalizeLanguage } from './languages.js'
 
 /**
  * Ticks per quarter used for stored documents. The importer stores beat
@@ -68,6 +69,7 @@ export function createScoreDoc({ name = 'Untitled', tempo = 120, ticksPerBeat = 
   const docNotes = notes.map((note) => {
     serial += 1
     const id = `n${serial}`
+    const language = normalizeLanguage(note.language)
     return {
       id,
       start: Math.max(0, Math.round(Number(note.start ?? 0) * ppq)),
@@ -75,6 +77,7 @@ export function createScoreDoc({ name = 'Untitled', tempo = 120, ticksPerBeat = 
       midi: Math.round(Number(note.midi ?? 0)),
       lyric: typeof note.syllable === 'string' ? note.syllable : '',
       pinyin: '',
+      ...(language === '' ? {} : { language }),
       groupId: id,
     }
   })
@@ -98,6 +101,8 @@ export function beatNotesOfDoc(doc) {
       dur: round3(note.length / ppq),
     }
     if (typeof note.lyric === 'string' && note.lyric !== '') beat.syllable = note.lyric
+    const language = normalizeLanguage(note.language)
+    if (language !== '') beat.language = language
     return beat
   })
 }
@@ -162,6 +167,8 @@ export function ensureSongDocument(song) {
   const notesProp = ownData(song, 'notes')
   const bpmProp = ownData(song, 'bpm')
   const linesProp = ownData(song, 'lines')
+  const language = normalizeLanguage(song.language)
+  song.language = language === '' ? DEFAULT_LANGUAGE : language
   if (song.score === undefined || song.score === null) {
     song.score = createScoreDoc({
       name: song.title ?? 'Untitled',
@@ -178,14 +185,17 @@ export function ensureSongDocument(song) {
   const title = typeof song.title === 'string' && song.title !== '' ? song.title : (current.name || 'Untitled')
   const notes = (Array.isArray(current.notes) ? current.notes : []).map((note, index) => {
     const id = typeof note.id === 'string' && note.id !== '' ? note.id : `n${index + 1}`
+    const { language: noteLanguage, ...rest } = note
+    const normalizedLanguage = normalizeLanguage(noteLanguage)
     return {
-      ...note,
+      ...rest,
       id,
       start: Math.max(0, Math.round(Number(note.start ?? 0))),
       length: Math.max(1, Math.round(Number(note.length ?? 0))),
       midi: Math.round(Number(note.midi ?? 0)),
       lyric: typeof note.lyric === 'string' ? note.lyric : '',
       pinyin: typeof note.pinyin === 'string' ? note.pinyin : '',
+      ...(normalizedLanguage === '' ? {} : { language: normalizedLanguage }),
       groupId: typeof note.groupId === 'string' && note.groupId !== '' ? note.groupId : id,
     }
   })

@@ -253,6 +253,9 @@ const TRANSPOSE_MIN = -24
 const TRANSPOSE_MAX = 24
 const MIN_BPM = 1
 const MAX_BPM = 300
+const DEFAULT_LANGUAGE = 'zh'
+const LANGUAGE_CODE = /^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$/
+const LANGUAGE_LABELS = { zh: '中文 (zh)', en: '英文 (en)' }
 
 /* ------------------------------------------------------------------ helpers */
 
@@ -499,11 +502,62 @@ function editorHeadHint(editor, lines) {
   return `${lines.length} 句 · ${editor.notes.length} 音符 · ${editor.bpm} BPM` + (annotations > 0 ? ` · ${annotations} 条注释` : '')
 }
 
-// Same tokenization as core/score.js; blank cells are edited individually.
-function splitSyllables(text) {
-  return text.trim().split(/\s+/).filter(Boolean).flatMap((token) => (
+// Same tokenization as core/languages.js; blank cells are edited individually.
+function normalizeLanguage(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : ''
+}
+
+/** Normalized code, '' for empty when optional, or null when malformed. */
+function validLanguage(value, { optional = false } = {}) {
+  const code = normalizeLanguage(value)
+  if (code === '') return optional ? '' : null
+  return code.length <= 24 && LANGUAGE_CODE.test(code) ? code : null
+}
+
+function isZhLanguage(language) {
+  const code = normalizeLanguage(language)
+  return code === '' || code === 'zh'
+}
+
+function languageLabel(code) {
+  const normalized = normalizeLanguage(code)
+  return LANGUAGE_LABELS[normalized] ?? normalized
+}
+
+function splitSyllables(text, language = DEFAULT_LANGUAGE) {
+  if (!isZhLanguage(language)) return String(text ?? '').trim().split(/\s+/).filter(Boolean)
+  return String(text ?? '').trim().split(/\s+/).filter(Boolean).flatMap((token) => (
     /[\u3400-\u9fff\uf900-\ufaff]/.test(token) ? Array.from(token) : [token]
   ))
+}
+
+function splitHint(language) {
+  return isZhLanguage(language)
+    ? '汉字逐字分配，其他音节用空格分隔；标点也会参与计数。'
+    : '按空格分隔，每个片段算一个音节；标点也会参与计数。'
+}
+
+/** Effective language of one note in the draft: pending edit, stored override, else song default. */
+function noteLanguageOf(editor, index) {
+  const map = editor.languages ?? {}
+  if (Object.hasOwn(map, index)) {
+    const code = validLanguage(map[index], { optional: true })
+    return code === '' || code === null ? editor.language : code
+  }
+  const stored = validLanguage(editor.notes[index]?.language, { optional: true })
+  return stored === '' || stored === null ? editor.language : stored
+}
+
+/** A line's override codes when they differ from the song default, else empty. */
+function lineOverrideLanguage(editor, line) {
+  if (editor === null || line === undefined) return ''
+  const codes = []
+  for (let index = line.first; index <= line.last; index++) {
+    const code = noteLanguageOf(editor, index)
+    if (!codes.includes(code)) codes.push(code)
+  }
+  if (codes.length === 0 || (codes.length === 1 && codes[0] === editor.language)) return ''
+  return codes.join('+')
 }
 
 function noteLyric(state, index) {
@@ -527,6 +581,8 @@ function dirty(state) {
   return state !== null && (Object.keys(state.lyrics).length > 0 || !sameBreaks(state.originalBreaks, state.breaks) ||
     state.title !== state.originalTitle || state.intro !== state.originalIntro ||
     state.bpm !== state.originalBpm ||
+    (state.language ?? DEFAULT_LANGUAGE) !== (state.originalLanguage ?? DEFAULT_LANGUAGE) ||
+    Object.keys(state.languages ?? {}).length > 0 ||
     !sameAnnotations(state.originalAnnotations, state.annotations) ||
     (state.transpose !== 0 && state.mode === 'create'))
 }
@@ -1026,7 +1082,7 @@ export class SvsPanel extends HTMLElement {
     const filled = lines.reduce((sum, line) => sum + line.filled, 0)
     const locked = state.busy !== ''
     const button = (label, onclick, props = {}) => h('button', { type: 'button', disabled: locked, onclick, ...props }, label)
-    const syllables = splitSyllables(state.batch ?? '')
+    const syllables = splitSyllables(state.batch ?? '', editor.language ?? DEFAULT_LANGUAGE)
     // Draft updates keep originalBreaks by reference. Reopen disclosures only for the same draft.
     const previous = this._phraseDraft === editor.originalBreaks ? this._editorEl : null
     const sameLine = previous && this._phraseFirst === active?.first
@@ -1052,6 +1108,15 @@ export class SvsPanel extends HTMLElement {
       h('div', null,
         activeHeading,
         h('div', { class: 'hint' }, `${active.notes} 音 · 音符 ${active.first + 1}–${active.last + 1}`),
+        h('label', { class: 'hint line-language' }, '本句语言 ',
+          h('select', {
+            disabled: locked, value: this._lineLanguageValue(active),
+            'aria-label': `第 ${active.i} 句语言`,
+            onchange: (event) => this._onLineLanguage(active, event.target.value),
+          },
+          h('option', { value: '' }, `跟随歌曲（${languageLabel(editor.language ?? DEFAULT_LANGUAGE)}）`),
+          this._languageChoices().filter((code) => code !== (editor.language ?? DEFAULT_LANGUAGE))
+            .map((code) => h('option', { value: code }, languageLabel(code))))),
       ),
       active.i > 1 ? h('div', { class: 'row', 'aria-label': '调整句界', role: 'group' },
         button('合并到上一句', () => this._mergeLine(active)),
@@ -1072,11 +1137,11 @@ export class SvsPanel extends HTMLElement {
         oninput: (event) => this._onBatchInput(event.target.value),
         onkeydown: (event) => {
           if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return
-          if (splitSyllables(this._state.batch ?? '').length === editor.notes.length) this._applyBatch()
+          if (splitSyllables(this._state.batch ?? '', editor.language ?? DEFAULT_LANGUAGE).length === editor.notes.length) this._applyBatch()
         },
       })
       composerStatus = h('div', { class: 'hint', role: 'status' },
-        `${syllables.length} / ${editor.notes.length} 个音节 · 汉字逐字分配，其他音节用空格分隔；标点也会参与计数。`)
+        `${syllables.length} / ${editor.notes.length} 个音节 · ${splitHint(editor.language ?? DEFAULT_LANGUAGE)}`)
       applyBatchButton = button('套用到全曲', () => this._applyBatch(), {
         disabled: locked || syllables.length !== editor.notes.length,
       })
@@ -1092,7 +1157,8 @@ export class SvsPanel extends HTMLElement {
     let lineComposerStatus = null
     let applyLineBatchButton = null
     if (active !== undefined && state.lineBatch !== null) {
-      const lineSyllables = splitSyllables(state.lineBatch)
+      const activeLanguage = this._lineInputLanguage(active)
+      const lineSyllables = splitSyllables(state.lineBatch, activeLanguage)
       lineComposerInput = h('input', {
         type: 'text', disabled: locked, value: state.lineBatch,
         placeholder: '例如：晚风轻轻 / la la la la',
@@ -1105,11 +1171,11 @@ export class SvsPanel extends HTMLElement {
             return
           }
           if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return
-          if (splitSyllables(this._state.lineBatch ?? '').length === active.notes) this._applyLineBatch()
+          if (splitSyllables(this._state.lineBatch ?? '', activeLanguage).length === active.notes) this._applyLineBatch()
         },
       })
       lineComposerStatus = h('div', { class: 'hint', role: 'status' },
-        `${lineSyllables.length} / ${active.notes} 个音节 · 汉字逐字分配，其他音节用空格分隔；标点也会参与计数。`)
+        `${lineSyllables.length} / ${active.notes} 个音节 · ${splitHint(activeLanguage)}`)
       applyLineBatchButton = button('套用到本句', () => this._applyLineBatch(), {
         disabled: locked || lineSyllables.length !== active.notes,
       })
@@ -1232,6 +1298,11 @@ export class SvsPanel extends HTMLElement {
               type: 'text', maxLength: MAX_INTRO, disabled: locked, value: editor.intro,
               oninput: (event) => this._onIntroInput(event.target.value),
             })),
+          h('label', { class: 'field' }, '演唱语言',
+            h('select', {
+              disabled: locked, value: editor.language ?? DEFAULT_LANGUAGE, 'aria-label': '演唱语言',
+              onchange: (event) => this._onLanguageInput(event.target.value),
+            }, this._languageChoices().map((code) => h('option', { value: code }, languageLabel(code))))),
           editor.mode === 'create' ? h('label', { class: 'field' }, '移调（半音）',
             h('select', {
               disabled: locked, value: String(editor.transpose),
@@ -1442,13 +1513,14 @@ export class SvsPanel extends HTMLElement {
   }
 
   _lineButton(line, active, locked) {
+    const language = lineOverrideLanguage(this._state.editor, line)
     return h('button', {
       type: 'button', class: 'line-choice', disabled: locked,
       'data-line-first': String(line.first),
       'aria-current': active !== undefined && active.first === line.first ? 'true' : undefined,
       'aria-expanded': String(line.first === active?.first),
       'aria-controls': line.first === active?.first ? 'svs-current-phrase' : undefined,
-      'aria-label': `第 ${line.i} 句，${line.filled} / ${line.notes} 音已填，${line.lyric || '未填歌词'}${line.annotationCount > 0 ? `，${line.annotationCount} 条注释` : ''}`,
+      'aria-label': `第 ${line.i} 句，${line.filled} / ${line.notes} 音已填，${line.lyric || '未填歌词'}${language === '' ? '' : `，语言 ${language}`}${line.annotationCount > 0 ? `，${line.annotationCount} 条注释` : ''}`,
       onclick: () => {
         if (active !== undefined && active.first === line.first) {
           void this._collapseLine(line.first)
@@ -1461,6 +1533,7 @@ export class SvsPanel extends HTMLElement {
       h('span', { class: 'line-preview', title: line.lyric }, line.lyric || '未填歌词'),
       h('span', { class: 'hint line-count' },
         `${line.filled}/${line.notes} 音 · ${fmt(line.start * 60 / this._state.editor.bpm, 1)} 秒` +
+        (language === '' ? '' : ` · 语言 ${language}`) +
         (line.annotationCount > 0 ? ` · ${line.annotationCount} 注` : '')),
     )
   }
@@ -1615,6 +1688,21 @@ export class SvsPanel extends HTMLElement {
       }, h('option', { value: '' }, entries.length === 0 ? '暂无可用声库' : empty),
       entries.map(([id, text]) => h('option', { value: id }, text)))
     }
+    const selectedBank = voicebanks.find((bank) => normalizeLanguage(bank?.id) === normalizeLanguage(activeProvider?.singer ?? ''))
+    const singing = Array.isArray(selectedBank?.singingLanguages)
+      ? selectedBank.singingLanguages.map(normalizeLanguage).filter((code) => code !== '')
+      : (Array.isArray(selectedBank?.languages)
+        ? selectedBank.languages.map(normalizeLanguage).filter((code) => code !== '')
+        : [])
+    const lexicon = Array.isArray(selectedBank?.lexiconLanguages)
+      ? selectedBank.lexiconLanguages.map(normalizeLanguage).filter((code) => code !== '')
+      : undefined
+    const defaultLanguage = normalizeLanguage(selectedBank?.defaultLanguage) || singing[0] || DEFAULT_LANGUAGE
+    const missingLexicon = lexicon === undefined ? [] : singing.filter((code) => !lexicon.includes(code))
+    const languageHint = selectedBank === undefined ? ''
+      : singing.length === 0 ? ' 该声库未声明可演唱语言，演唱前请确认声库支持所选语言。'
+        : ` 可演唱语言：${singing.map(languageLabel).join('、')}（默认 ${languageLabel(defaultLanguage)}）。`
+          + (missingLexicon.length === 0 ? '' : ` 缺少词典：${missingLexicon.map(languageLabel).join('、')}。`)
     return h('section', { class: 'pref-card pref-stack' },
       h('div', { class: 'pref-row' }, h('strong', null, `默认声库 · ${providerName}`),
         h('button', { type: 'button', disabled: locked || !providerSaved || state.refreshingBanks,
@@ -1637,7 +1725,7 @@ export class SvsPanel extends HTMLElement {
       h('span', { class: 'hint', role: 'status' }, !providerSaved ? '该服务商尚未保存，保存设置后可读取声库。'
         : state.refreshingBanks ? '正在读取已保存配置的声库目录…'
           : state.voicebankError ? `声库加载失败${voicebanks.length ? '，已保留上次结果' : ''}。${state.voicebankError}`
-            : voicebanks.length ? `已加载 ${voicebanks.length} 个声库（来自「${providerName}」已保存的配置）。`
+            : voicebanks.length ? `已加载 ${voicebanks.length} 个声库（来自「${providerName}」已保存的配置）。${languageHint}`
               : `暂无可用声库，请检查「${providerName}」已保存的配置后刷新。`)),
     )
   }
@@ -1916,8 +2004,9 @@ export class SvsPanel extends HTMLElement {
     const state = this._state
     const editor = state.editor
     if (state.batch === null || !this._composerStatus || editor === null) return
-    const syllables = splitSyllables(state.batch)
-    this._composerStatus.textContent = `${syllables.length} / ${editor.notes.length} 个音节 · 汉字逐字分配，其他音节用空格分隔；标点也会参与计数。`
+    const language = editor.language ?? DEFAULT_LANGUAGE
+    const syllables = splitSyllables(state.batch, language)
+    this._composerStatus.textContent = `${syllables.length} / ${editor.notes.length} 个音节 · ${splitHint(language)}`
     if (this._applyBatchButton) this._applyBatchButton.disabled = state.busy !== '' || syllables.length !== editor.notes.length
     this._refreshFooter(editor)
   }
@@ -1926,8 +2015,9 @@ export class SvsPanel extends HTMLElement {
     const state = this._state
     const editor = state.editor
     if (state.lineBatch === null || !this._lineComposerStatus || editor === null || active === undefined) return
-    const syllables = splitSyllables(state.lineBatch)
-    this._lineComposerStatus.textContent = `${syllables.length} / ${active.notes} 个音节 · 汉字逐字分配，其他音节用空格分隔；标点也会参与计数。`
+    const language = this._lineInputLanguage(active)
+    const syllables = splitSyllables(state.lineBatch, language)
+    this._lineComposerStatus.textContent = `${syllables.length} / ${active.notes} 个音节 · ${splitHint(language)}`
     if (this._applyLineBatchButton) this._applyLineBatchButton.disabled = state.busy !== '' || syllables.length !== active.notes
     this._refreshFooter(editor)
   }
@@ -2014,6 +2104,80 @@ export class SvsPanel extends HTMLElement {
     if (this._state.editor === null) return
     this._state.editor = { ...this._state.editor, intro: value }
     this._refreshChrome()
+  }
+
+  _activeVoicebank() {
+    const state = this._state
+    const config = state.config ?? {}
+    const providers = Array.isArray(config.providers) ? config.providers : []
+    const active = providers.find((provider) => provider.id === (config.activeProvider ?? 'dcsynth')) ?? providers[0]
+    const singer = normalizeLanguage(active?.singer ?? '')
+    return (state.voicebanks ?? []).find((bank) => normalizeLanguage(bank.id) === singer) ?? undefined
+  }
+
+  _languageChoices() {
+    const editor = this._state.editor
+    const codes = ['zh', 'en']
+    const add = (value) => {
+      const code = validLanguage(value, { optional: true })
+      if (code !== '' && code !== null && !codes.includes(code)) codes.push(code)
+    }
+    const bank = this._activeVoicebank()
+    add(bank?.defaultLanguage)
+    const bankLanguages = Array.isArray(bank?.singingLanguages)
+      ? bank.singingLanguages
+      : (Array.isArray(bank?.languages) ? bank.languages : [])
+    for (const code of bankLanguages) add(code)
+    if (editor) {
+      add(editor.language)
+      for (const code of Object.values(editor.languages ?? {})) add(code)
+      for (const note of editor.notes) add(note.language)
+    }
+    return codes
+  }
+
+  _lineLanguageValue(active) {
+    if (active === undefined) return ''
+    const override = lineOverrideLanguage(this._state.editor, active)
+    return override.includes('+') ? '' : override
+  }
+
+  _lineInputLanguage(active) {
+    const editor = this._state.editor
+    if (editor === null || active === undefined) return editor?.language ?? DEFAULT_LANGUAGE
+    const override = lineOverrideLanguage(editor, active)
+    return override === '' || override.includes('+') ? editor.language : override
+  }
+
+  _onLanguageInput(value) {
+    const editor = this._state.editor
+    if (editor === null) return
+    const code = validLanguage(value)
+    if (code === null || code === editor.language) return
+    this._state.editor = { ...editor, language: code }
+    this._render()
+  }
+
+  _onLineLanguage(line, value) {
+    const editor = this._state.editor
+    if (editor === null) return
+    const code = validLanguage(value, { optional: true })
+    if (code === null) return
+    const languages = { ...(editor.languages ?? {}) }
+    const follow = code === '' || code === editor.language
+    for (let index = line.first; index <= line.last; index++) {
+      const stored = normalizeLanguage(editor.notes[index]?.language)
+      if (follow) {
+        if (stored !== '') languages[index] = ''
+        else delete languages[index]
+      } else if (stored === code) {
+        delete languages[index]
+      } else {
+        languages[index] = code
+      }
+    }
+    this._state.editor = { ...editor, languages }
+    this._render()
   }
 
   _onNoteInput(index, value) {
@@ -2177,7 +2341,7 @@ export class SvsPanel extends HTMLElement {
     const state = this._state
     const editor = state.editor
     if (editor === null) return
-    const syllables = splitSyllables(state.batch ?? '')
+    const syllables = splitSyllables(state.batch ?? '', editor.language ?? DEFAULT_LANGUAGE)
     if (syllables.length !== editor.notes.length) return
     state.editor = editedLyrics(editor, syllables.map((value, index) => [index, value]))
     state.batch = null
@@ -2209,7 +2373,7 @@ export class SvsPanel extends HTMLElement {
     if (editor === null) return
     const active = this._activeLine(linesFromBreaks(editor))
     if (active === undefined) return
-    const syllables = splitSyllables(state.lineBatch ?? '')
+    const syllables = splitSyllables(state.lineBatch ?? '', this._lineInputLanguage(active))
     if (syllables.length !== active.notes) return
     state.editor = editedLyrics(editor, syllables.map((value, offset) => [active.first + offset, value]))
     state.lineBatch = null
@@ -2232,6 +2396,7 @@ export class SvsPanel extends HTMLElement {
         candidateId: state.candidateId,
         transpose: value,
         gapBeats: state.config.phraseGapBeats,
+        language: editor.language ?? DEFAULT_LANGUAGE,
       })
       if (editor.notes.length !== body.notes.length || body.notes.some((note, index) => (
         note.start !== editor.notes[index].start || note.dur !== editor.notes[index].dur
@@ -2261,11 +2426,13 @@ export class SvsPanel extends HTMLElement {
       const intro = song.intro ?? ''
       const bpm = Number(song.bpm) > 0 ? Number(song.bpm) : 120
       const annotations = Array.isArray(song.annotations) ? song.annotations.map((annotation) => ({ ...annotation })) : []
+      const language = validLanguage(song.language) ?? DEFAULT_LANGUAGE
       this._resetLineTools()
       state.analysis = null
       state.candidateId = null
       state.editor = {
         mode: 'edit', songId: song.id, updatedAt: song.updatedAt, notes: song.notes, lyrics: {},
+        language, originalLanguage: language, languages: {},
         breaks, originalBreaks: breaks, gapBeats: song.segmentation?.gapBeats ?? state.config.phraseGapBeats,
         title: song.title, originalTitle: song.title, intro, originalIntro: intro, bpm, originalBpm: bpm,
         annotations, originalAnnotations: annotations.map((annotation) => ({ ...annotation })),
@@ -2310,6 +2477,7 @@ export class SvsPanel extends HTMLElement {
       this._resetLineTools()
       state.editor = {
         mode: 'create', songId: null, candidateId, notes: body.notes, lyrics: {},
+        language: DEFAULT_LANGUAGE, originalLanguage: DEFAULT_LANGUAGE, languages: {},
         breaks, originalBreaks: breaks, gapBeats: body.gapBeats,
         title, originalTitle: title, intro: '', originalIntro: '', transpose, bpm, originalBpm: bpm,
         annotations: [], originalAnnotations: [],
@@ -2383,6 +2551,13 @@ export class SvsPanel extends HTMLElement {
       this._render()
       return
     }
+    const languageEdits = Object.entries(editor.languages ?? {}).map(([index, language]) => ({ index: Number(index), language }))
+    const languageChanged = (editor.language ?? DEFAULT_LANGUAGE) !== (editor.originalLanguage ?? DEFAULT_LANGUAGE)
+    if ((languageChanged || languageEdits.length > 0) && state.caps?.songEditor?.languages !== true) {
+      state.error = '当前服务尚未加载多语言演唱功能。本次没有写入曲库，修改仍在当前草稿中。'
+      this._render()
+      return
+    }
     state.busy = 'save'
     state.error = ''
     state.notice = ''
@@ -2398,8 +2573,10 @@ export class SvsPanel extends HTMLElement {
           intro: editor.intro,
           transpose: editor.transpose,
           ...(editor.bpm !== editor.originalBpm ? { tempo: editor.bpm } : {}),
+          language: editor.language ?? DEFAULT_LANGUAGE,
           breaks: editor.breaks,
           syllableEdits,
+          ...(languageEdits.length > 0 ? { languageEdits } : {}),
           annotations,
         })
         state.notice = `已入库：${body.song.title}（${body.song.notes} 个音，${body.song.lines} 行）`
@@ -2415,6 +2592,8 @@ export class SvsPanel extends HTMLElement {
           ...(annotationsChanged ? { annotations } : {}),
           expectedUpdatedAt: editor.updatedAt,
           syllableEdits,
+          ...(languageChanged ? { language: editor.language } : {}),
+          ...(languageEdits.length > 0 ? { languageEdits } : {}),
         }
         const body = await this._transportUsed.updateSong(editor.songId, patch)
         state.notice = `已保存：${body.song.title}（${body.song.lines} 句）`

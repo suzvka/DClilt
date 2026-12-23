@@ -20,8 +20,12 @@ import { assertNotes } from './contracts.js'
 import { compileScore, MAX_RENDERED_REST_SECONDS } from './compile.js'
 import { beatNotesOfDoc, createScoreDoc, hydrateSong, scoreDurationSeconds } from './document.js'
 import { breakPositionsAtGaps, breaksOf, buildLines, segmentLines } from './lines.js'
+import {
+  DEFAULT_LANGUAGE, HANZI, defaultLyricFor, isZhLanguage, normalizeLanguage, parseLanguageCode, splitSyllables,
+} from './languages.js'
 
 export { breakPositionsAtGaps, breaksOf, buildLines, segmentLines }
+export { DEFAULT_LANGUAGE, defaultLyricFor, normalizeLanguage, parseLanguageCode, splitSyllables } from './languages.js'
 
 /** Bumped whenever normalization output changes, so stored songs can be re-derived. */
 export const PIPELINE_VERSION = 2
@@ -42,10 +46,11 @@ export const DEFAULT_LYRIC = '呐'
  * @returns {SongNote[]}
  */
 export function withDefaultLyrics(notes, fallback = DEFAULT_LYRIC) {
+  const lyricFor = typeof fallback === 'function' ? fallback : () => fallback
   return notes.map((note) => (
     typeof note.syllable === 'string' && note.syllable.trim() !== ''
       ? note
-      : { ...note, syllable: fallback }
+      : { ...note, syllable: lyricFor(note) }
   ))
 }
 
@@ -67,17 +72,22 @@ export function withDefaultLyrics(notes, fallback = DEFAULT_LYRIC) {
  * @param {number[]} [input.breaks] Note indices that begin a new line — what the panel edits.
  * @param {number} [input.phraseGapBeats] Silence in beats that starts a new line when no line choice is given.
  * @param {number} [input.tempo] BPM chosen for the song, overriding the imported tempo.
+ * @param {string} [input.language] Song default language (short code, default "zh").
  * @param {string} [input.intro] One-paragraph description shown by `svs song list`.
  * @returns {{ song: object, diagnostics: string[] }}
  * @throws {Error} When the candidate yields no singable note or the lines are not a partition.
  */
-export function buildSong({ id, title, source, imported, candidateId, transpose = 0, lines: givenLines, breaks: givenBreaks, phraseGapBeats = 1.5, tempo: givenTempo, intro = '' }) {
+export function buildSong({ id, title, source, imported, candidateId, transpose = 0, lines: givenLines, breaks: givenBreaks, phraseGapBeats = 1.5, tempo: givenTempo, language = DEFAULT_LANGUAGE, intro = '' }) {
   const candidate = imported.candidates.find((entry) => entry.id === candidateId)
   if (candidate === undefined) {
     throw new Error(`this file has no line ${JSON.stringify(candidateId)}; candidates are ${imported.candidates.map((entry) => entry.id).join(', ')}`)
   }
+  const songLanguage = parseLanguageCode(language, { where: 'language' })
   const { notes: materialized, diagnostics = [] } = imported.materialize(candidateId, { transpose })
-  const notes = withDefaultLyrics(assertNotes(materialized, 'materialize'))
+  const notes = withDefaultLyrics(
+    assertNotes(materialized, 'materialize'),
+    (note) => defaultLyricFor(note.language || songLanguage),
+  )
 
   const manual = givenLines !== undefined || givenBreaks !== undefined
   let lines
@@ -109,6 +119,7 @@ export function buildSong({ id, title, source, imported, candidateId, transpose 
       id,
       title,
       intro,
+      language: songLanguage,
       source: { ...source, format: imported.format },
       candidate: { id: candidate.id, label: candidate.label },
       score,
@@ -384,9 +395,6 @@ function carryLines(notes, gap) {
   return buildLines(notes, breaks)
 }
 
-/** A hanzi must never reach the synth provider: the service would re-run its dictionary. */
-const HANZI = /[\u3400-\u9fff\uf900-\ufaff]/
-
 /**
  * Project a song into a synth request.
  *
@@ -407,13 +415,19 @@ const HANZI = /[\u3400-\u9fff\uf900-\ufaff]/
  * silence into an `AP` breath. The caller writes one syllable per note of the
  * song and never sees any of that.
  *
+ * Language resolves per note: a line entry's `language` (this call) over a
+ * stored `note.language`, over the request-level `options.language`. When the
+ * effective language differs from the request level, that note carries its own
+ * `language` into the request (mixed-language singing). Only zh-effective
+ * tokens refuse hanzi; other languages pass tokens through untouched.
+ *
  * @param {object} song
  * @param {SongNote[]} notes
  * @param {object[]} lines Line summaries derived from `score` + `breaks`.
- * @param {{ range?: string, lyrics?: { line: number, syllables: string }[], syllables?: string, breatheAfter?: number[], voice?: string, language?: string }} options
- *   `language` is the short code of the lyrics (e.g. "zh", "en"); omitted keeps the
- *   legacy zh rules. Only the zh rules (hanzi refusal, pinyin wording) depend on
- *   it — other languages pass tokens through untouched and carry the code out.
+ * @param {{ range?: string, lyrics?: { line: number, syllables: string, language?: string }[], syllables?: string, breatheAfter?: number[], voice?: string, language?: string }} options
+ *   `language` is the request-level short code (e.g. "zh", "en"); omitted keeps
+ *   the legacy zh rules. `lyrics[].language` overrides it for that line, and a
+ *   note's stored `language` overrides it for that note.
  * @returns {import('./contracts.js').SynthesisRequest}
  * @throws {Error} When the lyrics are missing or do not fit the range, a breath
  *   has no silence to go in, or two notes of the range start at the same beat.
@@ -423,20 +437,29 @@ export function singPayload(song, notes, lines, options) {
   const range = resolveRange(options.range, lines)
   const slice = notes.slice(range.first, range.last + 1)
   const where = options.range === undefined || options.range === '' ? 'the whole song' : `range ${options.range}`
-  const rawLanguage = typeof options.language === 'string' ? options.language.trim() : ''
-  const zhRules = rawLanguage === '' || rawLanguage.toLowerCase() === 'zh'
-  const syllables = options.lyrics === undefined
-    ? flatSyllables(options.syllables, slice.length, where, zhRules)
-    : lineSyllables(options.lyrics, lines, range, where, zhRules)
+  const requestLanguage = parseLanguageCode(options.language, { where: 'language', optional: true })
+  const storedLanguages = slice.map((note) => normalizeLanguage(note.language))
+  const parsed = options.lyrics === undefined
+    ? {
+        syllables: flatSyllables(options.syllables, slice.length, where, requestLanguage, storedLanguages),
+        languages: slice.map((_note, index) => storedLanguages[index] || requestLanguage),
+      }
+    : lineSyllables(options.lyrics, lines, range, where, requestLanguage, storedLanguages)
   const firstStart = slice[0].start
   // Each line goes to the service as a phrase of its own, so the silence before
   // a line is written here and never has to be sung. A cut only falls where the
   // score is silent: lines whose notes run on stay one phrase.
-  const compiled = compileScore(slice.map((note, index) => ({
-    ...note,
-    syllable: syllables[index],
-    start: round(note.start - firstStart),
-  })), {
+  const compiled = compileScore(slice.map((note, index) => {
+    const { language: _stored, ...plain } = note
+    const language = parsed.languages[index]
+    const override = language !== '' && language !== requestLanguage
+    return {
+      ...plain,
+      syllable: parsed.syllables[index],
+      ...(override ? { language } : {}),
+      start: round(note.start - firstStart),
+    }
+  }), {
     first: range.first + 1,
     splitAfter: lines.slice(range.from, range.to).map((line) => line.first),
     maxRestBeats: (MAX_RENDERED_REST_SECONDS * bpm) / 60,
@@ -450,27 +473,29 @@ export function singPayload(song, notes, lines, options) {
     bpm,
     meter: song.meter,
     ...(options.voice === undefined || options.voice === '' ? {} : { voice: options.voice }),
-    ...(rawLanguage === '' ? {} : { language: rawLanguage.toLowerCase() }),
+    ...(requestLanguage === '' ? {} : { language: requestLanguage }),
     timing: compiled.timing,
     ...(compiled.warnings.length === 0 ? {} : { warnings: compiled.warnings }),
   }
 }
 
 /**
- * Turn per-line lyrics into one syllable per note of the range.
+ * Turn per-line lyrics into one syllable per note of the range, resolving each
+ * note's effective language.
  *
- * @param {{ line: number, syllables: string }[]} entries
+ * @param {{ line: number, syllables: string, language?: string }[]} entries
  * @param {object[]} lines Line summaries derived from `score` + `breaks`.
  * @param {{ first: number, last: number, from: number, to: number }} range
  * @param {string} where
- * @param {boolean} [zhRules] Refuse hanzi tokens (zh is pronunciation-as-input).
- * @returns {string[]}
+ * @param {string} [requestLanguage] Request-level language, already normalized.
+ * @param {string[]} [storedLanguages] Per-note stored language overrides of the slice.
+ * @returns {{ syllables: string[], languages: string[] }}
  * @throws {Error} Naming the line that is missing, repeated, outside the range
- *   or of the wrong length.
+ *   or of the wrong length, or a zh line token holding a hanzi.
  */
-function lineSyllables(entries, lines, range, where, zhRules = true) {
+function lineSyllables(entries, lines, range, where, requestLanguage = '', storedLanguages = []) {
   if (!Array.isArray(entries)) throw new Error(`"lines" must be an array of { line, syllables }, one entry per line of ${where}`)
-  /** @type {Map<number, string>} */
+  /** @type {Map<number, { syllables: string, language?: string }>} */
   const given = new Map()
   for (const entry of entries) {
     const number = Number(entry?.line)
@@ -481,7 +506,10 @@ function lineSyllables(entries, lines, range, where, zhRules = true) {
     if (number < range.from || number > range.to) {
       throw new Error(`line ${number} is outside ${where} (lines ${range.from}-${range.to})`)
     }
-    given.set(number, entry.syllables)
+    if (entry.language !== undefined && entry.language !== null && typeof entry.language !== 'string') {
+      throw new Error(`line ${number} language must be a language code such as "zh" or "en" (got ${JSON.stringify(entry.language)})`)
+    }
+    given.set(number, entry)
   }
   const missing = []
   for (let line = range.from; line <= range.to; line++) if (!given.has(line)) missing.push(line)
@@ -490,21 +518,28 @@ function lineSyllables(entries, lines, range, where, zhRules = true) {
   }
   /** @type {string[]} */
   const out = []
+  /** @type {string[]} */
+  const languages = []
   for (let line = range.from; line <= range.to; line++) {
     const phrase = lines[line - 1]
     const count = phrase.last - phrase.first + 1
-    const tokens = parseSyllables(given.get(line))
+    const entry = given.get(line)
+    const lineLanguage = parseLanguageCode(entry.language ?? '', { where: `line ${line} language`, optional: true })
+    const tokens = parseSyllables(entry.syllables)
     if (tokens.length !== count) {
       throw new Error(`line ${line} has ${count} note(s) but its "syllables" has ${tokens.length} syllable(s); give exactly ${count}, one per note`)
     }
     for (const [index, token] of tokens.entries()) {
-      if (zhRules && HANZI.test(token)) {
+      const noteIndex = phrase.first + index - range.first
+      const language = lineLanguage || storedLanguages[noteIndex] || requestLanguage
+      if (isZhLanguage(language) && HANZI.test(token)) {
         throw new Error(`line ${line} syllable ${index + 1} is ${JSON.stringify(token)}; the synth request carries these tokens verbatim, so write it as pinyin (for example "hang" for 行)`)
       }
+      out.push(token)
+      languages.push(language)
     }
-    out.push(...tokens)
   }
-  return out
+  return { syllables: out, languages }
 }
 
 /**
@@ -513,11 +548,12 @@ function lineSyllables(entries, lines, range, where, zhRules = true) {
  * @param {unknown} text Space-separated syllables, one per note.
  * @param {number} count How many notes the range has.
  * @param {string} where
- * @param {boolean} [zhRules] Refuse hanzi tokens (zh is pronunciation-as-input).
+ * @param {string} [requestLanguage] Request-level language, already normalized.
+ * @param {string[]} [storedLanguages] Per-note stored language overrides of the slice.
  * @returns {string[]}
- * @throws {Error} When the sequence is missing, of the wrong length, or holds a hanzi.
+ * @throws {Error} When the sequence is missing, of the wrong length, or holds a zh hanzi.
  */
-function flatSyllables(text, count, where, zhRules = true) {
+function flatSyllables(text, count, where, requestLanguage = '', storedLanguages = []) {
   const tokens = parseSyllables(text)
   if (tokens.length === 0) {
     throw new Error(`svs_sing needs "syllables" for ${where}: ${count} space-separated syllable(s), one per note (SP silences a note, AP makes it a breath)`)
@@ -525,9 +561,11 @@ function flatSyllables(text, count, where, zhRules = true) {
   if (tokens.length !== count) {
     throw new Error(`${where} has ${count} note(s) but the syllable sequence has ${tokens.length} syllable(s); give exactly ${count}`)
   }
-  const hanziIndex = zhRules ? tokens.findIndex((token) => HANZI.test(token)) : -1
-  if (hanziIndex >= 0) {
-    throw new Error(`syllable ${hanziIndex + 1} is ${JSON.stringify(tokens[hanziIndex])}; the synth request carries these tokens verbatim, so write that note as pinyin (for example "hang" for 行)`)
+  for (const [index, token] of tokens.entries()) {
+    const language = storedLanguages[index] || requestLanguage
+    if (isZhLanguage(language) && HANZI.test(token)) {
+      throw new Error(`syllable ${index + 1} is ${JSON.stringify(token)}; the synth request carries these tokens verbatim, so write that note as pinyin (for example "hang" for 行)`)
+    }
   }
   return tokens
 }
@@ -561,35 +599,13 @@ function breathNumbers(values, range, where) {
 
 /**
  * Split a synthesis syllable sequence on whitespace. Unlike `splitSyllables`
- * (which turns a lyric line into one token per hanzi), this keeps each token
- * intact: the caller decides the pronunciation, spaces decide the boundaries.
+ * (which turns a lyric line into one token per hanzi for zh), this keeps each
+ * token intact: the caller decides the pronunciation, spaces decide the
+ * boundaries.
  *
  * @param {unknown} text
  * @returns {string[]} One token per note.
  */
 function parseSyllables(text) {
   return String(text ?? '').trim().split(/\s+/).filter(Boolean)
-}
-
-/**
- * Split text into one syllable per note.
- *
- * CJK characters are one syllable each; other scripts split on whitespace, so
- * "la la" is two syllables and "晚风" is two as well.
- *
- * @param {string} text
- * @returns {string[]} Syllables.
- */
-export function splitSyllables(text) {
-  /** @type {string[]} */
-  const out = []
-  for (const token of String(text).split(/\s+/)) {
-    if (token.length === 0) continue
-    if (/[\u3400-\u9fff\uf900-\ufaff]/.test(token)) {
-      for (const char of token) out.push(char)
-    } else {
-      out.push(token)
-    }
-  }
-  return out
 }

@@ -243,10 +243,11 @@ async def check(folder, port):
     assert set(tools) == {'svs', 'svs_sing'}, tools
     assert 'jobId' not in sing.parameters['properties']
     assert 'lines' in sing.parameters['properties'], sing.parameters
-    assert sing.parameters['required'] == ['songId', 'lines', 'language']
+    assert sing.parameters['required'] == ['songId', 'lines']
     assert sing.execution_timeout == 60 and svs_cli.execution_timeout == 60
     assert song in await svs_cli.call(ctx, command='song list')
     assert 'sing: range' in await svs_cli.call(ctx, command=f'song brief {song}')
+    assert 'lang zh' in await svs_cli.call(ctx, command=f'song brief {song}')
     assert await svs_cli.call(ctx, command=f'annotations show {song}')  # a read, not a write
     assert await svs_cli.call(ctx, command='guide compose')
     assert 'compose' in await svs_cli.call(ctx, command='guide list')
@@ -396,6 +397,14 @@ async def check(folder, port):
         input=json.dumps({'title': '写谱测试', 'lines': [{'notes': 'C4:1 D4:1', 'lyrics': '啦 啦'}]})))
     assert composed['created'] is True and composed['songId'].startswith('sq_'), composed
     await write_tools['svs'].call(ctx, command=f"song delete {composed['songId']} --yes")
+    composed_en = json.loads(await write_tools['svs'].call(
+        ctx, command='compose --json',
+        input=json.dumps({'title': 'English Compose', 'language': 'en', 'lines': [
+            {'notes': 'C4:1 D4:1', 'lyrics': 'hel lo'},
+            {'notes': 'E4:1 F4:1', 'lyrics': '晚 风', 'language': 'zh'},
+        ]})))
+    assert composed_en['created'] is True and composed_en['notes'] == 4, composed_en
+    await write_tools['svs'].call(ctx, command=f"song delete {composed_en['songId']} --yes")
     skill_dir = home / 'fixture-skill'
     skill_dir.mkdir()
     (skill_dir / 'SKILL.md').write_text(
@@ -415,7 +424,7 @@ async def check(folder, port):
     proxy = web.web_rpc.__globals__['web_request']
     try:
         caps = await rpc(web, 'capabilities')
-        assert caps['songEditor'] == {'syllableEdits': True, 'annotations': True}, caps
+        assert caps['songEditor'] == {'syllableEdits': True, 'annotations': True, 'languages': True}, caps
         assert caps['writable'] is True, caps
         assert caps['importers'][0]['id'] == 'midi'
 
@@ -432,18 +441,22 @@ async def check(folder, port):
 
         edited = await rpc(web, 'edit', id=song, patch={
             'title': '页面改名', 'breaks': [], 'syllableEdits': [{'index': 0, 'syllable': '啦'}],
+            'language': 'en', 'languageEdits': [{'index': 0, 'language': 'zh'}],
             'annotations': [{'line': 1, 'kind': 'sing', 'text': '轻声'}],
         })
         assert edited['song']['title'] == '页面改名', edited
+        assert edited['song']['language'] == 'en', edited
         assert edited['song']['annotations'] == 1, edited
         stored = json.loads(subprocess.check_output([
             'node', folder / 'vendor/bin/svs.mjs', '--data-dir', home, 'song', 'show', song, '--json']))
         assert stored['title'] == '页面改名' and stored['lines'] == 1, stored
+        assert stored['language'] == 'en', stored
         assert stored['annotations'][0]['text'] == '轻声', stored
 
         # Symbol edits go through the same atomic core edit.
         reread = await rpc(web, 'song', id=song)
         assert reread['song']['notes'][0]['syllable'] == '啦', reread
+        assert reread['song']['notes'][0]['language'] == 'zh', reread
 
         config = await rpc(web, 'config.get')
         assert 'dcsynthToken' not in config and config['synthProvider'] == 'http', config

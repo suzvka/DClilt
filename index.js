@@ -245,7 +245,7 @@ async function route(service, req, res) {
   }
 
   if (path === '/api/capabilities' && req.method === 'GET') {
-    sendJson(res, 200, { ...service.capabilities(readConfig().synthProvider), songEditor: { syllableEdits: true, annotations: true } })
+    sendJson(res, 200, { ...service.capabilities(readConfig().synthProvider), songEditor: { syllableEdits: true, annotations: true, languages: true } })
     return
   }
 

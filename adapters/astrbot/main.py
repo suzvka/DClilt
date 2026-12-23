@@ -275,11 +275,12 @@ class SingingPlugin(Star):
         for spec in specs:
             name = spec['name']
             if name == 'svs_sing':
-                spec['parameters']['required'] = ['songId', 'lines', 'language']
+                spec['parameters']['required'] = ['songId', 'lines']
                 spec['parameters']['properties']['songId']['description'] = '歌曲 id 或歌名（精确或不歧义的前缀）'
                 spec['description'] = (
                     '异步提交演唱任务，按行提交歌词：lines 为每行一项 {"line": 2, "syllables": "wan feng chuan guo"}，'
-                    '每行一个音符一个发音音节，数量必须与该行音符数一致；必须显式传 language（歌词语言短码，如 zh、en，须为所选声库支持的演唱语言）：'
+                    '每行一个音符一个发音音节，数量必须与该行音符数一致；language 可选（歌词语言短码，如 zh、en），省略时用歌曲默认语言（song brief 会列出），'
+                    'lines[].language 可逐行覆盖以混唱；须为所选声库支持的演唱语言：'
                     'zh 写无声调拼音（汉字被拒），en 写英文音节（一音符一音节、多音节词拆开填写，如 "hel lo"），其他语言同理；'
                     '休止写 SP、呼吸写 AP。'
                     '行号、每行音符数与 range 取自 svs 的 "song brief <id 或歌名>"；不传 range 时按 lines 覆盖的行推断。'
@@ -406,7 +407,7 @@ class SingingPlugin(Star):
     async def _rpc(self, op, payload):
         if op == 'capabilities':
             value = dict(await self._api('capabilities') or {})
-            value['songEditor'] = {'syllableEdits': True, 'annotations': True}
+            value['songEditor'] = {'syllableEdits': True, 'annotations': True, 'languages': True}
             value['writable'] = self._can_write()
             return value
         if op == 'songs':

@@ -6,7 +6,7 @@
  *
  * ```
  * examples/<name>/song.json    one stored song record (canonical ScoreDoc +
- *                              breaks + host metadata, library version 6)
+ *                              breaks + host metadata, library version 7)
  * examples/<name>/source.mid   original score bytes named by `source.sha256`
  * ```
  *

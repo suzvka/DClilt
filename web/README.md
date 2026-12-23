@@ -50,6 +50,8 @@ Tokens never round-trip: `getConfig`/`saveConfig` return
   expectedUpdatedAt,            // optimistic concurrency
   breaks: [4, 8],               // 0-based note indices that start a line
   syllableEdits: [{ index, syllable }],
+  language,                     // song default language, only when changed
+  languageEdits: [{ index, language }],  // sparse note overrides; "" clears; only when changed
   tempo,                        // BPM, only when changed
   title,                        // only when changed
   intro,                        // only when changed
@@ -64,6 +66,12 @@ moving a break remaps a hint to the new line containing the first note of its
 old line, matching the core edit. New imports start as one line — the toolbar's
 **按静音自动分句** button applies a silence threshold explicitly, while
 **整篇填词** fills every note at once and **调整 BPM** edits the tempo.
+
+The song language (default `zh`) and per-line language choices are saved through
+`language` / `languageEdits`; `capabilities.songEditor.languages` must be `true`
+before those controls persist. The editor splits lyrics by each line's language
+and the settings voicebank card reports the languages from `listVoicebanks`
+(`singingLanguages`, `defaultLanguage`, `lexiconLanguages`).
 
 ## Theming
 

@@ -7,14 +7,16 @@
  * (`R:beats` for a rest). Notes are laid end to end on one monophonic timeline,
  * so a caller never computes `start` and two notes can never share a beat. A
  * line written without `lyrics` gets the default lyric on each of its notes,
- * so the stored score still has one syllable per note. The result is an
- * ordinary stored song — canonical `ScoreDoc` plus explicit `breaks` — and
- * every existing verb (song brief, lyrics, breaks, annotations, svs edit,
- * svs_sing) works on it unchanged.
+ * so the stored score still has one syllable per note. `language` sets the
+ * song default language (default "zh") and a line may override it, so one
+ * song can mix languages; syllables split by character only on zh lines. The
+ * result is an ordinary stored song — canonical `ScoreDoc` plus explicit
+ * `breaks` — and every existing verb (song brief, lyrics, breaks, annotations,
+ * svs edit, svs_sing) works on it unchanged.
  *
- * The song id derives from the score itself (title, tempo, meter, lines and
- * their notes/lyrics), so the same score written twice returns the existing
- * song instead of storing a copy. `intro` and per-line annotations are
+ * The song id derives from the score itself (title, tempo, meter, language and
+ * lines with their notes/lyrics), so the same score written twice returns the
+ * existing song instead of storing a copy. `intro` and per-line annotations are
  * metadata around that score and do not take part in the identity.
  *
  * @module svs/core/compose
@@ -25,7 +27,8 @@ import { DOC_TICKS_PER_BEAT, hydrateSong, scoreDurationSeconds } from './documen
 import { MAX_INTRO, MAX_TITLE, getSong, putSong, readConfig } from './library.js'
 import { pitchName, pitchNumber } from './midi.js'
 import { MAX_ANNOTATION_TEXT, normalizeAnnotations } from './annotations.js'
-import { DEFAULT_LYRIC, PIPELINE_VERSION, splitSyllables } from './score.js'
+import { PIPELINE_VERSION } from './score.js'
+import { DEFAULT_LANGUAGE, defaultLyricFor, parseLanguageCode, splitSyllables } from './languages.js'
 import { MIN_REST_BEATS } from './compile.js'
 
 /** Most lines one composed song may have. */
@@ -135,7 +138,7 @@ function parseBeats(text, where, token) {
  * the library untouched and its message tells the caller which line or field
  * to fix.
  *
- * @param {unknown} payload `{ title, bpm?, meter?, intro?, lines: [{ notes, lyrics?, annotation? }] }`
+ * @param {unknown} payload `{ title, bpm?, meter?, language?, intro?, lines: [{ notes, lyrics?, language?, annotation? }] }`
  * @returns {{ record: object, warnings: string[] }}
  * @throws {Error} On a missing field, an unreadable token, a lyric mismatch, a rest before the first note or after the last one, or a broken limit.
  */
@@ -157,6 +160,12 @@ export function buildComposedSong(payload) {
     bpm = Math.max(1, Math.round(value))
   }
   const meter = parseMeter(input.meter)
+  let songLanguage = DEFAULT_LANGUAGE
+  if (input.language !== undefined && input.language !== null && input.language !== '') {
+    if (typeof input.language !== 'string') throw new Error('language must be a language code such as "zh" or "en"')
+    songLanguage = parseLanguageCode(input.language, { where: 'language' })
+  }
+  let languageGiven = songLanguage !== DEFAULT_LANGUAGE
 
   let intro = ''
   if (input.intro !== undefined && input.intro !== null) {
@@ -180,7 +189,7 @@ export function buildComposedSong(payload) {
   const breaks = []
   /** @type {object[]} */
   const annotationInputs = []
-  /** @type {{ notes: string[], lyrics: string[] | null }[]} */
+  /** @type {{ notes: string[], lyrics: string[], language?: string }[]} */
   const canonicalLines = []
   let cursor = 0
   let noteCount = 0
@@ -205,13 +214,21 @@ export function buildComposedSong(payload) {
     const lineNotes = events.filter((event) => event.kind === 'note')
     if (lineNotes.length === 0) throw new Error(`${where} has only rests; every line needs at least one note`)
 
+    let lineLanguage = ''
+    if (entry.language !== undefined && entry.language !== null && entry.language !== '') {
+      if (typeof entry.language !== 'string') throw new Error(`${where} language must be a language code such as "zh" or "en"`)
+      lineLanguage = parseLanguageCode(entry.language, { where: `${where} language` })
+      languageGiven = true
+    }
+    const effectiveLanguage = lineLanguage || songLanguage
+
     /** @type {string[] | null} */
     let givenSyllables = null
     if (entry.lyrics !== undefined && entry.lyrics !== null) {
       if (typeof entry.lyrics !== 'string') throw new Error(`${where} lyrics must be a string`)
       const text = entry.lyrics.trim()
       if (text !== '') {
-        givenSyllables = splitSyllables(text)
+        givenSyllables = splitSyllables(text, effectiveLanguage)
         if (givenSyllables.length !== lineNotes.length) {
           throw new Error(`${where} has ${lineNotes.length} note(s) but "lyrics" has ${givenSyllables.length} syllable(s); give exactly ${lineNotes.length}, one per note`)
         }
@@ -220,7 +237,7 @@ export function buildComposedSong(payload) {
     // A line written without lyrics still needs one syllable per note: the
     // default keeps every created score complete for song brief and singing.
     const syllables = givenSyllables === null
-      ? lineNotes.map(() => DEFAULT_LYRIC)
+      ? lineNotes.map(() => defaultLyricFor(effectiveLanguage))
       : givenSyllables
 
     let annotationText = ''
@@ -257,11 +274,17 @@ export function buildComposedSong(payload) {
       const lyric = syllables[syllableIndex]
       syllableIndex += 1
       if (givenSyllables !== null) lyricNoteCount += 1
-      docNotes.push({ id, start: cursor, length: ticks, midi: event.midi, lyric, pinyin: '', groupId: id })
+      docNotes.push({
+        id, start: cursor, length: ticks, midi: event.midi, lyric, pinyin: '', groupId: id,
+        ...(effectiveLanguage !== songLanguage ? { language: effectiveLanguage } : {}),
+      })
       cursor += ticks
       canonical.push(`n:${event.midi}:${round6(event.beats)}`)
     }
-    canonicalLines.push({ notes: canonical, lyrics: syllables })
+    canonicalLines.push({
+      notes: canonical, lyrics: syllables,
+      ...(effectiveLanguage !== songLanguage ? { language: effectiveLanguage } : {}),
+    })
   })
 
   if (noteCount === 0) throw new Error('compose produced no notes; every line needs at least one note')
@@ -275,7 +298,11 @@ export function buildComposedSong(payload) {
   const annotations = annotationInputs.length === 0 ? [] : normalizeAnnotations(annotationInputs, input.lines.length)
   const score = { version: 1, name: title, tempo: bpm, ticksPerBeat: DOC_TICKS_PER_BEAT, notes: docNotes }
   const identity = createHash('sha256')
-    .update(JSON.stringify({ title, bpm, meter, lines: canonicalLines }))
+    .update(JSON.stringify({
+      title, bpm, meter,
+      ...(songLanguage !== DEFAULT_LANGUAGE ? { language: songLanguage } : {}),
+      lines: canonicalLines,
+    }))
     .digest('hex')
   const config = readConfig()
   const now = new Date().toISOString()
@@ -283,6 +310,7 @@ export function buildComposedSong(payload) {
     id: `sq_${identity.slice(0, 10)}`,
     title,
     intro,
+    language: songLanguage,
     source: { format: 'composed', name: 'written', bytes: 0, importer: 'composed' },
     candidate: { id: 'composed', label: 'written' },
     score,
@@ -297,6 +325,7 @@ export function buildComposedSong(payload) {
     manual: {
       lines: true,
       ...(lyricNoteCount > 0 ? { lyrics: true } : {}),
+      ...(languageGiven ? { languages: true } : {}),
       ...(annotations.length > 0 ? { annotations: true } : {}),
     },
     diagnostics: [],
@@ -355,7 +384,7 @@ export function renderComposed(value) {
     ? `Wrote ${value.songId} "${value.title}" — ${size}.`
     : `${value.songId} "${value.title}" already holds this score (${size}); nothing new was stored — edit it instead of composing it again.`
   const warning = value.warning === undefined ? '' : `\nWarning: ${value.warning}`
-  return `${head}${warning}\nNext: svs song brief ${value.songId} for the range and syllable counts, then svs_sing with an explicit language and one syllable per note.`
+  return `${head}${warning}\nNext: svs song brief ${value.songId} for the range and syllable counts, then svs_sing with one syllable per note (language defaults to the song's).`
 }
 
 /**

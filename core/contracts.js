@@ -26,6 +26,9 @@
  * @property {number} start Start in beats from the first sounded note.
  * @property {number} dur Duration in beats.
  * @property {string} [syllable] Lyric syllable carried by this note.
+ * @property {string} [language] Per-note language override (short code, e.g. "en");
+ *   absent means the song's default language. Only kept when it differs from
+ *   the song language.
  *
  * This is the beat-note view used by importers, operations, compilation and
  * the panel. The stored song document is a neutral `ScoreDoc` (`score`), and
@@ -145,8 +148,9 @@
  * @property {number} bpm
  * @property {[number, number]} meter
  * @property {string} [voice] Voicebank id for providers that use one (e.g. DCsynth singer).
- * @property {string} [language] Lyric language (short code, e.g. "zh", "en"); omitted lets
- *   the provider pick the voicebank's default language.
+ * @property {string} [language] Request-level lyric language (short code, e.g. "zh", "en");
+ *   omitted lets the provider pick the voicebank's default language. A note's
+ *   own `language` overrides it for that note (mixed-language singing).
  * @property {{ rests: number, breaths: number, shortened: number }} [timing] What the compiler inserted or cut short.
  * @property {{ first: number, last: number }[]} [segments] Where the request may be cut, as inclusive
  *   ranges of `notes`. The rest between two ranges is not sent to the service: the

@@ -4,6 +4,7 @@ import { buildLines, breaksOf, buildSong, segmentLines, withDefaultLyrics } from
 import { beatNotesOfDoc } from './document.js'
 import { annotationCount, normalizeAnnotations } from './annotations.js'
 import { ERROR_CODES, svsError } from './errors.js'
+import { DEFAULT_LANGUAGE, defaultLyricFor, normalizeLanguage, parseLanguageCode } from './languages.js'
 
 function songIdOf(sha256, candidateId, transpose) {
   return `sq_${createHash('sha256').update(`${sha256}:${candidateId}:${transpose}`).digest('hex').slice(0, 10)}`
@@ -41,11 +42,19 @@ export function preview(service, body) {
     name: typeof body.name === 'string' ? body.name : 'preview',
     ...(typeof body.importer === 'string' && body.importer !== '' ? { importerId: body.importer } : {}),
   })
+  let songLanguage = DEFAULT_LANGUAGE
+  if (body.language !== undefined && body.language !== null && body.language !== '') {
+    try {
+      songLanguage = parseLanguageCode(body.language, { where: 'language' })
+    } catch (error) {
+      throw svsError(ERROR_CODES.INVALID, error instanceof Error ? error.message : String(error))
+    }
+  }
   const transpose = Number(body.transpose) || 0
   const requested = Number(body.gapBeats)
   const gapBeats = Number.isFinite(requested) && requested > 0 ? requested : config.phraseGapBeats
   const { notes: rawNotes } = imported.materialize(candidateId, { transpose })
-  const notes = withDefaultLyrics(rawNotes)
+  const notes = withDefaultLyrics(rawNotes, (note) => defaultLyricFor(note.language || songLanguage))
   const lines = Array.isArray(body.breaks)
     ? buildLines(notes, body.breaks)
     : segmentLines(notes, gapBeats)
@@ -56,6 +65,7 @@ export function preview(service, body) {
       start: note.start,
       dur: note.dur,
       ...(note.syllable === undefined ? {} : { syllable: note.syllable }),
+      ...(normalizeLanguage(note.language) === '' ? {} : { language: normalizeLanguage(note.language) }),
     })),
     lines: lines.map(publicLine),
     gapBeats,
@@ -76,6 +86,14 @@ export function learn(service, body) {
   if (typeof candidateId !== 'string' || candidateId === '') { throw svsError(ERROR_CODES.INVALID, 'candidateId is required') }
   const bytes = readStoredSource(sha256)
   if (bytes === undefined) { throw svsError(ERROR_CODES.NOT_FOUND, 'that upload is not in the source cache; upload the file again') }
+  let songLanguage
+  if (body.language !== undefined && body.language !== null && body.language !== '') {
+    try {
+      songLanguage = parseLanguageCode(body.language, { where: 'language' })
+    } catch (error) {
+      throw svsError(ERROR_CODES.INVALID, error instanceof Error ? error.message : String(error))
+    }
+  }
   const importerId = typeof body.importer === 'string' && body.importer !== '' ? body.importer : undefined
   const { importer, imported } = service.import(bytes, { name: typeof body.name === 'string' ? body.name : 'upload', ...(importerId === undefined ? {} : { importerId }) })
   const id = songIdOf(sha256, candidateId, Number(transpose) || 0)
@@ -88,6 +106,7 @@ export function learn(service, body) {
     id,
     title: typeof title === 'string' && title.trim() !== '' ? title.trim().slice(0, MAX_TITLE) : 'Untitled',
     intro: typeof body.intro === 'string' ? body.intro.slice(0, MAX_INTRO) : '',
+    ...(songLanguage === undefined ? {} : { language: songLanguage }),
     source: { sha256, name: typeof body.name === 'string' ? body.name : '', bytes: bytes.byteLength, importer: importer.id },
     imported,
     candidateId,
@@ -97,6 +116,7 @@ export function learn(service, body) {
     phraseGapBeats: config.phraseGapBeats,
   })
   applySyllableEdits(built.song, body.syllableEdits)
+  applyLanguageEdits(built.song, body.languageEdits)
   if (body.annotations !== undefined) {
     built.song.annotations = normalizeAnnotations(body.annotations, built.song.lines.length)
     built.song.manual = { ...(built.song.manual ?? {}), annotations: true }
@@ -141,6 +161,45 @@ export function applySyllableEdits(song, edits) {
   song.manual = { ...song.manual, lyrics: true }
 }
 
+/** Apply a sparse, note-indexed language patch; an empty code clears the override. */
+export function applyLanguageEdits(song, edits) {
+  if (edits === undefined) return
+  const doc = song.score
+  if (!Array.isArray(edits) || edits.length > doc.notes.length) throw new Error('语言修改必须是有效的音符列表。')
+  if (edits.length === 0) return
+  const seen = new Set()
+  /** @type {Map<number, string>} */
+  const changes = new Map()
+  for (const edit of edits) {
+    const { index, language } = edit ?? {}
+    if (!Number.isInteger(index) || index < 0 || index >= doc.notes.length || seen.has(index)) {
+      throw new Error('语言修改的音符编号无效或重复。')
+    }
+    if (typeof language !== 'string') throw new Error(`音符 ${index + 1} 的语言必须是语言代码。`)
+    seen.add(index)
+    changes.set(index, parseLanguageCode(language, { where: `note ${index + 1} language`, optional: true }))
+  }
+  const songLanguage = normalizeLanguage(song.language) || DEFAULT_LANGUAGE
+  const notes = doc.notes.map((note, index) => {
+    if (!changes.has(index)) return note
+    const language = changes.get(index)
+    if (!language || language === songLanguage) {
+      if (note.language === undefined) return note
+      const { language: _dropped, ...rest } = note
+      return rest
+    }
+    if (note.language === language) return note
+    return { ...note, language }
+  })
+  const breaks = Array.isArray(song.breaks)
+    ? song.breaks
+    : (Array.isArray(song.lines) ? breaksOf(song.lines) : [])
+  song.score = { ...doc, notes }
+  song.breaks = [...breaks]
+  song.lines = buildLines(beatNotesOfDoc(song.score), song.breaks)
+  song.manual = { ...song.manual, languages: true }
+}
+
 /**
  * @param {any} song
  * @returns {object} Panel-facing summary without the note list.
@@ -150,6 +209,7 @@ export function publicSong(song) {
     id: song.id,
     title: song.title,
     intro: song.intro ?? '',
+    language: normalizeLanguage(song.language) || DEFAULT_LANGUAGE,
     line: song.candidate?.label ?? '',
     format: song.source?.format ?? '',
     notes: (song.score?.notes ?? song.notes).length,

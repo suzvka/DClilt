@@ -168,6 +168,7 @@ try {
   const { SvsService } = await import('../core/service.js')
   const { midiImporter } = await import('../core/import/midi-importer.js')
   const score = await import('../core/score.js')
+  const languages = await import('../core/languages.js')
   const library = await import('../core/library.js')
   const annotations = await import('../core/annotations.js')
   const { createMockSynth } = await import('../core/synth/mock.js')
@@ -332,6 +333,31 @@ try {
     assert.equal(song.notes[0].syllable, '晚')
     assert.equal(song.notes[8].syllable, '呐')
     assert.equal(song.score.notes[8].lyric, '呐')
+  })
+  await check('language helpers normalize codes, split by language and pick default lyrics', () => {
+    assert.equal(languages.DEFAULT_LANGUAGE, 'zh')
+    assert.equal(languages.normalizeLanguage(' EN '), 'en')
+    assert.equal(languages.parseLanguageCode('zh'), 'zh')
+    assert.equal(languages.parseLanguageCode('', { optional: true }), '')
+    assert.throws(() => languages.parseLanguageCode(''), /language code/)
+    assert.throws(() => languages.parseLanguageCode('123'), /not a language code/)
+    assert.throws(() => languages.parseLanguageCode('x'.repeat(25)), /not a language code/)
+    assert.equal(languages.defaultLyricFor('zh'), '呐')
+    assert.equal(languages.defaultLyricFor('en'), 'la')
+    assert.equal(languages.defaultLyricFor('ja'), 'la')
+    assert.deepEqual(languages.splitSyllables('晚 风 hello', 'zh'), ['晚', '风', 'hello'])
+    assert.deepEqual(languages.splitSyllables('晚风 hello', 'zh'), ['晚', '风', 'hello'])
+    assert.deepEqual(languages.splitSyllables('晚风 hello', 'en'), ['晚风', 'hello'])
+  })
+  await check('buildSong stores the song language and uses it for default lyrics', () => {
+    const source = { sha256: 'e'.repeat(64), name: 'test.mid', bytes: midi.byteLength, importer: 'midi' }
+    assert.equal(song.language, 'zh')
+    const en = score.buildSong({ id: 'sq_lang_en', title: 'English', source, imported, candidateId: 't1c0', language: 'EN' }).song
+    assert.equal(en.language, 'en')
+    assert.equal(en.notes[0].syllable, '晚')
+    assert.equal(en.notes[8].syllable, 'la')
+    assert.equal(en.score.notes[8].lyric, 'la')
+    assert.throws(() => score.buildSong({ id: 'sq_bad_lang', title: 'Bad', source, imported, candidateId: 't1c0', language: 'bad code' }), /language/)
   })
 
   console.log('\nmidi exporter')
@@ -539,6 +565,31 @@ try {
     // Omitted language stays off the request (legacy direct callers).
     const legacy = score.singPayload(song, song.notes, song.lines, { range: 'p2', syllables: 'la la la la' })
     assert.equal('language' in legacy, false)
+  })
+  await check('per-line and per-note languages drive mixed-language payloads', () => {
+    const oneEn = song.notes.map((note, index) => (index === 9 ? { ...note, language: 'en' } : note))
+    const mixed = score.singPayload(song, oneEn, song.lines, { range: 'p2', language: 'zh', syllables: 'la 行 la la' })
+    assert.equal('language' in mixed.notes[0], false)
+    assert.equal(mixed.notes[1].syllable, '行')
+    assert.equal(mixed.notes[1].language, 'en')
+    const byLine = score.singPayload(song, song.notes, song.lines, {
+      range: 'p2', language: 'zh',
+      lyrics: [{ line: 2, syllables: 'la 行 la la', language: 'EN' }],
+    })
+    assert.equal(byLine.language, 'zh')
+    assert.equal(byLine.notes[1].language, 'en')
+    assert.equal(byLine.notes[1].syllable, '行')
+    const storedOnly = score.singPayload(song, oneEn, song.lines, { range: 'p2', syllables: 'la 行 la la' })
+    assert.equal('language' in storedOnly.notes[0], false)
+    assert.equal(storedOnly.notes[1].language, 'en')
+    assert.equal(storedOnly.notes[1].syllable, '行')
+    assert.throws(() => score.singPayload(song, song.notes, song.lines, {
+      range: 'p2', language: 'en',
+      lyrics: [{ line: 2, syllables: 'la 行 la la', language: 'zh' }],
+    }), /line 2 syllable 2 is "行"/)
+    assert.throws(() => score.singPayload(song, song.notes, song.lines, {
+      range: 'p2', lyrics: [{ line: 2, syllables: 'la la la la', language: 'bad code' }],
+    }), /line 2 language/)
   })
   await check('puts a breath in the silence a line boundary leaves', () => {
     const request = score.singPayload(song, song.notes, song.lines, { lyrics: lineEntries(), breatheAfter: [8] })
@@ -752,6 +803,32 @@ try {
         .then(() => undefined, (failure) => failure)
       assert.equal(error.retryable, undefined)
       assert.match(error.message, /HTTP 400/)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+  await check('DCsynth marks a streaming 5xx error event as worth another attempt', async () => {
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = async () => new Response(`${JSON.stringify({ type: 'error', problem: { code: 'E_AUTH_UNAVAILABLE', message: '认证服务暂不可用，请稍后重试', status: 503 } })}\n`, { headers: { 'content-type': 'application/x-ndjson' } })
+    try {
+      const provider = createDcsynthSynth(() => ({ dcsynthBaseUrl: 'https://example.test', dcsynthSinger: 'bank', dcsynthToken: 'test' }))
+      const error = await provider.synthesize({ notes: [{ midi: 72, start: 0, dur: 1, syllable: 'wan' }], lyrics: 'wan', bpm: 120, meter: [4, 4] }, new AbortController().signal)
+        .then(() => undefined, (failure) => failure)
+      assert.equal(error.retryable, true)
+      assert.match(error.message, /E_AUTH_UNAVAILABLE/)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+  await check('DCsynth does not retry a streaming 4xx error event', async () => {
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = async () => new Response(`${JSON.stringify({ type: 'error', problem: { code: 'E_PROJECT_INVALID', message: 'bad score', status: 422 } })}\n`, { headers: { 'content-type': 'application/x-ndjson' } })
+    try {
+      const provider = createDcsynthSynth(() => ({ dcsynthBaseUrl: 'https://example.test', dcsynthSinger: 'bank', dcsynthToken: 'test' }))
+      const error = await provider.synthesize({ notes: [{ midi: 72, start: 0, dur: 1, syllable: 'wan' }], lyrics: 'wan', bpm: 120, meter: [4, 4] }, new AbortController().signal)
+        .then(() => undefined, (failure) => failure)
+      assert.equal(error.retryable, undefined)
+      assert.match(error.message, /E_PROJECT_INVALID/)
     } finally {
       globalThis.fetch = originalFetch
     }
@@ -970,6 +1047,46 @@ try {
       else process.env.TEST_DCSYNTH_TOKEN2 = previous
     }
   })
+  await check('DCsynth forwards per-note language overrides and applies zh rules per note', async () => {
+    const previous = process.env.TEST_DCSYNTH_TOKEN3
+    process.env.TEST_DCSYNTH_TOKEN3 = 'test-token'
+    const originalFetch = globalThis.fetch
+    const bodies = []
+    globalThis.fetch = async (url, options) => {
+      bodies.push(JSON.parse(options.body))
+      return new Response(JSON.stringify({ type: 'result', audio: { sampleRate: 8000, channels: 1, samples: [0] } }), { headers: { 'content-type': 'application/json' } })
+    }
+    try {
+      const provider = createDcsynthSynth(() => ({ dcsynthBaseUrl: 'https://example.test', dcsynthSinger: 'bank', synthKeyEnv: 'TEST_DCSYNTH_TOKEN3' }))
+      await provider.synthesize({
+        notes: [
+          { midi: 72, start: 0, dur: 1, syllable: 'wan', language: 'zh' },
+          { midi: 72, start: 1, dur: 1, syllable: 'hello', language: 'en' },
+        ],
+        lyrics: 'wan hello', bpm: 120, meter: [4, 4], language: 'en',
+      }, new AbortController().signal)
+      assert.equal(bodies[0].language, 'en')
+      assert.deepEqual(bodies[0].notes, [
+        { lyric: 'wan', midi: 72, duration: 0.5, language: 'zh' },
+        { lyric: 'hello', midi: 72, duration: 0.5, language: 'en' },
+      ])
+      // A hanzi on an en note is allowed even when the request language is zh.
+      await provider.synthesize({
+        notes: [{ midi: 72, start: 0, dur: 1, syllable: '行', language: 'en' }],
+        lyrics: '行', bpm: 120, meter: [4, 4], language: 'zh',
+      }, new AbortController().signal)
+      assert.equal(bodies[1].notes[0].language, 'en')
+      // A hanzi on a zh-overridden note inside an en request is refused.
+      await assert.rejects(() => provider.synthesize({
+        notes: [{ midi: 72, start: 0, dur: 1, syllable: '行', language: 'zh' }],
+        lyrics: '行', bpm: 120, meter: [4, 4], language: 'en',
+      }, new AbortController().signal), /第 1 个音符的音节是汉字/)
+    } finally {
+      globalThis.fetch = originalFetch
+      if (previous === undefined) delete process.env.TEST_DCSYNTH_TOKEN3
+      else process.env.TEST_DCSYNTH_TOKEN3 = previous
+    }
+  })
   await check('WAV PCM clamps to signed 16-bit range', () => {
     const wav = encodeWav([-2, 2], 8000)
     const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength)
@@ -1044,6 +1161,8 @@ try {
     const base = { notes: [{ midi: 60, start: 0, dur: 1, syllable: 'la' }], lyrics: 'la', bpm: 120, meter: [4, 4] }
     assert.notEqual(phraseSignature('dcsynth', { ...base, language: 'zh' }), phraseSignature('dcsynth', { ...base, language: 'en' }))
     assert.equal(phraseSignature('dcsynth', { ...base, language: 'zh' }), phraseSignature('dcsynth', { ...base, language: 'zh' }))
+    const perNote = { ...base, notes: [{ ...base.notes[0], language: 'en' }] }
+    assert.notEqual(phraseSignature('dcsynth', perNote), phraseSignature('dcsynth', base))
   })
   await check('asks for no lead longer than the rest before the phrase', async () => {
     const provider = levels()
@@ -1259,8 +1378,9 @@ try {
   })
   await check('stores the score as a ScoreDoc with breaks only', () => {
     const raw = JSON.parse(readFileSync(join(tempHome, 'svs', 'library.json'), 'utf8'))
-    assert.equal(raw.version, 6)
+    assert.equal(raw.version, 7)
     const record = raw.songs.find((entry) => entry.id === song.id)
+    assert.equal(record.language, 'zh')
     assert.equal(record.notes, undefined)
     assert.equal(record.bpm, undefined)
     assert.equal(record.lines, undefined)
@@ -1371,7 +1491,7 @@ try {
       assert.deepEqual(migrated.lines.map((line) => [line.first, line.last]), current.lines.map((line) => [line.first, line.last]))
       library.writeLibrary(library.readLibrary())
       const raw = JSON.parse(readFileSync(path, 'utf8'))
-      assert.equal(raw.version, 6)
+      assert.equal(raw.version, 7)
       assert.equal(raw.songs[0].score.version, 1)
       assert.equal(raw.songs[0].notes, undefined)
       assert.equal(raw.songs[0].bpm, undefined)
@@ -1394,9 +1514,27 @@ try {
       assert.deepEqual(migrated.lines.map((line) => [line.first, line.last]), current.lines.map((line) => [line.first, line.last]))
       library.writeLibrary(library.readLibrary())
       const raw = JSON.parse(readFileSync(path, 'utf8'))
-      assert.equal(raw.version, 6)
+      assert.equal(raw.version, 7)
       assert.equal(raw.songs[0].lines, undefined)
       assert.deepEqual(raw.songs[0].breaks, [8])
+    } finally {
+      writeFileSync(path, original, 'utf8')
+    }
+  })
+  await check('migrates a version-6 library by defaulting the song language to zh', () => {
+    const path = join(tempHome, 'svs', 'library.json')
+    const original = readFileSync(path, 'utf8')
+    const current = library.getSong(song.id)
+    const legacy = JSON.parse(JSON.stringify(current))
+    delete legacy.language
+    try {
+      writeFileSync(path, JSON.stringify({ version: 6, songs: [legacy] }), 'utf8')
+      const migrated = library.getSong(song.id)
+      assert.equal(migrated.language, 'zh')
+      library.writeLibrary(library.readLibrary())
+      const raw = JSON.parse(readFileSync(path, 'utf8'))
+      assert.equal(raw.version, 7)
+      assert.equal(raw.songs[0].language, 'zh')
     } finally {
       writeFileSync(path, original, 'utf8')
     }
@@ -1496,6 +1634,10 @@ try {
   await check('parseLyricBlocks rejects an unclosed block', () => {
     assert.throws(() => parseLyricBlocks('# START_UPDATE 1\n啊啊'), /never closed/)
   })
+  await check('parseLyricBlocks carries an optional language after the line number', () => {
+    assert.deepEqual(parseLyricBlocks('# START_UPDATE 2 en\nla la la\n# END_UPDATE'), [{ line: 2, text: 'la la la', language: 'en' }])
+    assert.deepEqual(parseLyricBlocks('# START_UPDATE\n3 zh\n啊啊\n# END_UPDATE'), [{ line: 3, text: '啊啊', language: 'zh' }])
+  })
   await check('parseLines expands ranges and rejects out-of-range lines', () => {
     assert.deepEqual(score.parseLines('1,3-5', 5), [1, 3, 4, 5])
     assert.throws(() => score.parseLines('6', 5), /outside this song \(1\.\.5\)/)
@@ -1546,6 +1688,7 @@ try {
     assert.match(output, /song breaks/)
     assert.match(output, /annotations add/)
     assert.match(output, /START_UPDATE/)
+    assert.match(output, /song language/)
     assert.match(output, /1-based/)
   })
   await check('svs caps lists the registered surfaces', async () => {
@@ -1567,6 +1710,7 @@ try {
   await check('svs song brief is the one screen a singer needs', async () => {
     const output = await run(`song brief ${song.id}`)
     assert.match(output, /· 2 lines · 12 notes · /)
+    assert.match(output, /· lang zh ·/)
     assert.match(output, /^1│ 晚风穿过旧站台啊 {2}\(8 notes · 1–8\) · rest@8 1s$/m)
     assert.match(output, /^2│ .*\(4 notes · 9–12\)/m)
     assert.match(output, /^sing: range "p1\.\.p2" · 2 entries · syllables 8\/4 · breathe 8$/m)
@@ -1595,6 +1739,20 @@ try {
     assert.equal(library.getSong(song.id).intro, '普通简介')
     await run(`song intro ${song.id}`)
     assert.equal(library.getSong(song.id).intro, '')
+  })
+  await check('svs song language reads and sets the default language', async () => {
+    const copy = library.copySong(song.id, { title: 'Lang Song' })
+    try {
+      assert.match(await run(`song language ${copy.id}`), /sings in zh/)
+      assert.match(await run(`song language ${copy.id} EN`), /language to en/)
+      assert.equal(library.getSong(copy.id).language, 'en')
+      assert.equal(JSON.parse(await run(`song language ${copy.id} --json`)).language, 'en')
+      assert.match(await run(`song show ${copy.id}`), /language: en/)
+      await assert.rejects(() => run(`song language ${copy.id} 123`), /not a language code/)
+      assert.equal(library.getSong(copy.id).language, 'en')
+    } finally {
+      library.removeSong(copy.id)
+    }
   })
   await check('svs song copy makes an independent song', async () => {
     const output = await run(`song copy ${song.id} --title 副本`)
@@ -1737,6 +1895,29 @@ try {
     )
     assert.deepEqual(library.getSong(song.id).lines.map((phrase) => phrase.lyric), before)
   })
+  await check('svs lyrics update changes a line language and splits by it', async () => {
+    await run(`lyrics update ${song.id}`, '# START_UPDATE 2 en\nla li lu le\n# END_UPDATE')
+    let stored = library.getSong(song.id)
+    assert.equal(stored.lines[1].lyric, 'lalilule')
+    assert.equal(stored.notes[8].language, 'en')
+    assert.equal(stored.notes[11].language, 'en')
+    assert.match(await run(`lyrics show ${song.id}`), /2│ lalilule {2}\(4 notes · 9–12 · lang en\)/)
+    assert.match(await run(`song brief ${song.id}`), /^2│ .*\(4 notes · 9–12\) · lang en/m)
+    const shown = JSON.parse(await run(`lyrics show ${song.id} --json`))
+    assert.equal(shown.language, 'zh')
+    assert.equal(shown.lines[1].language, 'en')
+    // A block without a language keeps the stored line language for splitting.
+    await run(`lyrics update ${song.id}`, '# START_UPDATE 2\nla la la la\n# END_UPDATE')
+    stored = library.getSong(song.id)
+    assert.equal(stored.notes[8].language, 'en')
+    // Marking the line zh (the song default) clears its override.
+    await run(`lyrics update ${song.id}`, '# START_UPDATE 2 zh\n新 二 行 啊\n# END_UPDATE')
+    stored = library.getSong(song.id)
+    assert.equal(stored.notes[8].language, undefined)
+    assert.equal(stored.notes[11].language, undefined)
+    assert.equal(stored.lines[1].lyric, '新二行啊')
+    await assert.rejects(() => run(`lyrics update ${song.id}`, '# START_UPDATE 2 123\nabc\n# END_UPDATE'), /line 2 language/)
+  })
   await check('svs edit stores a variant', async () => {
     const value = JSON.parse(await run(`edit ${song.id} --name high --json`, JSON.stringify([{ kind: 'transpose', range: 'p2', semitones: 2 }])))
     assert.equal(value.variantId, 'v2')
@@ -1760,12 +1941,6 @@ try {
   const singAndCollect = async (args, exec = { signal: new AbortController().signal }) =>
     settleAudio(await byName.svs_sing.execute(args, exec))
 
-  await check('svs_sing requires an explicit language', async () => {
-    await assert.rejects(
-      () => byName.svs_sing.execute({ songId: song.id, range: 'p1', lines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }] }, { signal: new AbortController().signal }),
-      /missing required property "language"|显式传 language/,
-    )
-  })
   await check('svs_sing submits asynchronously and caches audio under jobId', async () => {
     library.writeConfig({ synthProvider: 'mock' })
     published.registerSynth(createMockSynth())
@@ -1779,6 +1954,28 @@ try {
     assert.equal(value.url, `http://127.0.0.1:3080/svs/media/${submitted.jobId}.wav`)
     assert.equal(value.notes, 8)
     assert.equal(value.rests, undefined)
+  })
+  await check('svs_sing defaults to the song language and accepts per-line overrides', async () => {
+    const defaults = await singAndCollect({
+      songId: song.id,
+      range: 'p1',
+      lines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }],
+    })
+    assert.equal(defaults.status, 'ready')
+    assert.equal(defaults.notes, 8)
+    const mixed = await singAndCollect({
+      songId: song.id,
+      lines: [
+        { line: 1, syllables: syllablesOf(song.lines[0].notes), language: 'zh' },
+        { line: 2, syllables: 'la 行 la la', language: 'en' },
+      ],
+    })
+    assert.equal(mixed.status, 'ready')
+    assert.equal(mixed.notes, 12)
+    await assert.rejects(
+      () => byName.svs_sing.execute({ songId: song.id, lines: lineEntries(), language: 'bad code' }, { signal: new AbortController().signal }),
+      /not a language code/,
+    )
   })
   await check('svs_sing keeps the silence of the whole song and reports the rests', async () => {
     const value = await singAndCollect({ songId: song.id, lines: lineEntries(), language: 'zh' })
@@ -2304,12 +2501,14 @@ try {
     assert.equal(status, 200, JSON.stringify(json))
     assert.equal(json.song.notes, 12)
     assert.match(json.song.line, /Vocal/)
+    assert.equal(json.song.language, 'zh')
   })
   await check('GET /svs/api/songs?id= returns the beat view and canonical score', async () => {
     const target = library.listSongs().find((entry) => entry.title === 'Route Song')
     const { status, json } = await call(undefined, `/svs/api/songs?id=${encodeURIComponent(target.id)}`, 'GET')
     assert.equal(status, 200, JSON.stringify(json))
     assert.equal(json.song.bpm, 120)
+    assert.equal(json.song.language, 'zh')
     assert.equal(json.song.notes.length, 12)
     assert.equal(json.song.notes[0].pitch, 'C4')
     assert.equal(json.song.score.version, 1)
@@ -2335,6 +2534,44 @@ try {
     assert.equal(json.lines[0].i, 1)
     assert.equal(json.lines[1].first, 8)
     assert.equal(json.lines[1].lyric, '呐呐呐呐')
+  })
+  await check('POST /svs/api/preview previews in another language and rejects a bad one', async () => {
+    const analyzed = await call(midi, '/svs/api/analyze?name=test.mid')
+    const { status, json } = await call(JSON.stringify({
+      sha256: analyzed.json.sha256, candidateId: 't1c0', language: 'en',
+    }), '/svs/api/preview')
+    assert.equal(status, 200, JSON.stringify(json))
+    assert.equal(json.notes[0].syllable, '晚')
+    assert.equal(json.notes[8].syllable, 'la')
+    const bad = await call(JSON.stringify({
+      sha256: analyzed.json.sha256, candidateId: 't1c0', language: 'bad code',
+    }), '/svs/api/preview')
+    assert.equal(bad.status, 400)
+    assert.match(bad.json.error, /not a language code/)
+  })
+  await check('POST /svs/api/songs learns in a chosen language with per-note overrides', async () => {
+    const analyzed = await call(midi, '/svs/api/analyze?name=test.mid')
+    const { status, json } = await call(JSON.stringify({
+      sha256: analyzed.json.sha256, importer: 'midi', candidateId: 't2c1', name: 'test.mid',
+      title: 'English Chords', transpose: 5, language: 'en',
+      languageEdits: [{ index: 0, language: 'zh' }],
+    }), '/svs/api/songs')
+    assert.equal(status, 200, JSON.stringify(json))
+    assert.equal(json.song.language, 'en')
+    const stored = library.getSong(json.song.id)
+    try {
+      assert.equal(stored.language, 'en')
+      assert.equal(stored.score.notes[0].language, 'zh')
+      assert.equal(stored.notes[0].language, 'zh')
+      assert.equal(stored.manual.languages, true)
+    } finally {
+      library.removeSong(json.song.id)
+    }
+    const bad = await call(JSON.stringify({
+      sha256: analyzed.json.sha256, candidateId: 't1c0', title: 'Bad Language', language: 'bad code',
+    }), '/svs/api/songs')
+    assert.equal(bad.status, 400)
+    assert.match(bad.json.error, /not a language code/)
   })
   await check('POST /svs/api/songs honours explicit breaks', async () => {
     const analyzed = await call(midi, '/svs/api/analyze?name=test.mid')
@@ -2379,11 +2616,17 @@ try {
     const analyzed = await call(midi, '/svs/api/analyze?name=test.mid')
     const { status, json } = await call(JSON.stringify({
       sha256: analyzed.json.sha256, importer: 'midi', candidateId: 't1c0', transpose: 2, breaks: [2],
+      language: 'en', languageEdits: [{ index: 1, language: 'zh' }],
       syllableEdits: [{ index: 1, syllable: ' 夜 ' }, { index: 3, syllable: '' }],
       annotations: [{ line: 1, kind: 'sing', text: '轻声' }],
     }), '/svs/api/songs')
     assert.equal(status, 200, JSON.stringify(json))
+    assert.equal(json.song.language, 'en')
     const stored = library.getSong(json.song.id)
+    assert.equal(stored.language, 'en')
+    assert.equal(stored.notes[1].language, 'zh')
+    assert.equal(stored.score.notes[1].language, 'zh')
+    assert.equal(stored.manual.languages, true)
     assert.equal(stored.notes[0].syllable, '晚')
     assert.equal(stored.notes[0].pitch, 'D4')
     assert.equal(stored.notes[1].syllable, '夜')
@@ -2636,6 +2879,38 @@ try {
       library.removeSong(copy.id)
     }
   })
+  await check('editSong stores the song language and per-note language overrides', () => {
+    const copy = library.copySong(song.id, { title: 'Language Edit' })
+    try {
+      const summary = editSong(copy.id, {
+        language: 'en',
+        languageEdits: [{ index: 0, language: 'zh' }, { index: 1, language: 'zh' }],
+        syllableEdits: [{ index: 0, syllable: 'wan' }, { index: 1, syllable: 'feng' }],
+      })
+      assert.equal(summary.language, 'en')
+      let stored = library.getSong(copy.id)
+      assert.equal(stored.language, 'en')
+      assert.equal(stored.score.notes[0].language, 'zh')
+      assert.equal(stored.score.notes[1].language, 'zh')
+      assert.equal(stored.notes[0].language, 'zh')
+      assert.equal(stored.notes[0].syllable, 'wan')
+      assert.equal(stored.manual.language, true)
+      assert.equal(stored.manual.languages, true)
+      // An empty code, or one matching the song default, clears the override.
+      editSong(copy.id, { languageEdits: [{ index: 0, language: '' }, { index: 1, language: 'en' }] })
+      stored = library.getSong(copy.id)
+      assert.equal(stored.score.notes[0].language, undefined)
+      assert.equal(stored.score.notes[1].language, undefined)
+      const before = JSON.stringify(stored)
+      assert.throws(() => editSong(copy.id, { language: 'bad code' }), (error) => error.code === 'invalid')
+      assert.throws(() => editSong(copy.id, { languageEdits: [{ index: 99, language: 'zh' }] }), (error) => error.code === 'invalid')
+      assert.throws(() => editSong(copy.id, { languageEdits: [{ index: 0, language: 5 }] }), (error) => error.code === 'invalid')
+      assert.throws(() => editSong(copy.id, { languageEdits: [{ index: 0, language: 'bad code' }] }), (error) => error.code === 'invalid')
+      assert.equal(JSON.stringify(library.getSong(copy.id)), before)
+    } finally {
+      library.removeSong(copy.id)
+    }
+  })
   await check('saveSettings reports invalid values as codes, not responses', () => {
     const before = library.readConfig()
     for (const bad of [
@@ -2741,6 +3016,7 @@ try {
     assert.equal(stored.manual.lines, true)
     assert.equal(stored.manual.lyrics, true)
     assert.equal(stored.manual.annotations, true)
+    assert.equal(stored.language, 'zh')
     assert.equal(stored.score.ticksPerBeat, 1000)
     assert.deepEqual(stored.score.notes.map((note) => note.lyric), ['晚', '风', '轻', '吹', '过', '了'])
     assert.equal(stored.score.notes[4].length, 500)
@@ -2752,6 +3028,7 @@ try {
     assert.equal(stored.annotations[0].text, '轻声')
     const brief = await run(`song brief ${composedId}`)
     assert.match(brief, /· 2 lines · 6 notes · 4\.0s · /)
+    assert.match(brief, /· lang zh ·/)
     assert.match(brief, /^1│ 晚风轻 {2}\(3 notes · 1–3\) · rest@3 0\.67s$/m)
     assert.match(brief, /^2│ 吹过了 {2}\(3 notes · 4–6\)$/m)
     assert.match(brief, /^sing: range "p1\.\.p2" · 2 entries · syllables 3\/3 · breathe 3$/m)
@@ -2810,6 +3087,49 @@ try {
       lines: [{ notes: 'C4:1 D4:1', lyrics: '呐 呐' }],
     })
     assert.equal(allDefault.record.id, explicit.record.id)
+  })
+  await check('compose accepts a song language and per-line language overrides', () => {
+    const built = composeModule.buildComposedSong({
+      title: '英文写谱',
+      language: 'en',
+      lines: [
+        { notes: 'C4:1 D4:1', lyrics: 'hello world' },
+        { notes: 'E4:1 F4:1', lyrics: '晚 风', language: 'zh' },
+        { notes: 'G4:1 A4:1' },
+      ],
+    })
+    const record = built.record
+    assert.equal(record.language, 'en')
+    assert.deepEqual(record.score.notes.map((note) => note.lyric), ['hello', 'world', '晚', '风', 'la', 'la'])
+    assert.deepEqual(record.score.notes.map((note) => note.language), [undefined, undefined, 'zh', 'zh', undefined, undefined])
+    assert.equal(record.manual.languages, true)
+    assert.equal(record.manual.lyrics, true)
+    assert.deepEqual(record.lines.map((line) => line.lyric), ['helloworld', '晚风', 'lala'])
+    assert.throws(() => composeModule.buildComposedSong({ title: '坏语言', language: 'bad code', lines: [{ notes: 'C4:1' }] }), /language/)
+    assert.throws(() => composeModule.buildComposedSong({ title: '坏行语言', lines: [{ notes: 'C4:1', language: 'bad code' }] }), /line 1 language/)
+    // en does not split hanzi by character; zh does.
+    assert.throws(() => composeModule.buildComposedSong({
+      title: '错音节', language: 'en', lines: [{ notes: 'C4:1 D4:1', lyrics: '晚风' }],
+    }), /line 1 has 2 note\(s\).*1 syllable/)
+    assert.throws(() => composeModule.buildComposedSong({
+      title: '错音节', language: 'zh', lines: [{ notes: 'C4:1 D4:1', lyrics: '晚 风 吹' }],
+    }), /line 1 has 2 note\(s\).*3 syllable/)
+    // Language is part of the score identity: a different default or line language is a different song.
+    const mk = (payload) => composeModule.buildComposedSong({ title: '身份', ...payload }).record.id
+    const plain = mk({ lines: [{ notes: 'C4:1 D4:1', lyrics: 'la la' }] })
+    const zhSong = mk({ language: 'zh', lines: [{ notes: 'C4:1 D4:1', lyrics: 'la la' }] })
+    const enSong = mk({ language: 'en', lines: [{ notes: 'C4:1 D4:1', lyrics: 'la la' }] })
+    const enLine = mk({ lines: [{ notes: 'C4:1 D4:1', lyrics: 'la la', language: 'en' }] })
+    assert.equal(plain, zhSong)
+    assert.notEqual(plain, enSong)
+    assert.notEqual(plain, enLine)
+    // A line language equal to the song default is the same score and stores no override.
+    const explicitZh = composeModule.buildComposedSong({
+      title: '身份', lines: [{ notes: 'C4:1 D4:1', lyrics: 'la la', language: 'zh' }],
+    }).record
+    assert.equal(explicitZh.id, plain)
+    assert.equal(explicitZh.score.notes[0].language, undefined)
+    assert.equal(explicitZh.manual.languages, true)
   })
   await check('svs compose returns the existing song for the same score', async () => {
     const again = await composeViaCli({ ...composedPayload, intro: '另一个简介' })
@@ -3046,13 +3366,15 @@ try {
   await check('the first start seeds the bundled 小星星 into a fresh library', () => {
     const brief = cli('song', 'brief', '小星星')
     assert.match(brief, /6 lines · 42 notes · 24\.0s · bpm 120 · 4\/4/)
+    assert.match(brief, /· lang zh ·/)
     assert.match(brief, /sing: range "p1\.\.p6"/)
     const raw = JSON.parse(readFileSync(join(freshLibrary, 'library.json'), 'utf8'))
-    assert.equal(raw.version, 6)
+    assert.equal(raw.version, 7)
     assert.equal(raw.songs.length, 1)
     const stored = raw.songs[0]
     assert.equal(stored.id, 'sq_2394ea7933')
     assert.equal(stored.title, '小星星')
+    assert.equal(stored.language, 'zh')
     assert.equal(stored.score.tempo, 120)
     assert.equal(stored.score.ticksPerBeat, 1000)
     assert.equal(stored.score.notes.length, 42)

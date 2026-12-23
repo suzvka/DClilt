@@ -18,6 +18,7 @@ import { createPhraseCache } from './phrase-cache.js'
 import { applyOps, singPayload } from './score.js'
 import { renderTimeline } from './timeline.js'
 import { activeConnection } from './providers.js'
+import { DEFAULT_LANGUAGE, parseLanguageCode } from './languages.js'
 
 export { MAX_TITLE } from './library.js'
 
@@ -62,13 +63,13 @@ function cliTool({ service, jobs, mediaUrl }) {
 【改曲库】改词/分行/标注/简介/改名/删除用 song、lyrics、annotations 的对应动词；notes show 是音高视图，只在用户问音高、时序时用，演唱不需要。
 【写谱与变体】新建曲目用 "compose"（input 传谱面 JSON，直接写谱，不需要 MIDI 文件），写谱前先 "guide compose" 读作曲指南；造变体用 "edit <id> [--name N]"（input 或 --ops 传 ops JSON，ops 见 caps）；查合成配额与用量用 "usage"。
 【技能库】guide list 列出内置与用户技能；guide <name> 读正文；guide install <目录|SKILL.md|URL> [--name N] [--force] 添加用户技能；guide remove <name> 删除。
-【加歌】import analyze 只列候选，learn 只存用户选中的一条；旋律取舍由用户定；未提供歌词的音符默认填“呐”（演唱前用 lyrics update 换成拼音）；delete 非用户要求不传 --yes。
+【加歌】import analyze 只列候选，learn 只存用户选中的一条；旋律取舍由用户定；未提供歌词的音符默认填“呐”（zh 歌曲；其他语言填 "la"），演唱前用 lyrics update 换成拼音或发音音节；delete 非用户要求不传 --yes。
 【输出】默认文本足够；--json 仅在需要精确解析结构时用。`,
     parameters: {
       type: 'object', additionalProperties: false, required: ['command'],
       properties: {
         command: { type: 'string', description: '如 "song brief sq_1a2b3c"、"audio j_xxx --mode voice"、"guide compose"、"song list"、"lyrics update sq_1a2b3c"、"usage"、"compose --json"、"edit sq_1a2b3c --name high --json"。' },
-        input: { type: 'string', description: '"lyrics update" 的 stdin：每行一个 "# START_UPDATE <line>" … "# END_UPDATE" 块；"compose" 的 input：整份 JSON 谱面 {title,bpm,meter?,intro?,lines:[{notes,lyrics?,annotation?}]}；"edit" 的 input：ops JSON 数组，如 [{"kind":"transpose","range":"p2","semitones":-2}]。' },
+        input: { type: 'string', description: '"lyrics update" 的 stdin：每行一个 "# START_UPDATE <line> [lang]" … "# END_UPDATE" 块；"compose" 的 input：整份 JSON 谱面 {title,bpm,meter?,language?,intro?,lines:[{notes,lyrics?,language?,annotation?}]}；"edit" 的 input：ops JSON 数组，如 [{"kind":"transpose","range":"p2","semitones":-2}]。' },
       },
     },
     output: {
@@ -88,12 +89,12 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
   return {
     name: 'svs_sing',
     description: `异步提交逐行演唱任务。通常返回 pending + jobId，命中缓存时直接返回 ready；合成完成或失败时宿主会主动唤醒通知，请勿轮询。
-language（必填）为歌词语言短码（如 zh、en），须为所选声库支持的演唱语言：zh 写无声调拼音；en 写英文音节（一音符一音节，多音节词拆开，如 "hel lo"）；其他语言同理。音节串由调用方给出，服务端原样合成、不做转换。
+language（可选）为本次请求的歌词语言短码（如 zh、en），省略时用歌曲默认语言（"svs song brief" 会列出）；须为所选声库支持的演唱语言：zh 写无声调拼音；en 写英文音节（一音符一音节，多音节词拆开，如 "hel lo"）；其他语言同理。lines[].language 可逐行覆盖以混唱；音符上保存的语言覆盖（若有）最优先。音节串由调用方给出，服务端原样合成、不做转换。
 行号、每行音符数与 range 见 "svs song brief <songId>"（变体加 --variant <variantId>）。
 标注仅供参考（拼音/气口/音域），不发给合成服务；变体无自有标注，演唱前先 "svs song brief <songId>"（不带 --variant）读原曲标注。
 音频通过 svs 的 "audio <jobId>"（可选 --mode voice|file）获取或发送。`,
     parameters: {
-      type: 'object', additionalProperties: false, required: ['songId', 'lines', 'language'],
+      type: 'object', additionalProperties: false, required: ['songId', 'lines'],
       properties: {
         songId: { type: 'string', description: '歌曲 id 或歌名（精确或不歧义的前缀）。' },
         variantId: { type: 'string', description: 'svs edit 得到的变体 id；省略或留空=唱原曲。' },
@@ -105,7 +106,8 @@ language（必填）为歌词语言短码（如 zh、en），须为所选声库�
             type: 'object', additionalProperties: false, required: ['line', 'syllables'],
             properties: {
               line: { type: 'integer', description: '1-based 行号，同 "svs song brief" 编号。' },
-              syllables: { type: 'string', description: '空格分隔，每音符一个发音音节；按 language 书写：zh 为无声调拼音（汉字被拒），en 为英文音节（一音符一音节，多音节词拆开）；SP 占一个音符渲染为休止，AP 占一个音符渲染为气口；音符间静默已自动处理，无需额外 token。' },
+              syllables: { type: 'string', description: '空格分隔，每音符一个发音音节；按该行有效 language 书写：zh 为无声调拼音（汉字被拒），en 为英文音节（一音符一音节，多音节词拆开）；SP 占一个音符渲染为休止，AP 占一个音符渲染为气口；音符间静默已自动处理，无需额外 token。' },
+              language: { type: 'string', description: '可选。该行歌词语言短码（如 zh、en），覆盖请求级 language；用于一句一语言的混唱。' },
             },
           },
         },
@@ -114,7 +116,7 @@ language（必填）为歌词语言短码（如 zh、en），须为所选声库�
           description: '换气位置的音符号，只能取 "svs song brief" 末行 breathe 列出的值；不可用的位置在送唱前即被拒绝。',
           items: { type: 'integer' },
         },
-        language: { type: 'string', description: '必填。歌词语言短码（如 zh、en），须为所选声库支持的演唱语言；书写规则见 syllables。' },
+        language: { type: 'string', description: '可选。本次请求的歌词语言短码（如 zh、en），省略时用歌曲默认语言；须为所选声库支持的演唱语言；书写规则见 syllables。' },
       },
     },
     output: {
@@ -177,10 +179,18 @@ language（必填）为歌词语言短码（如 zh、en），须为所选声库�
       // it wants: without this, `lines: 1..11` of a 17-line song is refused for
       // not covering line 12, which is a round trip bought with nothing.
       const range = spokenRange(args.range, args.lines)
-      if (typeof args.language !== 'string' || args.language.trim() === '') {
-        throw new Error('svs_sing 需要显式传 language（歌词语言短码，如 "zh"、"en"；须为所选声库支持的演唱语言：zh 写无声调拼音，en 写英文音节）')
+      let language
+      if (typeof args.language === 'string' && args.language.trim() !== '') {
+        try {
+          language = parseLanguageCode(args.language, { where: 'language' })
+        } catch (error) {
+          throw new Error(error instanceof Error ? error.message : String(error))
+        }
+      } else if (args.language !== undefined && args.language !== null && typeof args.language !== 'string') {
+        throw new Error('svs_sing 的 language 必须是语言短码，如 "zh"、"en"')
+      } else {
+        language = parseLanguageCode(song.language ?? DEFAULT_LANGUAGE, { where: 'song language' })
       }
-      const language = args.language.trim().toLowerCase()
       const provider = service.resolveSynth(config.synthProvider)
       const connection = activeConnection(config)
       const voice = config.defaultVoice === '' ? undefined : config.defaultVoice
@@ -198,7 +208,7 @@ language（必填）为歌词语言短码（如 zh、en），须为所选声库�
       // the request ended up with, plus whatever the provider resolves from its
       // own settings (a DCsynth connection's singer, speaker, engine, endpoint).
       const providerKey = typeof provider.cacheKey === 'function' ? provider.cacheKey(request) : ''
-      const key = [song.id, variantId ?? '', range ?? 'all', request.voice ?? '', language, provider.id, providerKey, request.notes.length, request.bpm, request.lyrics].join('|')
+      const key = [song.id, variantId ?? '', range ?? 'all', request.voice ?? '', language, request.notes.map((note) => note.language ?? '').join(','), provider.id, providerKey, request.notes.length, request.bpm, request.lyrics].join('|')
       // The compiler's rests and breaths are part of the request but not of the
       // song the caller wrote lyrics for, so they are counted and reported apart.
       const sung = request.notes.filter((note) => note.role === 'sing').length

@@ -71,7 +71,7 @@ function buildLines(noteList, breaks) {
 
 const calls = []
 let song = {
-  id: 'sq_panel', title: '测试曲目', intro: '', bpm: 120, updatedAt: 'initial',
+  id: 'sq_panel', title: '测试曲目', intro: '', language: 'zh', bpm: 120, updatedAt: 'initial',
   notes: notes.map((note) => ({ ...note })), lines: buildLines(notes, [4]),
   annotations: [{ id: 'an_demo0001', line: 1, kind: 'sing', text: '轻声' }],
   segmentation: { mode: 'gap', gapBeats: 1.5 }, durationSec: 8,
@@ -94,7 +94,7 @@ let mediaCache = { count: 2, bytes: 2048 }
 const voicebanks = [{ id: 'bank', name: '测试声库', arch: 'diffsinger', speakers: ['默认', 'soft'], languages: ['zh', 'en'], singingLanguages: ['zh', 'en'] }]
 
 const summary = (entry) => ({
-  id: entry.id, title: entry.title, intro: entry.intro, line: '旋律', format: 'midi',
+  id: entry.id, title: entry.title, intro: entry.intro, language: entry.language ?? 'zh', line: '旋律', format: 'midi',
   notes: entry.notes.length, lines: entry.lines.length, segmentation: entry.segmentation?.mode ?? 'gap',
   annotations: entry.annotations?.length ?? 0,
   durationSec: entry.durationSec, variants: 0, createdAt: entry.createdAt, updatedAt: entry.updatedAt,
@@ -115,6 +115,17 @@ function applyPatch(record, patch) {
     record.lines = buildLines(next, record.lines.slice(1).map((line) => line.first))
   }
   if (Array.isArray(patch.annotations)) record.annotations = patch.annotations.map((entry) => ({ ...entry }))
+  if (typeof patch.language === 'string') record.language = patch.language
+  if (Array.isArray(patch.languageEdits)) {
+    const next = record.notes.map((note) => ({ ...note }))
+    for (const edit of patch.languageEdits) {
+      const code = edit.language.trim().toLowerCase()
+      if (code === '' || code === (record.language ?? 'zh')) delete next[edit.index].language
+      else next[edit.index].language = code
+    }
+    record.notes = next
+    record.lines = buildLines(next, record.lines.slice(1).map((line) => line.first))
+  }
   if (typeof patch.title === 'string') record.title = patch.title
   if (typeof patch.intro === 'string') record.intro = patch.intro
   if (typeof patch.tempo === 'number') record.bpm = patch.tempo
@@ -127,7 +138,7 @@ const transport = {
       importers: [{ id: 'midi', label: 'MIDI', extensions: ['.mid'] }],
       operations: [],
       synths: [{ id: 'dcsynth', label: 'DCSVS', selected: true }],
-      songEditor: { syllableEdits: true, annotations: true },
+      songEditor: { syllableEdits: true, annotations: true, languages: true },
     }
   },
   async listSongs() {
@@ -150,9 +161,16 @@ const transport = {
   },
   async createSong(body) {
     calls.push({ name: 'createSong', args: body })
+    const createdNotes = notes.slice(0, 4).map((note) => ({ ...note }))
+    for (const edit of body.languageEdits ?? []) {
+      const code = (edit.language ?? '').trim().toLowerCase()
+      if (code === '' || code === (body.language ?? 'zh')) delete createdNotes[edit.index].language
+      else createdNotes[edit.index].language = code
+    }
     song = {
-      ...song, id: 'sq_new', title: body.title,
-      notes: notes.slice(0, 4).map((note) => ({ ...note })),
+      ...song, id: 'sq_new', title: body.title, language: body.language ?? 'zh',
+      notes: createdNotes,
+      lines: buildLines(createdNotes, body.breaks ?? []),
       annotations: (body.annotations ?? []).map((entry) => ({ ...entry })),
     }
     return { song: summary(song) }
@@ -240,6 +258,12 @@ const type = (element, value) => {
   setter.call(element, value)
   element.dispatchEvent(new window.Event('input', { bubbles: true, composed: true }))
 }
+const choose = (element, value) => {
+  assert.ok(element, 'select exists')
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set
+  setter.call(element, value)
+  element.dispatchEvent(new window.Event('change', { bubbles: true, composed: true }))
+}
 
 try {
   await waitFor(() => root.querySelector('.track'), 'library row')
@@ -253,6 +277,8 @@ try {
     ['按静音自动分句', '整篇填词', '调整 BPM'])
   assert.equal(button('撤销上次分句').disabled, true, 'undo stays visible but disabled before a break change')
   const songFields = root.querySelector('.song-fields')
+  assert.equal(songFields.querySelector('select[aria-label="演唱语言"]').value, 'zh')
+  assert.equal(root.querySelector('select[aria-label="第 1 句语言"]').value, '')
   const firstLine = root.querySelector('.line-choice')
   assert.equal(songFields.compareDocumentPosition(toolbar) & Node.DOCUMENT_POSITION_FOLLOWING, Node.DOCUMENT_POSITION_FOLLOWING,
     'toolbar comes after song fields')
@@ -406,8 +432,21 @@ try {
   click([...root.querySelectorAll('.line-choice')][1])
   await waitFor(() => root.querySelector('h4').textContent === '第 2 句', 'reopen line 2')
   assert.equal(charButton(4).textContent, '啦')
-  click(button('关闭'))
-  await waitFor(() => root.querySelector('.editor') === null, 'close editor')
+  click([...root.querySelectorAll('.line-choice')][0])
+  await waitFor(() => root.querySelector('h4').textContent === '第 1 句', 'reopen line 1')
+  choose(root.querySelector('select[aria-label="演唱语言"]'), 'en')
+  await waitFor(() => root.querySelector('select[aria-label="演唱语言"]')?.value === 'en', 'song language changed to en')
+  choose(root.querySelector('select[aria-label="第 1 句语言"]'), 'zh')
+  await waitFor(() => [...root.querySelectorAll('.line-choice')][0].textContent.includes('语言 zh'), 'line language override shown')
+  assert.equal(root.querySelector('select[aria-label="第 1 句语言"]').value, 'zh')
+  click(button('保存修改'))
+  await waitFor(() => root.querySelector('.editor') === null, 'language save closes editor')
+  const languagePatch = calls.filter((call) => call.name === 'updateSong')[1].args.patch
+  assert.equal(languagePatch.language, 'en')
+  assert.deepEqual(languagePatch.languageEdits, [0, 1, 2].map((index) => ({ index, language: 'zh' })))
+  assert.equal(song.language, 'en')
+  assert.equal(song.notes[0].language, 'zh')
+  assert.equal(song.notes[3].language, undefined)
 
   click(root.querySelector('nav button[aria-current]') ? root.querySelector('nav button:not([aria-current])') : root.querySelector('nav button'))
   await waitFor(() => root.querySelector('.preferences'), 'settings page')
@@ -424,6 +463,7 @@ try {
   assert.match(meters[0].textContent, /每日 04:00 刷新（UTC\+08:00）/)
   assert.equal(meters[0].querySelector('[role=progressbar]').getAttribute('aria-valuenow'), '9')
   await waitFor(() => root.textContent.includes('已加载 1 个声库（来自「DCsynth」已保存的配置）'), 'voicebank hint names the saved provider')
+  assert.ok(root.textContent.includes('可演唱语言：中文 (zh)、英文 (en)（默认 中文 (zh)）'), 'voicebank languages are shown')
   const bankCalls = calls.filter((call) => call.name === 'listVoicebanks').length
   click(button('添加服务商'))
   const radios = [...root.querySelectorAll('input[name=activeProvider]')]
@@ -488,10 +528,18 @@ try {
   assert.equal(root.querySelectorAll('.line-choice').length, 1, 'new imports default to one line')
   assert.match(root.querySelector('.editor-head').textContent, /4 音符 · 120 BPM/)
   assert.equal(root.querySelector('.editor-toolbar button').textContent, '按静音自动分句')
-  click(button('关闭'))
-  await waitFor(() => root.querySelector('.editor') === null, 'close imported editor')
+  choose(root.querySelector('select[aria-label="演唱语言"]'), 'en')
+  await waitFor(() => root.querySelector('select[aria-label="演唱语言"]')?.value === 'en', 'create editor accepts song language en')
+  choose(root.querySelector('select[aria-label="第 1 句语言"]'), 'zh')
+  await waitFor(() => [...root.querySelectorAll('.line-choice')][0].textContent.includes('语言 zh'), 'create editor line override zh')
+  click(button('保存到曲库'))
+  await waitFor(() => calls.some((call) => call.name === 'createSong'), 'create call')
+  const createdBody = calls.find((call) => call.name === 'createSong').args
+  assert.equal(createdBody.language, 'en')
+  assert.deepEqual(createdBody.languageEdits, [0, 1, 2, 3].map((index) => ({ index, language: 'zh' })))
+  await waitFor(() => root.querySelector('.editor') === null, 'editor closes after create')
 
-  console.log('panel ok: mount, annotate, toolbar, fill, split, merge, undo, shift, bpm, save, reopen, config, delete and default one-line import')
+  console.log('panel ok: mount, annotate, toolbar, fill, split, merge, undo, shift, bpm, language, save, reopen, config, delete and default one-line import')
 } finally {
   panel.remove()
   await window.happyDOM.close()

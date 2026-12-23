@@ -32,6 +32,7 @@ import { readUsage, renderUsage } from './usage.js'
 import { analyze, learn } from './ingest.js'
 import { applyOps, durationSeconds, notesOfLine, parseLines, splitSyllables, breakPositionsAtGaps, buildLines } from './score.js'
 import { compose, composeSummary, renderComposed } from './compose.js'
+import { DEFAULT_LANGUAGE, normalizeLanguage, parseLanguageCode } from './languages.js'
 import { listSkills, readSkill, installSkill, removeSkill } from './skills.js'
 import { MIN_REST_BEATS, MAX_RENDERED_REST_SECONDS, breathSlots } from './compile.js'
 import { editSong } from './editing.js'
@@ -199,6 +200,7 @@ export async function runArgv(tokens, input, { service, jobs, mediaUrl } = {}) {
       case 'brief': return { output: songBrief(rest[0], flags, service) }
       case 'rename': return { output: songRename(rest, flags) }
       case 'intro': return { output: songIntro(rest, flags) }
+      case 'language': return { output: songLanguageCommand(rest, flags) }
       case 'copy': return { output: songCopy(rest[0], flags) }
       case 'breaks': return { output: songBreaks(rest, flags) }
       case 'retime': return { output: songRetime(rest[0], flags, service) }
@@ -432,7 +434,7 @@ async function guideCommand(verb, rest, flags) {
  * a base without a panel has the exact same capability as the model tool:
  * `svs compose < score.json`.
  *
- * @param {string | undefined} input JSON `{ title, bpm?, meter?, intro?, voice?, lines: [{ notes, lyrics?, annotation? }] }`.
+ * @param {string | undefined} input JSON `{ title, bpm?, meter?, language?, intro?, voice?, lines: [{ notes, lyrics?, language?, annotation? }] }`.
  * @param {Map<string, any>} flags
  * @returns {string}
  * @throws {Error} On missing/invalid JSON or a payload rule.
@@ -542,7 +544,7 @@ function songShow(id, flags) {
   if (jsonWanted(flags)) return json(summaryOf(song))
   return [
     `${song.title} (${song.id})`,
-    `  lines: ${song.lines.length}   notes: ${song.notes.length}   duration: ${song.durationSec.toFixed(1)}s   bpm: ${song.bpm}   meter: ${song.meter.join('/')}`,
+    `  lines: ${song.lines.length}   notes: ${song.notes.length}   duration: ${song.durationSec.toFixed(1)}s   bpm: ${song.bpm}   meter: ${song.meter.join('/')}   language: ${normalizeLanguage(song.language) || DEFAULT_LANGUAGE}`,
     `  source: ${song.source?.name ?? '?'} (${song.source?.format ?? '?'}, line ${song.candidate?.label ?? '?'})`,
     `  segmentation: ${song.segmentation?.mode ?? 'gap'}${segmentationDetail(song.segmentation)}`,
     `  created: ${song.createdAt}   updated: ${song.updatedAt}`,
@@ -587,6 +589,7 @@ function songBrief(id, flags, service) {
   const variantId = textFlag(flags, 'variant')
   const { notes, lines: phrases } = scoreOf(song, variantId, service)
   const variants = (song.variants ?? []).map((variant) => variant.id)
+  const songLanguage = normalizeLanguage(song.language) || DEFAULT_LANGUAGE
   const head = [
     `${song.title} (${song.id}${variantId === undefined ? '' : ` · ${variantId}`})`,
     `${phrases.length} line${phrases.length === 1 ? '' : 's'}`,
@@ -594,6 +597,7 @@ function songBrief(id, flags, service) {
     `${durationSeconds(notes, song.bpm).toFixed(1)}s`,
     `bpm ${song.bpm}`,
     `${song.meter.join('/')}`,
+    `lang ${songLanguage}`,
     ...(variantId === undefined ? [`variants ${variants.length > 0 ? variants.join(' ') : '(none)'}`] : []),
   ].join(' · ')
   // A variant is re-segmented by its own edits, so base-song hints would point
@@ -605,8 +609,9 @@ function songBrief(id, flags, service) {
       .map((rest) => `rest@${rest.after} ${rest.seconds}s`).join(', ')
     const hints = (variantId === undefined ? annotationsForLine(song, line) : [])
       .map((annotation) => `[${annotationKindLabel(annotation.kind)}] ${annotation.text}`)
+    const language = lineLanguageOf(notes, phrase, songLanguage)
     return [
-      `${line}│ ${phrase.lyric === '' ? '(no lyrics)' : phrase.lyric}  (${count} note${count === 1 ? '' : 's'} · ${phrase.first + 1}–${phrase.last + 1})${rests === '' ? '' : ` · ${rests}`}`,
+      `${line}│ ${phrase.lyric === '' ? '(no lyrics)' : phrase.lyric}  (${count} note${count === 1 ? '' : 's'} · ${phrase.first + 1}–${phrase.last + 1})${language === '' ? '' : ` · lang ${language}`}${rests === '' ? '' : ` · ${rests}`}`,
       ...hints.map((hint) => `   ↳ ${hint}`),
     ]
   })
@@ -662,6 +667,49 @@ function songIntro(args, flags) {
   return jsonWanted(flags)
     ? json({ id: song.id, intro: song.intro })
     : intro === '' ? `Cleared the intro of ${song.id}.` : `Updated the intro of ${song.id} (${intro.length} characters).`
+}
+
+/**
+ * Read or set the default language a song is sung in.
+ *
+ * @param {string[]} args
+ * @param {Map<string, any>} flags
+ */
+function songLanguageCommand(args, flags) {
+  const id = needId(args[0], 'song language <id> [<code>]')
+  const code = args[1]
+  if (code === undefined || code === '') {
+    const song = requireSong(id)
+    const language = normalizeLanguage(song.language) || DEFAULT_LANGUAGE
+    return jsonWanted(flags)
+      ? json({ id: song.id, language })
+      : `Song ${song.id} sings in ${language}.`
+  }
+  const song = requireSong(id)
+  const updated = editSong(song.id, { language: parseLanguageCode(code, { where: 'language' }) })
+  const language = normalizeLanguage(updated.language) || DEFAULT_LANGUAGE
+  return jsonWanted(flags)
+    ? json({ id: updated.id, language })
+    : `Set ${updated.id} language to ${language}.`
+}
+
+/**
+ * A line's language when it differs from the song default, else empty.
+ * A mixed line lists its codes joined with `+`, e.g. `zh+en`.
+ *
+ * @param {any[]} notes
+ * @param {{ first: number, last: number }} phrase
+ * @param {string} songLanguage
+ * @returns {string}
+ */
+function lineLanguageOf(notes, phrase, songLanguage) {
+  const codes = []
+  for (let index = phrase.first; index <= phrase.last; index++) {
+    const code = normalizeLanguage(notes[index]?.language) || songLanguage
+    if (!codes.includes(code)) codes.push(code)
+  }
+  if (codes.length === 0 || (codes.length === 1 && codes[0] === songLanguage)) return ''
+  return codes.join('+')
 }
 
 /**
@@ -835,21 +883,24 @@ function lyricsShow(id, flags, service) {
   const song = requireSong(needId(id, 'lyrics show <id> [--lines 1,3-5]'))
   const variantId = textFlag(flags, 'variant')
   const { notes, lines: phrases } = scoreOf(song, variantId, service)
+  const songLanguage = normalizeLanguage(song.language) || DEFAULT_LANGUAGE
   const entries = parseLines(flags.get('lines'), phrases.length).map((line) => {
     const phrase = phrases[line - 1]
+    const language = lineLanguageOf(notes, phrase, songLanguage)
     return {
       line,
       lyric: phrase.lyric,
       notes: phrase.last - phrase.first + 1,
       first: phrase.first + 1,
       last: phrase.last + 1,
+      ...(language === '' ? {} : { language }),
       rests: restsAfter(notes, phrase, song.bpm),
       // A variant is re-segmented by its own edits, so base-song line hints
       // would point at the wrong music. They stay on the base document.
       ...(variantId === undefined ? { annotations: annotationsForLine(song, line) } : {}),
     }
   })
-  if (jsonWanted(flags)) return json({ id: song.id, title: song.title, ...(variantId === undefined ? {} : { variant: variantId }), lines: entries })
+  if (jsonWanted(flags)) return json({ id: song.id, title: song.title, language: songLanguage, ...(variantId === undefined ? {} : { variant: variantId }), lines: entries })
   const totalAnnotations = variantId === undefined ? annotationCount(song) : 0
   const heading = `${song.title} (${song.id}${variantId === undefined ? '' : ` · ${variantId}`}) — ${phrases.length} line(s)`
     + (totalAnnotations === 0 ? '' : `, ${totalAnnotations} annotation(s)`)
@@ -857,7 +908,8 @@ function lyricsShow(id, flags, service) {
     const span = entry.first === entry.last ? String(entry.first) : `${entry.first}–${entry.last}`
     const count = `${entry.notes} note${entry.notes === 1 ? '' : 's'} · ${span}`
     const rests = entry.rests.map((rest) => `${rest.after}: ${rest.seconds} s`).join(', ')
-    const line = `${entry.line}│ ${entry.lyric === '' ? '(no lyrics)' : entry.lyric}  (${count})${rests === '' ? '' : ` · rest after ${rests}`}`
+    const language = entry.language === undefined ? '' : ` · lang ${entry.language}`
+    const line = `${entry.line}│ ${entry.lyric === '' ? '(no lyrics)' : entry.lyric}  (${count}${language})${rests === '' ? '' : ` · rest after ${rests}`}`
     return [
       line,
       ...(entry.annotations ?? []).map((annotation) => (
@@ -878,9 +930,12 @@ function lyricsUpdate(id, input, flags) {
   if (blocks.length === 0) {
     throw new Error('lyrics update needs stdin blocks: "# START_UPDATE <line>" ... "# END_UPDATE"')
   }
+  const songLanguage = normalizeLanguage(song.language) || DEFAULT_LANGUAGE
   const seen = new Set()
   /** @type {{ index: number, syllable: string }[]} */
   const edits = []
+  /** @type {{ index: number, language: string }[]} */
+  const languageEdits = []
   for (const block of blocks) {
     if (seen.has(block.line)) throw new Error(`line ${block.line} appears twice`)
     seen.add(block.line)
@@ -889,19 +944,53 @@ function lyricsUpdate(id, input, flags) {
     }
     const phrase = song.lines[block.line - 1]
     const expected = phrase.last - phrase.first + 1
-    const syllables = splitSyllables(block.text)
+    const requestedLanguage = block.language === undefined
+      ? undefined
+      : parseLanguageCode(block.language, { where: `line ${block.line} language` })
+    const storedLanguage = uniformLanguageOf(song.notes, phrase)
+    const effectiveLanguage = requestedLanguage ?? storedLanguage ?? songLanguage
+    const syllables = splitSyllables(block.text, effectiveLanguage)
     if (syllables.length !== expected) {
       throw new Error(`line ${block.line} has ${expected} note(s) but the new text has ${syllables.length} syllable(s); give exactly ${expected}`)
     }
     syllables.forEach((syllable, offset) => edits.push({ index: phrase.first + offset, syllable }))
+    if (requestedLanguage !== undefined) {
+      const override = requestedLanguage === songLanguage ? '' : requestedLanguage
+      for (let index = phrase.first; index <= phrase.last; index++) {
+        languageEdits.push({ index, language: override })
+      }
+    }
   }
 
   // Every block is valid: one document edit applies them atomically.
-  const updated = editSong(song.id, { expectedUpdatedAt: song.updatedAt, syllableEdits: edits })
+  const updated = editSong(song.id, {
+    expectedUpdatedAt: song.updatedAt,
+    syllableEdits: edits,
+    ...(languageEdits.length === 0 ? {} : { languageEdits }),
+  })
   const changed = blocks.map((block) => block.line).sort((a, b) => a - b)
   return jsonWanted(flags)
     ? json({ id: updated.id, updated: changed })
     : `Updated ${changed.length} line(s) of ${updated.id}: ${changed.join(', ')}.`
+}
+
+/**
+ * The one language every note of a line carries, or undefined when the line
+ * has no override or mixes several.
+ *
+ * @param {any[]} notes
+ * @param {{ first: number, last: number }} phrase
+ * @returns {string | undefined}
+ */
+function uniformLanguageOf(notes, phrase) {
+  let language = ''
+  for (let index = phrase.first; index <= phrase.last; index++) {
+    const code = normalizeLanguage(notes[index]?.language)
+    if (code === '') return undefined
+    if (language === '') language = code
+    else if (language !== code) return undefined
+  }
+  return language === '' ? undefined : language
 }
 
 /**
@@ -934,6 +1023,7 @@ function notesShow(id, flags, service) {
         pitch: note.pitch,
         ...(full ? { midi: note.midi, start: note.start, dur: note.dur } : {}),
         ...(note.syllable === undefined ? {} : { syllable: note.syllable }),
+        ...(normalizeLanguage(note.language) === '' ? {} : { language: normalizeLanguage(note.language) }),
         ...(next === undefined || gap < MIN_REST_BEATS ? {} : { rest: Math.round((gap * 60) / Math.max(1, song.bpm) * 100) / 100 }),
       })
     }
@@ -948,7 +1038,7 @@ function notesShow(id, flags, service) {
     for (const note of entry.notes) {
       const rest = note.rest === undefined ? '' : `  · rest ${note.rest} s`
       const timing = full ? ` start ${String(note.start).padStart(7)}  dur ${String(note.dur).padStart(5)}` : ''
-      out.push(`  ${String(note.number).padStart(3)}  ${note.pitch.padEnd(4)}${timing}  ${note.syllable ?? ''}${rest}`.trimEnd())
+      out.push(`  ${String(note.number).padStart(3)}  ${note.pitch.padEnd(4)}${timing}  ${note.syllable ?? ''}${note.language === undefined ? '' : ` [${note.language}]`}${rest}`.trimEnd())
     }
   }
   return out.join('\n')
@@ -1328,24 +1418,27 @@ function textFlag(flags, name) {
  * so pasting a whole lyric with markers around the changed lines works too.
  *
  * @param {string} text
- * @returns {{ line: number, text: string }[]}
+ * @returns {{ line: number, text: string, language?: string }[]}
  * @throws {Error} On unbalanced markers or a block without a number.
  */
 export function parseLyricBlocks(text) {
   const lines = String(text).split(/\r?\n/)
-  /** @type {{ line: number, text: string }[]} */
+  /** @type {{ line: number, text: string, language?: string }[]} */
   const blocks = []
   let open = false
   /** @type {number | undefined} */
   let line
+  /** @type {string | undefined} */
+  let language
   /** @type {string[]} */
   let body = []
   for (const raw of lines) {
-    const start = /^\s*#\s*START_UPDATE\s*(\d+)?\s*$/.exec(raw)
+    const start = /^\s*#\s*START_UPDATE\s*(\d+)?(?:\s+(\S+))?\s*$/.exec(raw)
     if (start !== null) {
       if (open) throw new Error('a "# START_UPDATE" block is still open; close it with "# END_UPDATE"')
       open = true
       line = start[1] === undefined ? undefined : Number(start[1])
+      language = start[2] === undefined ? undefined : start[2]
       body = []
       continue
     }
@@ -1354,9 +1447,10 @@ export function parseLyricBlocks(text) {
       open = false
       const content = body.join('\n').trim()
       if (line === undefined) {
-        const numbered = /^(\d+)\s*:?\s*$/.exec(body.find((entry) => entry.trim() !== '') ?? '')
+        const numbered = /^(\d+)\s*:?\s*(?:(\S+)\s*:?)?$/.exec(body.find((entry) => entry.trim() !== '') ?? '')
         if (numbered !== null) {
           line = Number(numbered[1])
+          if (language === undefined && numbered[2] !== undefined) language = numbered[2]
           const firstNonEmpty = body.findIndex((entry) => entry.trim() !== '')
           body = body.slice(firstNonEmpty + 1)
         }
@@ -1364,7 +1458,7 @@ export function parseLyricBlocks(text) {
       if (line === undefined) throw new Error('a "# START_UPDATE" block needs a line number')
       const lyric = body.join('\n').trim()
       if (lyric === '') throw new Error(`the block for line ${line} is empty`)
-      blocks.push({ line, text: lyric })
+      blocks.push({ line, text: lyric, ...(language === undefined ? {} : { language }) })
       body = []
       continue
     }
@@ -1418,6 +1512,7 @@ function summaryOf(song) {
     id: song.id,
     title: song.title,
     intro: song.intro,
+    language: normalizeLanguage(song.language) || DEFAULT_LANGUAGE,
     lines: song.lines.length,
     notes: song.notes.length,
     durationSec: song.durationSec,
@@ -1488,12 +1583,12 @@ export function helpText() {
     'svs audio <jobId> [--mode voice|file] [--json]（按合成任务 id 找回或发送已缓存音频；voice=语音消息，file=音频文件）',
     'svs guide [list|<name>] [--json]（技能库：内置+用户技能；guide compose=作曲/写谱流程，写新歌前先读）',
     'svs guide install <目录|SKILL.md|URL> [--name N] [--force] | remove <name>（添加/删除用户技能；URL 须指向原始 SKILL.md 文本）',
-    'svs compose（stdin 读 JSON 谱面写新歌：{"title","bpm","lines":[{"notes":"E4:0.5 G4:0.5 A4:1","lyrics":"晚 风 轻"}]}；返回 songId）',
+    'svs compose（stdin 读 JSON 谱面写新歌：{"title","bpm","language","lines":[{"notes":"E4:0.5 G4:0.5 A4:1","lyrics":"晚 风 轻","language"}]}；返回 songId）',
     'svs edit <id> [--name N] [--ops JSON]（--ops 或 stdin 读 ops JSON 数组建变体；ops 见 caps，例 [{"kind":"transpose","range":"p4..p7","semitones":-2}]）',
     'svs usage [--json]（查合成账户配额与用量：套餐、窗口、已用/剩余 credits、调用与音频/GPU 时长；只读）',
     'svs import analyze <file|sha256> | learn <sha256> <candId> [--title T] [--name F] [--transpose N]',
     'svs song brief <id|歌名> [--variant v2]（演唱前看这一屏：每行歌词/音符数/静音/标注 + range 与每行音节数）',
-    'svs song list [--limit N] | show <id> | rename <id> <title> | intro <id> [<txt>（省略=清空）] | copy <id> [--title T]',
+    'svs song list [--limit N] | show <id> | rename <id> <title> | intro <id> [<txt>（省略=清空）] | language <id> [<code>] | copy <id> [--title T]',
     '         breaks <id> [<note>,...] [--gap B | --none] [--dry-run] | retime <id> [--from-source]（查看 bpm；显式从旧导入源谱修复一次） | delete <id> --yes',
     'svs lyrics show <id> [--lines 1,3-5] [--variant v2] | update <id>（读 stdin 块）',
     'svs notes show <id> [--lines 1,3-5] [--variant v2] [--full]（音高视图；演唱不需要，--full 加 midi/start/dur）',
@@ -1505,16 +1600,16 @@ export function helpText() {
     '- <id> 处可写歌名（精确或不歧义的前缀）；重名/多义时报候选，此时用 id',
     '- break = 1-based 音符号：song breaks sq_1 5,9 → 行2起于音符5，行3起于音符9；音符1恒为行1起点',
     '- 音符全曲从 1 编号：lyrics show 给每行区间，notes show 给音符号',
-    '- 新建曲目（MIDI 导入与 compose 写谱）中未提供歌词的音符默认填“呐”；之后仍可 lyrics update 修改',
+    '- 新建曲目（MIDI 导入与 compose 写谱）中未提供歌词的音符默认填“呐”（zh）或“la”（其他语言）；之后仍可 lyrics update 修改',
     '- --variant v2 按变体读谱；编辑可移动音符，其行/音符号可能异于原曲',
     '- 引号保留空格：song rename sq_1 "晚风 轻"',
-    '- 演唱语言：svs_sing 必须显式传 language（如 zh、en），须为声库支持的演唱语言；zh 写无声调拼音音节，其他语言按该语言写发音音节（英文一音符一音节、多音节词拆开写）',
+    '- 演唱语言：歌曲有默认语言（song language <id> [<code>]，默认 zh）；svs_sing 的 language 省略时用歌曲语言，lines[].language 可逐行覆盖以混唱；须为声库支持的演唱语言。zh 写无声调拼音音节，其他语言按该语言写发音音节（英文一音符一音节、多音节词拆开写）',
     '',
     '## compose（写谱，写前先读 svs guide compose）',
     'lines[].notes 是空格分隔的 token：音高:拍数（C4:1、F#4:0.5、C4:0.25、R:1 休止；拍数省略=1，可写 n/d 分数）；',
     '音高可用 MIDI 数字（60:1）；音符按书写顺序连续排布，不写 start；行界即分行；',
-    'lyrics 可选且音节数须等于该行音符数，省略时该行每个音符默认填“呐”；第 1 行开头与最后一行末尾不能有 R；',
-    '相同谱面（title/bpm/meter/lines）重复提交返回既有曲目。',
+    'lyrics 可选且音节数须等于该行音符数，省略时按该行语言填默认音节（zh “呐”，其他 “la”）；第 1 行开头与最后一行末尾不能有 R；',
+    'language 可选（默认 zh），行可写 language 覆盖以混唱（zh 行按字分音节，非 zh 行按空格分）；相同谱面（title/bpm/meter/language/lines）重复提交返回既有曲目。',
     '',
     '## 加歌',
     '1. import analyze：读上传（文件路径或已缓存 sha256），按轨/声道列出可唱候选及测量事实',
@@ -1527,11 +1622,11 @@ export function helpText() {
     'song brief 末行的 "breathe ..." 直接列出可换气的音符号，照抄即可；不可用的位置在送唱前就会被拒绝。',
     '',
     '## lyrics update',
-    '每行一块，标记外文本忽略：',
-    '  # START_UPDATE 2',
-    '  晚风轻轻吹过旧站台',
+    '每行一块，标记外文本忽略；行号后可加语言短码（如 en）：',
+    '  # START_UPDATE 2 en',
+    '  la la la',
     '  # END_UPDATE',
-    '一音符一音节：CJK 每字一音节，其他文字按空格分；音节数须等于 song brief 给出的该行音符数。',
+    '一音符一音节：zh 句 CJK 每字一音节、其他文字按空格分；非 zh 句按空格分；音节数须等于 song brief 给出的该行音符数。',
     '',
     '## annotations',
     '行级提示：sing(默认，演唱) | section(结构) | general(其他)；text 单行；仅供模型参考，不进合成、不改变音频。',

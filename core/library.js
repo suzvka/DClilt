@@ -7,7 +7,7 @@
  * config.json          synth endpoint + ingest defaults
  * library.json         song manifest (atomic rewrite); each record holds a
  *                      canonical ScoreDoc in `score` plus its line breaks
- *                      (`breaks`) (library version 6)
+ *                      (`breaks`) (library version 7)
  * sources/<sha>.mid    immutable uploaded score bytes, content-addressed
  * media/<id>.<ext>     rendered audio cache keyed by job id (or content hash),
  *                      pruned oldest-first past `mediaCacheLimitMB`
@@ -141,7 +141,7 @@ export const MAX_TITLE = 120
 export const MAX_INTRO = 2000
 
 /** The on-disk shape this build writes. Older records need `migrateSong`. */
-export const LIBRARY_VERSION = 6
+export const LIBRARY_VERSION = 7
 
 /**
  * Bring one stored record up to the current shape.
@@ -158,6 +158,8 @@ export const LIBRARY_VERSION = 6
  *   derived on read through non-enumerable accessors.
  * - **5 → 6** replaced the materialized `lines` summary with the break list
  *   (`breaks`). Line summaries are derived from `score` + `breaks` on read.
+ * - **6 → 7** added the stored song `language` (default `zh`); per-note
+ *   `language` overrides stay optional on `score.notes`.
  *
  * @param {any} song
  * @param {number} version The version the record was written with.
@@ -166,6 +168,7 @@ export const LIBRARY_VERSION = 6
 function migrateSong(song, version) {
   const next = { ...song }
   if (typeof next.intro !== 'string') next.intro = ''
+  if (version < 7 && (typeof next.language !== 'string' || next.language.trim() === '')) next.language = 'zh'
   if (!Array.isArray(next.annotations)) next.annotations = []
   if (typeof next.createdAt !== 'string') next.createdAt = next.ingest?.createdAt ?? new Date(0).toISOString()
   if (typeof next.updatedAt !== 'string') next.updatedAt = next.createdAt

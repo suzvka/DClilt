@@ -7,7 +7,8 @@
  *
  * A phrase is identified by the request that produced it: provider (id plus
  * the provider's `cacheKey`, so a changed voicebank or endpoint is a different
- * identity), words, notes, tempo, voice and language. Two phrases with the same
+ * identity), words, notes (each note's language included), tempo, voice and
+ * language. Two phrases with the same
  * signature would be the same audio, so reusing it cannot change the song.
  *
  * @module svs/core/phrase-cache
@@ -23,7 +24,7 @@ import { createHash } from 'node:crypto'
  * @returns {string} Stable identity of this phrase request.
  */
 export function phraseSignature(providerKey, phrase) {
-  const notes = phrase.notes.map((note) => [note.midi, note.start, note.dur, note.syllable, note.role ?? 'sing'])
+  const notes = phrase.notes.map((note) => [note.midi, note.start, note.dur, note.syllable, note.role ?? 'sing', note.language ?? null])
   return createHash('sha256')
     .update(JSON.stringify({
       providerKey,

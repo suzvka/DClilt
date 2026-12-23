@@ -98,7 +98,7 @@ try {
     const wantsInput = argv[0] === 'compose' || argv.includes('update') || (argv[0] === 'edit' && !argv.includes('--ops'))
     const input = wantsInput ? await stdin() : undefined
     console.log((await runArgv(argv, input, { service: svs.service, jobs: svs.jobs })).output)
-    if (!argv.length || argv[0] === 'help') console.log('Local only: [--data-dir DIR] config get/set/unset | sing ID --language zh --syllables "wan feng ..." [--wait MS] [--async] | tool NAME --args JSON')
+    if (!argv.length || argv[0] === 'help') console.log('Local only: [--data-dir DIR] config get/set/unset | sing ID [--language zh] --syllables "wan feng ..." [--wait MS] [--async] | tool NAME --args JSON')
   }
 } catch (error) {
   console.error('svs: ' + error.message)

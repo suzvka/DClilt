@@ -47,7 +47,7 @@ async function dispatch(svs, request) {
     case 'capabilities': {
       return {
         ...svs.service.capabilities(readConfig().synthProvider),
-        songEditor: { syllableEdits: true, annotations: true },
+        songEditor: { syllableEdits: true, annotations: true, languages: true },
       }
     }
     case 'songs':

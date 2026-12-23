@@ -82,6 +82,8 @@ const SAME_INSTANT = 1e-6
  *   or `AP` for a breath.
  * @property {'sing' | 'rest' | 'breath'} role `sing` for a note of the score,
  *   `rest` for silence and `breath` for a breath the compiler inserted.
+ * @property {string} [language] Per-note language override carried through
+ *   from the score; absent means the request-level language.
  * @property {number} [note] Position of a `sing` note among the notes it was
  *   compiled from, counted from `first`.
  */

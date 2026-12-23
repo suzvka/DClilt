@@ -12,6 +12,8 @@
  * - `breaks` note indices (0-based) that begin a new line.
  * - `lines` `{ first, last }` bounds, converted to breaks.
  * - `syllableEdits` sparse per-note lyrics, `{ index, syllable }`.
+ * - `language` the song default language, marked `manual.language`.
+ * - `languageEdits` sparse per-note language overrides, `{ index, language }`; an empty code clears it.
  * - `tempo` the song's BPM, written into `score.tempo` and marked `manual.tempo`.
  * - `title`, `intro`.
  * - `annotations` the complete line-level hint list, `{ id?, line, kind?, text }`.
@@ -20,10 +22,10 @@
  */
 
 import { getSong, updateSong, MAX_INTRO, MAX_TITLE } from './library.js'
-import { applySyllableEdits, publicSong } from './ingest.js'
+import { applyLanguageEdits, applySyllableEdits, publicSong } from './ingest.js'
 import { ERROR_CODES, svsError } from './errors.js'
 import { normalizeAnnotations, remapAnnotations } from './annotations.js'
-import { assertLines, breaksOf, buildLines, normalizeLines } from './score.js'
+import { assertLines, breaksOf, buildLines, normalizeLines, parseLanguageCode } from './score.js'
 import { beatNotesOfDoc } from './document.js'
 
 /**
@@ -81,6 +83,12 @@ function applyPatch(record, patch) {
   if (nextAnnotations !== undefined) record.annotations = nextAnnotations
 
   applySyllableEdits(record, patch.syllableEdits)
+  if (patch.language !== undefined) {
+    if (typeof patch.language !== 'string') throw new Error('language must be a language code such as "zh" or "en"')
+    record.language = parseLanguageCode(patch.language, { where: 'language' })
+    record.manual = { ...(record.manual ?? {}), language: true }
+  }
+  applyLanguageEdits(record, patch.languageEdits)
 
   if (patch.tempo !== undefined) {
     if (typeof patch.tempo !== 'number' || !Number.isFinite(patch.tempo) || patch.tempo <= 0) {

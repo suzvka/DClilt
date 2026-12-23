@@ -3,6 +3,7 @@
 import { assertSequential } from '../compile.js'
 import { decodeWav, encodeWav } from '../wav.js'
 import { activeConnection, connectionOf, DEFAULT_DCSYNTH_BASE_URL } from '../providers.js'
+import { HANZI, isZhLanguage, normalizeLanguage } from '../languages.js'
 
 export { encodeWav } from '../wav.js'
 
@@ -44,10 +45,10 @@ function prepareRequest(readConfig, request) {
   const connection = activeConnection(config)
   const singer = connection.singer || request.voice || ''
   if (!singer) throw new Error('未选择声库。请先在「合成服务设置」选择声库。')
-  // The caller names the language explicitly; empty stays legacy zh rules
-  // (hanzi refusal, pinyin wording) and leaves the field out of the payload.
-  const language = typeof request.language === 'string' ? request.language.trim().toLowerCase() : ''
-  const zhRules = language === '' || language === 'zh'
+  // Request language may be empty (legacy: zh rules, field left out of the
+  // payload); a note may override it for mixed-language songs.
+  const language = normalizeLanguage(request.language)
+  const zhRules = isZhLanguage(language)
   const missing = request.notes.flatMap((note, index) => typeof note.syllable !== 'string' || note.syllable.trim() === '' ? [index + 1] : [])
   if (missing.length) {
     const list = `第 ${missing.slice(0, 12).join('、')}${missing.length > 12 ? '…' : ''} 个音符`
@@ -55,10 +56,10 @@ function prepareRequest(readConfig, request) {
       ? `曲目尚有 ${missing.length} 个音符没有音节（${list}）；每个音符都要有一个拼音音节，休止写 SP、呼吸写 AP。`
       : `曲目尚有 ${missing.length} 个音符没有音节（${list}）；每个音符都要有一个发音音节，休止写 SP、呼吸写 AP。`)
   }
-  if (zhRules) {
-    const hanzi = request.notes.findIndex((note) => /[\u3400-\u9fff\uf900-\ufaff]/.test(note.syllable))
-    if (hanzi >= 0) throw new Error(`第 ${hanzi + 1} 个音符的音节是汉字 ${JSON.stringify(request.notes[hanzi].syllable.trim())}；SVS API 只接收拼音音节，请改用无声调拼音（例如「行」写 hang）。`)
-  }
+  const hanzi = request.notes.findIndex((note) => (
+    isZhLanguage(normalizeLanguage(note.language) || language) && HANZI.test(note.syllable)
+  ))
+  if (hanzi >= 0) throw new Error(`第 ${hanzi + 1} 个音符的音节是汉字 ${JSON.stringify(request.notes[hanzi].syllable.trim())}；SVS API 只接收拼音音节，请改用无声调拼音（例如「行」写 hang）。`)
 
   const base = String(connection.baseUrl || '').replace(/\/+$/, '')
   if (base === '') throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API 基础地址。`)
@@ -123,11 +124,15 @@ export function createDcsynthSynth(readConfig) {
         audioFormat: 'wav',
         ...(connection.speaker ? { speaker: connection.speaker } : {}),
         ...(language === '' ? {} : { language }),
-        notes: request.notes.map((note) => ({
-          lyric: note.syllable.trim(),
-          midi: note.midi,
-          duration: round(note.dur * 60 / Math.max(1, request.bpm)),
-        })),
+        notes: request.notes.map((note) => {
+          const noteLanguage = normalizeLanguage(note.language)
+          return {
+            lyric: note.syllable.trim(),
+            midi: note.midi,
+            duration: round(note.dur * 60 / Math.max(1, request.bpm)),
+            ...(noteLanguage === '' ? {} : { language: noteLanguage }),
+          }
+        }),
       }
       const timeout = AbortSignal.timeout(config.timeoutMs ?? 120_000)
       let response
@@ -159,7 +164,12 @@ export function createDcsynthSynth(readConfig) {
       const result = await readResult(response)
       if (result?.type === 'error') {
         const problem = result.problem ?? result
-        throw new Error(`DCsynth 合成失败${problem.code ? ` (${problem.code})` : ''}：${problem.message ?? problem.detail ?? '未知错误'}`)
+        const error = new Error(`DCsynth 合成失败${problem.code ? ` (${problem.code})` : ''}：${problem.message ?? problem.detail ?? '未知错误'}`)
+        // Streaming answers keep HTTP 200 and put the failure in the terminal
+        // NDJSON event: honour problem.status as if it were the HTTP status.
+        const status = Number(problem.status)
+        if (Number.isFinite(status) && status >= 500) throw retryable(error)
+        throw error
       }
       const audio = result?.audio
       if (!audio || !Number.isInteger(audio.sampleRate) || audio.sampleRate <= 0) {
