@@ -532,7 +532,7 @@ export function copySong(id, overrides = {}) {
 /**
  * @returns {string} An unused `sq_<8 hex>` id.
  */
-function freshSongId() {
+export function freshSongId() {
   for (let attempt = 0; attempt < 32; attempt++) {
     const id = `sq_${randomBytes(4).toString('hex')}`
     if (getSong(id) === undefined) return id

@@ -21,7 +21,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { svsHome } from './library.js'
+import { freshSongId, svsHome } from './library.js'
 import { applyOps, buildLines, resolveRange } from './score.js'
 import { MAX_RENDERED_REST_SECONDS, breathSlots } from './compile.js'
 import { DOC_TICKS_PER_BEAT, hydrateSong, scoreDurationSeconds } from './document.js'
@@ -157,6 +157,9 @@ export function pushSnapshot(state, label) {
     at: new Date().toISOString(),
     title: state.title,
     bpm: state.bpm,
+    language: state.language || 'zh',
+    meter: Array.isArray(state.meter) ? [...state.meter] : [4, 4],
+    savedSongId: state.savedSongId || null,
     notes: state.notes.map((note) => ({ ...note })),
     breaks: [...state.breaks],
     tags: [...state.tags],
@@ -172,6 +175,11 @@ export function undoCanvas(state) {
   const snap = state.snapshots.pop()
   state.title = snap.title
   state.bpm = snap.bpm
+  state.language = snap.language ?? state.language ?? 'zh'
+  state.meter = Array.isArray(snap.meter) && snap.meter.length === 2
+    ? [...snap.meter]
+    : (Array.isArray(state.meter) ? [...state.meter] : [4, 4])
+  state.savedSongId = snap.savedSongId ?? null
   state.notes = snap.notes.map((note) => ({ ...note }))
   state.breaks = [...snap.breaks]
   state.tags = [...snap.tags]
@@ -559,7 +567,9 @@ function identicalMelodyHint(state, lines) {
 
 /**
  * Convert a canvas into a library song record (not yet stored; pass to `putSong`).
- * Keeps `savedSongId` across saves of the same canvas so re-saving updates it.
+ * Keeps `savedSongId` across saves of the same canvas so re-saving updates it;
+ * a canvas never saved before gets a fresh library id so identical content in
+ * two sessions cannot overwrite each other.
  */
 export function canvasToSongRecord(state) {
   const ppq = DOC_TICKS_PER_BEAT
@@ -573,13 +583,9 @@ export function canvasToSongRecord(state) {
     groupId: note.groupId || `n${index + 1}`,
     ...(normalizeLanguage(note.language) !== '' ? { language: normalizeLanguage(note.language) } : {}),
   }))
-  const identity = createHash('sha256').update(JSON.stringify({
-    title: state.title, bpm: state.bpm, breaks: state.breaks,
-    notes: docNotes.map((n) => [n.start, n.length, n.midi, n.lyric]),
-  })).digest('hex')
   const scoreDoc = { version: 1, name: state.title, tempo: state.bpm, ticksPerBeat: ppq, notes: docNotes }
   const now = new Date().toISOString()
-  const id = state.savedSongId || `sq_${identity.slice(0, 10)}`
+  const id = state.savedSongId || freshSongId()
   return hydrateSong({
     id,
     title: state.title,

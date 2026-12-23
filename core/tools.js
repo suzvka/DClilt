@@ -15,7 +15,8 @@
  * @module svs/core/tools
  */
 
-import { readyOf, runCli } from './cli.js'
+import { createHash } from 'node:crypto'
+import { parseTokens, readyOf, runCli, tokenize } from './cli.js'
 import * as store from './library.js'
 import { createPhraseCache } from './phrase-cache.js'
 import { applyOps, singPayload } from './score.js'
@@ -88,9 +89,9 @@ function cliTool({ service, jobs, mediaUrl }) {
     },
     execute(args) {
       const command = String(args.command ?? '')
-      const tokens = command.trim().split(/\s+/).filter((t) => t !== '' && !t.startsWith('-'))
-      const blocked = tokens[0] === 'edit' || tokens[0] === 'compose'
-        || (tokens[0] === 'lyrics' && tokens[1] === 'update')
+      const { positional } = parseTokens(tokenize(command))
+      const blocked = positional[0] === 'edit' || positional[0] === 'compose'
+        || (positional[0] === 'lyrics' && positional[1] === 'update')
       if (blocked) {
         throw new Error('修改统一在画布上进行（本次命令未执行）：创作新乐段直接用 svs_melody 写进画布；修改已有曲目先用 svs_canvas({ action: "load", songId: "<曲目id或歌名>" }) 载入画布，再用 svs_canvas({ action: "edit", ops: [...] }) 改；满意后用 svs_canvas({ action: "save" }) 另存入库。')
       }
@@ -253,8 +254,10 @@ zh 语言写无声调拼音（拒汉字，多音字由你判断读音）；拖�
       // The key names the render inputs that actually take effect: the voice
       // the request ended up with, plus whatever the provider resolves from its
       // own settings (a DCsynth connection's singer, speaker, engine, endpoint).
+      // The fingerprint covers pitch/timing/roles/syllables so editing a canvas
+      // without changing note count or lyrics still starts a new render.
       const providerKey = typeof provider.cacheKey === 'function' ? provider.cacheKey(request) : ''
-      const key = [song.id, variantId ?? '', range ?? 'all', request.voice ?? '', language, request.notes.map((note) => note.language ?? '').join(','), provider.id, providerKey, request.notes.length, request.bpm, request.lyrics].join('|')
+      const key = [song.id, variantId ?? '', range ?? 'all', request.voice ?? '', language, provider.id, providerKey, request.bpm, requestFingerprint(request)].join('|')
       // The compiler's rests and breaths are part of the request but not of the
       // song the caller wrote lyrics for, so they are counted and reported apart.
       const sung = request.notes.filter((note) => note.role === 'sing').length
@@ -387,6 +390,24 @@ function shortAudioWarning(request, seconds) {
 function estimateSeconds(request) {
   const end = request.notes.reduce((max, note) => Math.max(max, note.start + note.dur), 0)
   return Math.round(((end * 60) / Math.max(1, request.bpm)) * 10) / 10
+}
+
+/**
+ * Fingerprint the musical content that reaches synthesis: pitch, timing,
+ * roles (including rests/breaths), syllables and per-note languages.
+ * @param {import('./contracts.js').SynthesisRequest} request
+ * @returns {string}
+ */
+function requestFingerprint(request) {
+  const payload = JSON.stringify({
+    notes: request.notes.map((note) => [
+      note.midi, note.start, note.dur, note.role ?? 'sing', note.syllable ?? '', note.language ?? '',
+    ]),
+    segments: request.segments ?? [],
+    bpm: request.bpm,
+    meter: request.meter ?? null,
+  })
+  return createHash('sha256').update(payload).digest('hex').slice(0, 16)
 }
 
 /* ------------------------------------------------------------------- melody */

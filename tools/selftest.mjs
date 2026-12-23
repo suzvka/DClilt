@@ -2269,6 +2269,9 @@ try {
       await assert.rejects(() => byName.svs.execute({ command: 'edit sq_x --name a' }, {}), /画布/)
       await assert.rejects(() => byName.svs.execute({ command: 'compose --json' }, {}), /画布/)
       await assert.rejects(() => byName.svs.execute({ command: 'lyrics update sq_x' }, {}), /画布/)
+      // Quoted verbs and leading flag values must not slip past the guard.
+      await assert.rejects(() => byName.svs.execute({ command: '"lyrics" update sq_x' }, {}), /画布/)
+      await assert.rejects(() => byName.svs.execute({ command: '--ops [{"kind":"transpose","semitones":3}] edit sq_x' }, {}), /画布/)
 
       // patchNotes changes only pitch; setText keeps melisma '-' positions.
       const edited = await byName.svs_canvas.execute({
@@ -2304,11 +2307,14 @@ try {
       assert.equal(cachedState.notes[0].pinyin, 'yun')
       assert.equal(cachedState.notes[1].pinyin, '-')
 
-      // patchNotes keeps cached pinyin intact: a re-sing with NO lines reuses cache.
-      await byName.svs_canvas.execute({ action: 'edit', ops: [{ kind: 'patchNotes', range: 'p2', changes: '1:E4' }] }, s1)
+      // patchNotes keeps cached pinyin intact: a re-sing with NO lines reuses cache
+      // but must still render the changed pitch instead of hitting the old job.
+      await byName.svs_canvas.execute({ action: 'edit', ops: [{ kind: 'patchNotes', range: 'p2', changes: '1:F4' }] }, s1)
       const afterPatch = canvasMod.readCanvas('canvas-session-1')
-      assert.notEqual(afterPatch.notes[6].midi, 60)
+      assert.equal(afterPatch.notes[6].midi, 65)
       const cachedResing = await byName.svs_sing.execute({ canvas: true, language: 'zh' }, s1)
+      assert.equal(cachedResing.status, 'pending', 'pitch edit must start a new render instead of reusing the cached one')
+      assert.notEqual(cachedResing.jobId, firstSing.jobId)
       assert.equal((await settleAudio(cachedResing)).status, 'ready')
 
       // Changing line 4 lyrics invalidates only line 4's pinyin cache.
@@ -2333,6 +2339,75 @@ try {
       globalThis.fetch = originalFetch
       library.writeConfig({ providers: prev.providers, synthProvider: prev.synthProvider })
       if (savedSongId) library.removeSong(savedSongId)
+    }
+  })
+  await check('canvas save allocates a fresh id per canvas and never overwrites identically shaped songs', async () => {
+    const sA = { signal: new AbortController().signal, agent: { id: 'canvas-save-a' } }
+    const sB = { signal: new AbortController().signal, agent: { id: 'canvas-save-b' } }
+    const ids = []
+    try {
+      await byName.svs_canvas.execute({ action: 'load', songId: song.id, range: 'p1' }, sA)
+      await byName.svs_canvas.execute({ action: 'load', songId: song.id, range: 'p1' }, sB)
+      const first = await byName.svs_canvas.execute({ action: 'save' }, sA)
+      ids.push(first.savedSongId)
+      await run(`annotations add ${first.savedSongId} --line 1 --kind sing "keep me"`)
+      await run(`edit ${first.savedSongId} --name keep --json`, JSON.stringify([{ kind: 'transpose', range: 'p1', semitones: 2 }]))
+      const second = await byName.svs_canvas.execute({ action: 'save' }, sB)
+      ids.push(second.savedSongId)
+      assert.notEqual(second.savedSongId, first.savedSongId)
+      const original = library.getSong(first.savedSongId)
+      assert.ok(original !== undefined, 'saving the second canvas must not replace the first song')
+      assert.equal(original.annotations.length, 1)
+      assert.equal(original.variants.length, 1)
+      const again = await byName.svs_canvas.execute({ action: 'save' }, sA)
+      assert.equal(again.savedSongId, first.savedSongId, 're-saving the same canvas updates its own song')
+    } finally {
+      for (const id of ids) library.removeSong(id)
+    }
+  })
+  await check('canvas undo restores language, meter and savedSongId after load and clear', async () => {
+    const canvasMod = await import('../core/canvas.js')
+    const sessionId = 'canvas-snapshot-fields'
+    const sSnap = { signal: new AbortController().signal, agent: { id: sessionId } }
+    const target = library.copySong(song.id, { title: 'Snapshot Load Target' })
+    library.updateSong(target.id, (record) => { record.language = 'zh'; record.meter = [4, 4] })
+    try {
+      const state = canvasMod.createCanvas({ session: sessionId, title: '英文三拍草稿', bpm: 100, language: 'en' })
+      state.meter = [3, 4]
+      state.savedSongId = 'sq_snapshot_keep'
+      state.notes = [{ midi: 64, pitch: 'E4', start: 0, dur: 1, syllable: 'la', pinyin: 'la', groupId: 'g1' }]
+      state.breaks = []
+      state.tags = ['草稿']
+      canvasMod.writeCanvas(state)
+
+      await byName.svs_canvas.execute({ action: 'load', songId: target.id, range: 'p1' }, sSnap)
+      const loaded = canvasMod.readCanvas(sessionId)
+      assert.equal(loaded.language, 'zh')
+      assert.deepEqual(loaded.meter, [4, 4])
+      await byName.svs_canvas.execute({ action: 'undo' }, sSnap)
+      let restored = canvasMod.readCanvas(sessionId)
+      assert.equal(restored.title, '英文三拍草稿')
+      assert.equal(restored.language, 'en')
+      assert.deepEqual(restored.meter, [3, 4])
+      assert.equal(restored.savedSongId, 'sq_snapshot_keep')
+      assert.equal(restored.notes.length, 1)
+      assert.equal(restored.notes[0].midi, 64)
+
+      await byName.svs_canvas.execute({ action: 'clear' }, sSnap)
+      const cleared = canvasMod.readCanvas(sessionId)
+      assert.equal(cleared.language, 'zh')
+      assert.deepEqual(cleared.meter, [4, 4])
+      assert.equal(cleared.savedSongId, null)
+      await byName.svs_canvas.execute({ action: 'undo' }, sSnap)
+      restored = canvasMod.readCanvas(sessionId)
+      assert.equal(restored.title, '英文三拍草稿')
+      assert.equal(restored.language, 'en')
+      assert.deepEqual(restored.meter, [3, 4])
+      assert.equal(restored.savedSongId, 'sq_snapshot_keep')
+      assert.equal(restored.notes.length, 1)
+      assert.equal(restored.notes[0].midi, 64)
+    } finally {
+      library.removeSong(target.id)
     }
   })
   await check('switching the voicebank starts a new render instead of reusing the old audio', async () => {
