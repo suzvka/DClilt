@@ -7,3 +7,11 @@ __pycache__/
 
 # Build output of tools/package-astrbot.py
 astrbot_plugin_dclilt.zip
+
+# Promo-video editing artifacts (not part of the plugin)
+.drawai-cache/
+.drawai-motion/
+.pilot/
+/assets/raw/
+/DClilt*.mp4
+/*.drawai
