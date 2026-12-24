@@ -591,7 +591,7 @@ function identicalMelodyHint(state, lines) {
     }
     return `第 ${parts.join('、')} 行`
   }).join('；')
-  return `旋律提示：${spans}旋律（音高与节奏）完全相同。如觉单调，用 svs_canvas({ action: "edit", ops: [{ kind: "patchNotes", range: "p2", changes: "4:F4" }] }) 错开其中几行音高（changes 为行内 1-based 音序号:音高；只改音高，时值/歌词/拼音缓存不动）。`
+  return `提示：${spans}旋律完全相同。如果这是你的本意，可安全忽略，否则考虑微调音符消除此警告。`
 }
 
 /**
