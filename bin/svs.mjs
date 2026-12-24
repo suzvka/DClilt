@@ -4,7 +4,7 @@ import { resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { createSvs } from '../core/index.js'
 import { seedExamples } from '../core/examples.js'
-import { runArgv, parseTokens, tokenize, lookupAudio } from '../core/cli.js'
+import { runArgv, normalizeArgv, parseTokens, tokenize, lookupAudio } from '../core/cli.js'
 import { DEFAULT_CONFIG, readConfig, svsHome } from '../core/library.js'
 import { publicConfig, saveSettings } from '../core/settings.js'
 
@@ -46,7 +46,7 @@ async function execute(svs, [verb, ...args]) {
   const input = verb === 'tool' ? JSON.parse(opt.args ?? await stdin())
     : { songId: id, variantId: opt.variant, range: opt.range, language: opt.language, syllables: opt.syllables }
   if (opt['read-only'] && tool !== 'svs_sing') {
-    const [group, action] = parseTokens(tokenize(String(input.command ?? ''))).positional
+    const [group, action] = parseTokens(normalizeArgv(tokenize(String(input.command ?? '')))).positional
     const readable = group === 'help' || group === 'caps' || group === 'audio' || group === 'usage' ||
       (group === 'guide' && action !== 'install' && action !== 'remove') ||
       (group === 'song' && (action === 'list' || action === 'brief')) ||

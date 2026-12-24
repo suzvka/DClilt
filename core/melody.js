@@ -160,7 +160,13 @@ export function buildMelodySong({ title, request, result }) {
     throw new Error('DCsynth 旋律结果缺少 score.notes。')
   }
   const ppq = Number(score.ppq) > 0 ? Number(score.ppq) : 480
-  const tempo = Math.min(300, Math.max(1, Math.round(Number(score.tempo) > 0 ? Number(score.tempo) : request.intent?.tempo ?? 90)))
+  // An explicit intent.tempo wins: the melody service always answers with its
+  // own default tempo marker, so preferring score.tempo silently dropped the
+  // caller's requested BPM.
+  const requestedTempo = Number(request.intent?.tempo)
+  const servedTempo = Number(score.tempo)
+  const chosenTempo = requestedTempo > 0 ? requestedTempo : (servedTempo > 0 ? servedTempo : 90)
+  const tempo = Math.min(300, Math.max(1, Math.round(chosenTempo)))
   const sentenceChars = (Array.isArray(score.sentences) ? score.sentences : []).map((line) => Array.from(String(line ?? '')))
 
   const ordered = score.notes

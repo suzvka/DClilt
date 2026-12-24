@@ -468,8 +468,10 @@ export function applySyllableCache(state, updates) {
 /**
  * Render the canvas view. L1 aligns pitch and lyric tokens column by column;
  * L2 (`detail`) lists per-note position, pitch/MIDI, relative start, duration and pinyin.
+ * `onlyLines` restricts the view to those 1-based line numbers — used to echo
+ * every line touched by a multi-range edit instead of the first screen.
  */
-export function renderCanvasView(state, { range, detail = false, maxLines } = {}) {
+export function renderCanvasView(state, { range, detail = false, maxLines, onlyLines } = {}) {
   const bpm = state.bpm
   const lines = buildLines(state.notes, state.breaks)
   const totalNotes = state.notes.length
@@ -481,9 +483,14 @@ export function renderCanvasView(state, { range, detail = false, maxLines } = {}
   }
 
   const sel = resolveRange(range, lines)
+  const picked = Array.isArray(onlyLines)
+    ? [...new Set(onlyLines.map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= lines.length))].sort((a, b) => a - b)
+    : []
+  // A picked line list (multi-range edit echo) may be non-contiguous; otherwise walk the range.
+  const targets = picked.length > 0 ? picked : Array.from({ length: sel.to - sel.from + 1 }, (_unused, index) => sel.from + index)
   const limit = maxLines ?? (detail ? 4 : 20)
-  if (detail && sel.to - sel.from + 1 > limit) {
-    throw new Error(`detail 视图一次最多看 ${limit} 行（当前选中 ${sel.to - sel.from + 1} 行），请用 range 如 "p2" 或 "p2..p4" 指定要微调的乐句。`)
+  if (detail && targets.length > limit) {
+    throw new Error(`detail 视图一次最多看 ${limit} 行（当前选中 ${targets.length} 行），请用 range 如 "p2" 或 "p2..p4" 指定要微调的乐句。`)
   }
 
   const breathe = breathSlots(state.notes, {
@@ -492,13 +499,14 @@ export function renderCanvasView(state, { range, detail = false, maxLines } = {}
     maxRestBeats: (MAX_RENDERED_REST_SECONDS * bpm) / 60,
     bpm,
   })
-  const globalBreathe = lines.length === 0 ? '' : `换气位(breatheAfter 可填): ${breathe.length > 0 ? breathe.join(', ') : '（无可用行末静音）'}`
+  const globalBreathe = `换气位(breatheAfter可填): ${breathe.length > 0 ? breathe.join(',') : '（无可用行末静音）'}`
 
+  const selectedLineNumbers = targets.slice(0, limit)
   const rows = []
-  const selectedLineNumbers = []
-  const to = Math.min(sel.to, sel.from + limit - 1)
-  for (let lineNo = sel.from; lineNo <= to; lineNo++) {
-    selectedLineNumbers.push(lineNo)
+  let prevLineNo = 0
+  for (const lineNo of selectedLineNumbers) {
+    if (prevLineNo !== 0 && lineNo > prevLineNo + 1) rows.push('  …')
+    prevLineNo = lineNo
     const line = lines[lineNo - 1]
     const rowNotes = state.notes.slice(line.first, line.last + 1)
     const count = rowNotes.length
@@ -525,7 +533,13 @@ export function renderCanvasView(state, { range, detail = false, maxLines } = {}
     }
   }
   const tail = []
-  if (to < sel.to) tail.push(`（其余 ${sel.to - to} 行省略；用 range "p${to + 1}..p${sel.to}" 分段查看）`)
+  const omitted = targets.length - selectedLineNumbers.length
+  if (omitted > 0) {
+    const lastShown = selectedLineNumbers[selectedLineNumbers.length - 1]
+    tail.push(picked.length > 0
+      ? `（另有 ${omitted} 个改动行未显示；用 range 分段查看）`
+      : `（其余 ${omitted} 行省略；用 range "p${lastShown + 1}..p${sel.to}" 分段查看）`)
+  }
   tail.push(globalBreathe)
   tail.push(IDENTICAL_BARS_HINT)
   return {

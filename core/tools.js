@@ -16,10 +16,10 @@
  */
 
 import { createHash } from 'node:crypto'
-import { parseTokens, readyOf, runCli, tokenize } from './cli.js'
+import { normalizeArgv, parseTokens, readyOf, runCli, tokenize } from './cli.js'
 import * as store from './library.js'
 import { createPhraseCache } from './phrase-cache.js'
-import { applyOps, singPayload } from './score.js'
+import { applyOps, resolveRange, singPayload } from './score.js'
 import { renderTimeline } from './timeline.js'
 import { activeConnection } from './providers.js'
 import { DEFAULT_LANGUAGE, parseLanguageCode } from './languages.js'
@@ -89,7 +89,7 @@ function cliTool({ service, jobs, mediaUrl }) {
     },
     execute(args) {
       const command = String(args.command ?? '')
-      const { positional } = parseTokens(tokenize(command))
+      const { positional } = parseTokens(normalizeArgv(tokenize(command)))
       const blocked = positional[0] === 'edit' || positional[0] === 'compose'
         || (positional[0] === 'lyrics' && positional[1] === 'update')
       if (blocked) {
@@ -415,7 +415,7 @@ function requestFingerprint(request) {
 function melodyTool({ service }) {
   return {
     name: 'svs_melody',
-    description: `按照参数生成一段旋律。
+    description: `按照参数生成一段旋律。请确保你已加载过作曲 skill。
 【intent 只能含以下 6 个可选字段，多传 422】
 - section：${MELODY_SECTIONS.join(' / ')} 旋律倾向：缺省 verse。需配合音域/情绪才能拉开对比。
 - mood：${MELODY_MOODS.join(' / ')}（缺省 neutral）。
@@ -469,6 +469,17 @@ function melodyTool({ service }) {
     async execute(args, context = {}) {
       const { title, request } = prepareMelodyInput(args)
       const session = normalizeSession(context.session)
+      const rangeArg = optionalText(args.range)
+      const prior = readCanvas(session)
+      // Check the canvas before spending a melody call: an empty canvas cannot
+      // be range-replaced, and appending under a new song title onto yesterday's
+      // leftover draft would silently mix two songs.
+      if (rangeArg !== undefined && prior === null) {
+        throw new Error(`画布当前为空，无法替换范围 ${rangeArg}；请先不带 range 生成第一段写入画布。`)
+      }
+      if (rangeArg === undefined && prior !== null && prior.notes.length > 0 && prior.title && prior.title !== title) {
+        throw new Error(`画布上已有《${prior.title}》的草稿（${canvasLines(prior).length} 行，未入库），与本次 title《${title}》不同；为避免新歌追加到旧草稿，本次未生成。写新歌请先 svs_canvas({ action: "clear", title: "${title}" })；若确实要续写旧草稿，把 title 写成 "${prior.title}" 或传 range 替换指定行。`)
+      }
       let provider
       try {
         provider = service.resolveSynth('dcsynth')
@@ -480,12 +491,8 @@ function melodyTool({ service }) {
       }
       const result = await provider.generateMelody(request, context.signal ?? new AbortController().signal)
       const built = buildMelodySong({ title, request, result })
-      const rangeArg = optionalText(args.range)
-      // Validate range against existing canvas before mutating state on disk.
-      if (rangeArg !== undefined && readCanvas(session) === null) {
-        throw new Error(`画布当前为空，无法替换范围 ${rangeArg}；请先不带 range 生成第一段写入画布。`)
-      }
-      const { state, writtenFrom, writtenTo } = placeMelodyOnCanvas(readCanvas(session), {
+      // Re-read after the network wait so a concurrent edit in the same canvas is kept.
+      const { state, writtenFrom, writtenTo } = placeMelodyOnCanvas(readCanvas(session) ?? prior, {
         session, title, record: built.record, section: built.info.section, range: rangeArg,
       })
       writeCanvas(state)
@@ -504,7 +511,7 @@ function melodyTool({ service }) {
         durationSec: view.durationSec,
         view: view.text,
         ...(built.warnings.length === 0 ? {} : { warning: built.warnings.join(' ') }),
-        hint: `本次实际 seed ${built.info.seed}（省略 seed 时已自动随机非 0 种子；想复现此版请显式传回此 seed）。已写入画布（未入曲库）。「词」行 "-" 为拖音续音：演唱时把汉字原位换成拼音即可（只写非 "-" 发声位，系统自动原位补 "-"；写满时 "-" 照抄），调 svs_sing({ canvas: true })。局部微调用 svs_canvas({ action: "edit", ops: [...] })；改坏了用 svs_canvas({ action: "undo" }) 回退。`,
+        hint: `本次实际 seed ${built.info.seed}；已写入画布（未入库），试唱 svs_sing({ canvas: true })。显式传回此 seed 可复现此段。`,
       }
     },
     render(value) {
@@ -576,11 +583,12 @@ function canvasTool({ service }) {
           }
         }
         const view = renderCanvasView(state, { range: rangeArg, detail: args.detail === true })
+        const stale = staleCanvasNote(state)
         return {
           action, title: state.title, lines: view.totalLines, notes: view.totalNotes, durationSec: view.durationSec,
-          view: view.text,
+          view: stale === '' ? view.text : `${view.text}\n${stale}`,
           ...(rangeArg === undefined ? {} : { range: rangeArg }),
-          hint: '「音」行与「词」行按位置一一对应：词行汉字换成拼音即为 svs_sing 的 syllables（只写非 "-" 发声位，系统自动原位补 "-"；写满时 "-" 照抄）。',
+          hint: '「音」「词」两行逐位对齐；把词行汉字换成拼音即 syllables（只写发声位，系统自动补 "-"）。',
         }
       }
 
@@ -605,15 +613,21 @@ function canvasTool({ service }) {
       if (action === 'edit') {
         const state = requireCanvas(session)
         const ops = Array.isArray(args.ops) ? args.ops : []
+        const linesBefore = canvasLines(state)
         applyCanvasEdits(service, state, { ops, ...(args.bpm === undefined ? {} : { bpm: args.bpm }), ...(args.title === undefined ? {} : { title: args.title }) })
         writeCanvas(state)
         const commonRange = ops.length > 0 && ops.every((op) => op !== null && typeof op === 'object' && op.range === ops[0].range)
           ? optionalText(ops[0].range) : undefined
-        const view = renderCanvasView(state, { ...(commonRange === undefined ? {} : { range: commonRange }), maxLines: 8 })
+        // Echo the lines the ops touched, not the first screen: a multi-range
+        // edit (e.g. p1 + p12) must show p12 too.
+        const editedLines = affectedLineNumbers(state, ops, linesBefore)
+        const view = editedLines.length > 0
+          ? renderCanvasView(state, { onlyLines: editedLines, maxLines: 8 })
+          : renderCanvasView(state, { ...(commonRange === undefined ? {} : { range: commonRange }), maxLines: 8 })
         return {
           action, title: state.title, lines: view.totalLines, notes: view.totalNotes, durationSec: view.durationSec,
           view: view.text, ...(commonRange === undefined ? {} : { range: commonRange }),
-          hint: '修改已应用到画布（未入库）。试唱用 svs_sing({ canvas: true })；不满意用 svs_canvas({ action: "undo" }) 回退。',
+          hint: '已改（未入库）；试唱 svs_sing({ canvas: true })，回退 svs_canvas({ action: "undo" })。',
         }
       }
 
@@ -690,6 +704,49 @@ function canvasTool({ service }) {
 }
 
 /* ------------------------------------------------------------------ helpers */
+
+/** Hours after which an untouched draft is flagged as possibly left over from an earlier song. */
+const STALE_CANVAS_HOURS = 12
+
+/**
+ * Line numbers touched by edit ops, resolving ranges against the pre-edit line
+ * structure and clamping to the lines that exist after the edit.
+ * @param {object} state post-edit canvas state
+ * @param {any[]} ops
+ * @param {object[]} linesBefore lines of the canvas before the ops ran
+ * @returns {number[]}
+ */
+function affectedLineNumbers(state, ops, linesBefore) {
+  const lineCountAfter = canvasLines(state).length
+  /** @type {Set<number>} */
+  const picked = new Set()
+  for (const op of ops) {
+    if (op === null || typeof op !== 'object') continue
+    const range = optionalText(op.range)
+    if (range === undefined) continue
+    try {
+      const sel = resolveRange(range, linesBefore)
+      for (let lineNo = sel.from; lineNo <= sel.to && lineNo <= lineCountAfter; lineNo++) picked.add(lineNo)
+    } catch {
+      // A range that no longer resolves (e.g. lines dropped) is not echoed.
+    }
+  }
+  return [...picked].sort((a, b) => a - b)
+}
+
+/**
+ * Reminder appended to a canvas show when the draft has been sitting around:
+ * old drafts usually mean a new song in the same chat session.
+ * @param {object} state
+ * @returns {string}
+ */
+function staleCanvasNote(state) {
+  const updated = Date.parse(state.updatedAt ?? '')
+  if (!Number.isFinite(updated)) return ''
+  const hours = (Date.now() - updated) / 3_600_000
+  if (hours < STALE_CANVAS_HOURS) return ''
+  return `（注意：这份画布草稿最后修改于约 ${Math.round(hours)} 小时前；若是写新歌，先 svs_canvas({ action: "clear" }) 再生成，避免接在旧草稿后。）`
+}
 
 /**
  * Load a song plus the notes for an optional variant.

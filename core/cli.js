@@ -97,6 +97,16 @@ export function tokenize(text) {
 }
 
 /**
+ * Drop a leading echoed "svs" token — models sometimes copy the CLI name into
+ * the command string ("svs help"), which is harmless and should just work.
+ * @param {string[]} tokens
+ * @returns {string[]}
+ */
+export function normalizeArgv(tokens) {
+  return tokens[0] === 'svs' ? tokens.slice(1) : tokens
+}
+
+/**
  * @param {string[]} tokens
  * @returns {{ positional: string[], flags: Map<string, string | true> }}
  */
@@ -154,8 +164,9 @@ export async function runCli(command, input, { service, jobs, mediaUrl } = {}) {
  * @returns {Promise<{ output: string }>}
  */
 export async function runArgv(tokens, input, { service, jobs, mediaUrl } = {}) {
-  if (tokens.length === 0) return { output: helpText() }
-  const { positional, flags } = parseTokens(tokens)
+  const argv = normalizeArgv(tokens)
+  if (argv.length === 0) return { output: helpText() }
+  const { positional, flags } = parseTokens(argv)
   const [group, verb, ...rest] = positional
 
   if (group === 'help' || group === '--help' || group === '-h') return { output: helpText() }
@@ -1578,7 +1589,7 @@ function widthOf(value) {
 /** @returns {string} 语法提示词，单屏可读。 */
 export function helpText() {
   return [
-    'svs 歌曲库 CLI：svs <组> <动词> …（命令串不含 "svs" 前缀）',
+    'svs 歌曲库 CLI：svs <组> <动词> …（命令串可省略 "svs" 前缀）',
     '',
     '## 命令（输出类命令支持 --json：单行 JSON 替代表格）',
     'caps | help',
@@ -1608,7 +1619,7 @@ export function helpText() {
     '- 演唱语言：歌曲有默认语言（song language <id> [<code>]，默认 zh）；svs_sing 的 language 省略时用歌曲语言，lines[].language 可逐行覆盖以混唱；须为声库支持的演唱语言。zh 写无声调拼音音节，其他语言按该语言写发音音节（英文一音符一音节、多音节词拆开写）',
     '- 拖音续音符 "-" 可不写：svs_sing 的 lines[].syllables 只给该行发声位（非 "-" 槽位）的音节，系统按该行已有拖音结构原位补 "-"（song brief 每行 slots 即发声位数）；写满每音一个（含 "-"）则按所写指定拖音',
     '',
-    '## compose（写谱，写前先读 svs guide compose）',
+    '## compose（仅本机 CLI；写谱，写前先读 svs guide compose）',
     'lines[].notes 是空格分隔的 token：音高:拍数（C4:1、F#4:0.5、C4:0.25、R:1 休止；拍数省略=1，可写 n/d 分数）；',
     '音高可用 MIDI 数字（60:1）；音符按书写顺序连续排布，不写 start；行界即分行；',
     'lyrics 可选且音节数须等于该行音符数，省略时按该行语言填默认音节（zh “呐”，其他 “la”）；第 1 行开头与最后一行末尾不能有 R；',
@@ -1624,7 +1635,7 @@ export function helpText() {
     '行内静音 ≥0.15 s 即可换气；行末（分句处）要先让 0.3 s 给下一句开头，故需 ≥0.45 s。',
     'song brief 末行的 "breathe ..." 直接列出可换气的音符号，照抄即可；不可用的位置在送唱前就会被拒绝。',
     '',
-    '## lyrics update',
+    '## lyrics update（仅本机 CLI）',
     '每行一块，标记外文本忽略；行号后可加语言短码（如 en）：',
     '  # START_UPDATE 2 en',
     '  la la la',

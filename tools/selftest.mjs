@@ -1797,6 +1797,14 @@ try {
     assert.match(output, /song language/)
     assert.match(output, /1-based/)
   })
+  await check('svs ignores a leading echoed "svs" prefix instead of failing', async () => {
+    assert.match((await byName.svs.execute({ command: 'svs help' }, {})).output, /svs song list/)
+    assert.match(await run('svs song list'), /Test Song/)
+    // The prefix must not slip past the model-tool guard for canvas-only verbs.
+    await assert.rejects(() => byName.svs.execute({ command: 'svs compose --json' }, {}), /画布/)
+    await assert.rejects(() => byName.svs.execute({ command: 'svs edit sq_x --name a' }, {}), /画布/)
+    await assert.rejects(() => byName.svs.execute({ command: 'svs lyrics update sq_x' }, {}), /画布/)
+  })
   await check('svs caps lists the registered surfaces', async () => {
     const output = await run('caps')
     assert.match(output, /importers: midi/)
@@ -2222,6 +2230,21 @@ try {
     canvasMod.applyCanvasEdits(service, state, { ops: [{ kind: 'patchNotes', range: 'p2', changes: '4:G4' }] })
     assert.match(canvasMod.renderCanvasView(state, {}).text, /提示：当前乐谱完全一致的小节可能过多/)
   })
+  await check('melody tempo: an explicit intent.tempo wins over the service score tempo', async () => {
+    const { buildMelodySong } = await import('../core/melody.js')
+    const score = {
+      ppq: 480, meter: '4/4', tempo: 90, key: 'C', sentences: ['晚风'],
+      notes: [{ pitch: 60, startTick: 0, durationTicks: 480, bar: 0, beat: 0, sentenceIndex: 0, syllableIndex: 0 }],
+    }
+    const requested = buildMelodySong({ title: 'T', request: { lines: ['晚风'], intent: { tempo: 76 } }, result: { score, seed: 1 } })
+    assert.equal(requested.record.score.tempo, 76, 'requested BPM must not be overwritten by the service default')
+    const omitted = buildMelodySong({ title: 'T', request: { lines: ['晚风'] }, result: { score, seed: 1 } })
+    assert.equal(omitted.record.score.tempo, 90, 'without intent.tempo the service score tempo is used')
+    const missing = buildMelodySong({
+      title: 'T', request: { lines: ['晚风'] }, result: { score: { ...score, tempo: 0 }, seed: 1 },
+    })
+    assert.equal(missing.record.score.tempo, 90, 'invalid score tempo falls back to 90')
+  })
 
   await check('canvas workflow: melody to canvas, session isolation, patchNotes/setText, undo, pinyin cache and save', async () => {
     const prev = library.readConfig()
@@ -2397,6 +2420,59 @@ try {
       globalThis.fetch = originalFetch
       library.writeConfig({ providers: prev.providers, synthProvider: prev.synthProvider })
       if (savedSongId) library.removeSong(savedSongId)
+    }
+  })
+  await check('multi-range canvas edit echoes every touched line; stale drafts are guarded', async () => {
+    const canvasMod = await import('../core/canvas.js')
+    const sessionId = 'canvas-multi-range-echo'
+    const sMulti = { signal: new AbortController().signal, agent: { id: sessionId } }
+    const mkLine = (startBeat) => Array.from({ length: 4 }, (_unused, i) => ({
+      midi: 60, pitch: 'C4', start: startBeat + i, dur: 1, syllable: '风', pinyin: 'feng',
+    }))
+    const state = canvasMod.createCanvas({ session: sessionId, title: '十二行草稿', bpm: 90, language: 'zh' })
+    for (let line = 0; line < 12; line++) state.notes.push(...mkLine(line * 4))
+    state.breaks = Array.from({ length: 11 }, (_unused, line) => (line + 1) * 4)
+    state.tags = Array.from({ length: 12 }, () => '主歌')
+    canvasMod.writeCanvas(state)
+
+    const edited = await byName.svs_canvas.execute({
+      action: 'edit',
+      ops: [
+        { kind: 'patchNotes', range: 'p1', changes: '1:D4' },
+        { kind: 'patchNotes', range: 'p12', changes: '1:E4' },
+      ],
+    }, sMulti)
+    assert.match(edited.view, /^1 \[主歌\]/m)
+    assert.match(edited.view, /^12 \[主歌\]/m, 'the last edited line must be echoed, not only the first screen')
+    assert.match(edited.view, /音: D4 C4 C4 C4/)
+    assert.match(edited.view, /音: E4 C4 C4 C4/)
+    assert.match(edited.view, /^  …$/m, 'skipped lines between echoed edits are marked')
+    assert.equal(edited.range, undefined, 'mixed ranges do not report a single range')
+    // A single shared range still renders only that range.
+    const single = await byName.svs_canvas.execute({
+      action: 'edit', ops: [{ kind: 'patchNotes', range: 'p3', changes: '1:F4' }],
+    }, sMulti)
+    assert.equal(single.range, 'p3')
+    assert.match(single.view, /^3 \[主歌\]/m)
+    assert.doesNotMatch(single.view, /^1 \[主歌\]/m)
+
+    // Rewrite the canvas with an old stamp: show flags the stale draft and a
+    // different-title melody refuses to append before calling the service.
+    const staleAt = new Date(Date.now() - 30 * 3_600_000).toISOString()
+    writeFileSync(canvasMod.canvasPath(sessionId), JSON.stringify({ ...state, updatedAt: staleAt }), 'utf8')
+    const shown = await byName.svs_canvas.execute({ action: 'show' }, sMulti)
+    assert.match(shown.view, /最后修改于约 30 小时前/)
+    const originalFetch = globalThis.fetch
+    let melodyCalls = 0
+    globalThis.fetch = async () => { melodyCalls += 1; throw new Error('must not call network') }
+    try {
+      await assert.rejects(
+        () => byName.svs_melody.execute({ title: '另一首新歌', lines: ['晚风'] }, sMulti),
+        /已有《十二行草稿》的草稿（12 行.*另一首新歌.*不同/,
+      )
+      assert.equal(melodyCalls, 0, 'the guard must fire before the melody provider is called')
+    } finally {
+      globalThis.fetch = originalFetch
     }
   })
   await check('canvas save allocates a fresh id per canvas and never overwrites identically shaped songs', async () => {
