@@ -32,6 +32,8 @@ export const DEFAULT_SESSION = 'default'
 const MAX_SESSION_LEN = 200
 const MAX_SNAPSHOTS = 5
 const MAX_TITLE = 120
+/** Vague reminder appended to canvas views; no exact line-by-line comparison. */
+const IDENTICAL_BARS_HINT = '提示：当前乐谱完全一致的小节可能过多。'
 
 /** Section intent code -> short Chinese label shown on canvas lines. */
 export const SECTION_LABELS = {
@@ -525,8 +527,7 @@ export function renderCanvasView(state, { range, detail = false, maxLines } = {}
   const tail = []
   if (to < sel.to) tail.push(`（其余 ${sel.to - to} 行省略；用 range "p${to + 1}..p${sel.to}" 分段查看）`)
   tail.push(globalBreathe)
-  const melodyHint = identicalMelodyHint(state, lines)
-  if (melodyHint !== '') tail.push(melodyHint)
+  tail.push(IDENTICAL_BARS_HINT)
   return {
     text: [head, ...rows, ...tail].join('\n'),
     totalLines: lines.length,
@@ -536,41 +537,6 @@ export function renderCanvasView(state, { range, detail = false, maxLines } = {}
     shownTo: selectedLineNumbers[selectedLineNumbers.length - 1],
     breathe,
   }
-}
-
-/**
- * Deterministic repetition signal for L1 views: groups of >= 3 lines whose
- * pitch AND duration sequences match exactly (2-line repetition can be a
- * deliberate motif, so it stays unflagged). Steers the model to `patchNotes`
- * rather than throwing away the section with a full regeneration.
- */
-function identicalMelodyHint(state, lines) {
-  const groups = new Map()
-  lines.forEach((line, index) => {
-    let sig = ''
-    for (let i = line.first; i <= line.last; i++) {
-      const note = state.notes[i]
-      sig += `${note.midi}:${round3(note.dur)},`
-    }
-    if (!groups.has(sig)) groups.set(sig, [])
-    groups.get(sig).push(index + 1)
-  })
-  const repeated = [...groups.values()].filter((nums) => nums.length >= 3)
-  if (repeated.length === 0) return ''
-  const spans = repeated.map((nums) => {
-    const parts = []
-    let start = nums[0]
-    let prev = nums[0]
-    for (let i = 1; i <= nums.length; i++) {
-      const n = nums[i]
-      if (n === prev + 1) { prev = n; continue }
-      parts.push(start === prev ? `${start}` : `${start}–${prev}`)
-      start = n
-      prev = n
-    }
-    return `第 ${parts.join('、')} 行`
-  }).join('；')
-  return `旋律提示：${spans}内各行旋律（音高与节奏）完全相同。如觉单调，优先用 svs_canvas({ action: "edit", ops: [{ kind: "patchNotes", range: "p2", changes: "4:F4 9:G4" }] }) 按乐理给其中几行错开几个音高（位置为 range 内 1-based 音序号，建议贴邻音级进或三度跳进、落在调内）；只改音高，时值/歌词/拖音不动，已缓存拼音继续有效，改完可直接 svs_sing({ canvas: true }) 唱（无需重给拼音）。`
 }
 
 /**

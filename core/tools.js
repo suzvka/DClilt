@@ -415,37 +415,34 @@ function requestFingerprint(request) {
 function melodyTool({ service }) {
   return {
     name: 'svs_melody',
-    description: `为单个连续乐段创作旋律（DCsynth /v1/melody/generate，固定 4/4、中文歌词），直接写入当前会话的画布（草稿工作区，不写入曲库、不产生 songId）。
-【创作要点，先照做再生成】① lines 相邻句字数务必交错（如 9/12/8/11），不要整段每句字数全同——同字数乐句极易让每行旋律逐音雷同；标点会被清洗，句内不写 R。② seed 省略时自动随机一个非 0 种子（推荐省略）；挑版本想保持歌词不变对比不同版本时，显式传不同 seed。③ 生成后若视图末尾出现「旋律提示」（多行旋律完全相同），优先用 svs_canvas 的 patchNotes 按乐理给其中几行改几个音高错开（只改音高，不动时值/歌词/拖音，已缓存拼音继续有效，改完直接唱）；不必为几行雷同整段换 seed 重生成。完整指南可用 svs 工具执行 "guide compose"。
-【多乐段与拼接】每个乐段单独调一次并保持同一 key 和 tempo；默认追加到画布末尾（主歌→副歌依次排好就是一首完整歌）。整段重生成替换画布已有行时传 range（如 "p1..p4"）。
+    description: `按照参数生成一段旋律。
 【intent 只能含以下 6 个可选字段，多传 422】
-- section：${MELODY_SECTIONS.join(' / ')}（缺省 verse）。弱条件标签，模型响应有限，需配合 vocalRange/mood 拉开主副歌对比；无 pre-chorus，预副歌可用 bridge。
+- section：${MELODY_SECTIONS.join(' / ')} 旋律倾向：缺省 verse。需配合音域/情绪才能拉开对比。
 - mood：${MELODY_MOODS.join(' / ')}（缺省 neutral）。
 - key：调性名字符串（"C"、"Am"、"F#m"），缺省 "C"。
-- tempo：30–300 BPM（缺省 90），只写速度标记不改变模型节奏型；画布 BPM 跟随写入段，之后可用 svs_canvas 统一调 bpm。
-- vocalRange：[低,高] MIDI 整数，35 ≤ 低 < 高 ≤ 94（A3=57、C4=60、G4=67、C5=72、G5=79；主歌如 [57,72]，副歌整体上移 3–5 半音如 [62,77]）。
-- creativity：0–1，越高越敢偏离常规（求稳 0.2–0.35，副歌 0.3–0.5；并非越高越抓耳，太散就调低并换 seed）。
-【返回与后续】返回画布局部视图（"音" 行音名与 "词" 行汉字/"-" 按位置一一对齐）。"词" 行的 "-" 是拖音续音：唱的时候把汉字换成无声调拼音即可（只写非 "-" 发声位，系统自动原位补 "-"；写满时 "-" 原位照抄）。局部微调用 svs_canvas（patchNotes/setText 等），试听用 svs_sing({ canvas: true, ... })。`,
+- tempo：30–300 BPM（缺省 90），只写速度标记不改变模型节奏型。
+- vocalRange：[最低音 MIDI, 最高音 MIDI]（35 ≤ 最低 < 最高 ≤ 94），如 [60, 74]。
+- creativity：创意度 0–1；省略用模型默认。`,
     parameters: {
       type: 'object', additionalProperties: false, required: ['title', 'lines'],
       properties: {
-        title: { type: 'string', description: '画布（或首个写入段）的标题，如「黄昏来信」。' },
+        title: { type: 'string', description: '标题。' },
         lines: {
           type: 'array', items: { type: 'string' },
-          description: '中文歌词，一行一句；1–64 行，每行去标点后 1–127 字。相邻句字数务必交错（如 9/12/8/11），不要整段每句同字数（等长句易出逐行全同旋律）。',
+          description: '歌词，一行一句；1–64 行，每行去标点后 1–127 字符。仅支持中文。',
         },
         intent: {
           type: 'object', additionalProperties: false,
           properties: {
             key: { type: 'string', description: '调性名，如 "C"、"Am"、"F#m"；缺省 "C"。' },
             tempo: { type: 'number', description: 'BPM 30–300；仅写入乐谱速度标记，不改变模型节奏生成；缺省 90。' },
-            mood: { type: 'string', enum: MELODY_MOODS, description: '情绪；缺省 neutral。' },
-            section: { type: 'string', enum: MELODY_SECTIONS, description: '乐段类型标签；缺省 verse。需配合音域/情绪拉开对比。' },
+            mood: { type: 'string', enum: MELODY_MOODS, description: '缺省 neutral。' },
+            section: { type: 'string', enum: MELODY_SECTIONS, description: '旋律倾向：缺省 verse。需配合音域/情绪才能拉开对比。' },
             vocalRange: { type: 'array', items: { type: 'integer' }, description: '[最低音 MIDI, 最高音 MIDI]（35 ≤ 最低 < 最高 ≤ 94），如 [60, 74]。' },
             creativity: { type: 'number', description: '创意度 0–1；省略用模型默认。' },
           },
         },
-        seed: { type: 'integer', description: '随机种子 0–4294967295；省略时自动随机一个非 0 种子（推荐），显式传同一 seed 与相同参数可复现。' },
+        seed: { type: 'integer', description: '随机种子 0–4294967295；省略时自动随机非 0 种子，显式传同一 seed 与相同参数可复现。' },
         melody: { type: 'string', description: '可选旋律服务 ID；省略用平台默认服务。' },
         range: { type: 'string', description: '可选。替换画布上的行范围（如 "p1..p4"，1-based 行号）；省略=追加到画布末尾。' },
       },
@@ -521,22 +518,20 @@ function melodyTool({ service }) {
 function canvasTool({ service }) {
   return {
     name: 'svs_canvas',
-    description: `当前会话乐谱画布工作台：创作与一切修改都在画布上进行，不污染曲库、不产生 variantId。
+    description: `当前会话乐谱画布工作台：创作与一切修改都在画布上进行。
 【action 取值】
-- show：查看画布紧凑对齐视图（每行 "音" 行音名与 "词" 行汉字/"-" 一一对齐；行头 "拍X起·末音尾Y" 是拍数坐标，4/4 下除以 4 即小节位置）。可选 range（如 "p1..p4"）；加 detail: true 看逐音位置/音高 MIDI/行内拍位/时值/已缓存拼音（detail 一次最多 4 行，需指定小 range）。
-- load：把曲库已有曲目复制进画布以便修改（会替换画布当前内容，可 undo）。必传 songId，可选 range（只载入库曲的部分行）、title。原曲库曲目完全不动。
-【小节规划与排谱】小节网格由你在画布排布落实，不是生成器入参：按乐段句数与字数写 lines 逼近目标乐句长度，生成后看视图拍位坐标，用整行/整段 shift 平移对齐小节线或拉开段间留白，用 setNotes 调整拍长与 R 休止（R 只在画布 setNotes 用，别写进 svs_melody 的 lines）。避免只移半行去和相邻行重叠（音符按 start 排序交错后行界会乱）；句内切分可对部分音符做 shift（先用 detail: true 看行内拍）。
-- edit：在画布上应用 ops（数组，按顺序执行）和/或改 bpm（30–300 速度标记）或 title。常用 op（range 为 1-based 行范围如 "p2"、"p1..p3"）：
-  · patchNotes：{ "kind": "patchNotes", "range": "p2", "changes": "4:F4 9:G4" } —— 只改该行第 4、9 个音的音高（位置为选中范围内 1-based 序号），时值、歌词、拖音全不动。
-  · setText：{ "kind": "setText", "range": "p2", "text": "就让黄昏慢慢落下来" } —— 只写新汉字（不带 "-"），字数须等于该行非 "-" 的汉字位数，系统自动把拖音续音符填 "-"，拖音位置不漂移。
+- show：查看画布紧凑对齐视图。
+- load：把曲库已有曲目替换画布当前内容，可 undo。可选 range：只载入库曲的部分行、title。
+- edit：在画布上应用 ops 和/或改 bpm 或 title。常用：
+  · patchNotes：{ "kind": "patchNotes", "range": "p2", "changes": "4:F4 9:G4" } —— 只改该行第 4、9 个音的音高。
+  · setText：{ "kind": "setText", "range": "p2", "text": "一二三四五六七八九" } —— 只写歌词文本，字数须等于该行非拖音的词素/音节位数，拖音位置不漂移。
   · transpose：{ "kind": "transpose", "range": "p5..p8", "semitones": -2 } —— 整段移调。
-  · shift：{ "kind": "shift", "range": "p3..p8", "beats": 4 } —— 把选中行整体后移（正数）或前移（负数）指定拍数，用于对齐小节线、插入段间留白/间奏。
+  · shift：{ "kind": "shift", "range": "p3..p8", "beats": 4 } —— 把选中行整体后移（正数）或前移（负数）指定拍数。
   · drop：{ "kind": "drop", "range": "p4" } —— 删行。
-  · setNotes：{ "kind": "setNotes", "range": "p2", "notes": "C4:1 D4:0.5 R:0.5 E4:1" } —— 重排拍数/R 休止与音高（改节奏疏密、拉长尾音收小节、插句内休止时用）。
-- undo：回退到上一次写操作前的状态（自动保留最近 5 份快照，无需手动建快照）。
-- clear：清空画布开始下一首（清空前状态也会存快照，可 undo 找回）。
-- save：保存进曲库并返回 savedSongId。不传 songId：新建（或更新本画布上次保存的那首）；传 songId：覆盖保存到该已存在曲目（例如 load 进来的原曲 id，会更新它的音符/行界/BPM/标题，保留原曲 id、简介、创建时间与变体；若画布只是部分行，未载入的行会被替换掉；旧变体在新谱面上无法重放时会给出 warning），覆盖前请先征得用户同意。之后可 svs_sing({ songId }) 唱曲库版。
-写操作后回执自动附带改动区域的 L1 视图，无需再发一次 show。唱画布用 svs_sing({ canvas: true, ... })。`,
+  · setNotes：{ "kind": "setNotes", "range": "p2", "notes": "C4:1 D4:0.5 R:0.5 E4:1" } —— 重排拍数/R 休止与音高。
+- undo：回退到上一次写操作前的状态。自动保留最近 5 份快照。
+- clear：清空画布开始下一首。清空前状态也会存快照，可 undo 找回。
+- save：保存进曲库并返回 savedSongId。不传 songId：新建（或更新本画布上次保存的那首）；传 songId：覆盖保存到该已存在曲目（例如 load 进来的原曲 id，会更新它的音符/行界/BPM/标题，保留原曲 id、简介、创建时间与变体；若画布只是部分行，未载入的行会被替换掉；旧变体在新谱面上无法重放时会给出 warning），覆盖前请先征得用户同意。`,
     parameters: {
       type: 'object', additionalProperties: false, required: ['action'],
       properties: {
@@ -576,7 +571,7 @@ function canvasTool({ service }) {
         if (state === null || state.notes.length === 0) {
           return {
             action, title: state?.title ?? '空画布', lines: 0, notes: 0, durationSec: 0,
-            view: '画布当前为空：用 svs_melody 生成第一段旋律（自动写入画布），或用 svs_canvas({ action: "load", songId: "<曲目id>" }) 载入曲库曲目。',
+            view: '画布当前为空：用 svs_melody 生成第一段旋律，或用 svs_canvas({ action: "load", songId: "<曲目id>" }) 载入曲库曲目。',
             hint: '画布里已有歌之后，用 svs_sing({ canvas: true, ... }) 试唱。',
           }
         }

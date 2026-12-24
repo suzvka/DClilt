@@ -2200,7 +2200,7 @@ try {
       globalThis.fetch = originalFetch
     }
   })
-  await check('melody seed defaults to random non-zero; L1 flags >=3 identical lines until patchNotes fixes one', async () => {
+  await check('melody seed defaults to random non-zero; canvas view shows only a vague identical-bars hint', async () => {
     const { prepareMelodyInput } = await import('../core/melody.js')
     const omitted = prepareMelodyInput({ title: 'T', lines: ['晚风'] }).request.seed
     assert.ok(Number.isInteger(omitted) && omitted >= 1 && omitted <= 0xffffffff, `expected random non-zero seed, got ${omitted}`)
@@ -2217,11 +2217,10 @@ try {
       breaks: [4, 8, 12], tags: ['主歌', '主歌', '主歌', '主歌'], snapshots: [],
     }
     const before = canvasMod.renderCanvasView(state, {}).text
-    assert.match(before, /旋律提示：第 1–3 行内各行旋律/)
-    assert.match(before, /patchNotes/)
-    assert.doesNotMatch(before, /换 seed 重生成/)
+    assert.match(before, /提示：当前乐谱完全一致的小节可能过多/)
+    assert.doesNotMatch(before, /旋律提示|第 1–3 行|patchNotes/)
     canvasMod.applyCanvasEdits(service, state, { ops: [{ kind: 'patchNotes', range: 'p2', changes: '4:G4' }] })
-    assert.doesNotMatch(canvasMod.renderCanvasView(state, {}).text, /旋律提示/)
+    assert.match(canvasMod.renderCanvasView(state, {}).text, /提示：当前乐谱完全一致的小节可能过多/)
   })
 
   await check('canvas workflow: melody to canvas, session isolation, patchNotes/setText, undo, pinyin cache and save', async () => {
@@ -2282,7 +2281,8 @@ try {
       const appended = await byName.svs_melody.execute({ title: 'Melody Canvas Song', lines: ['云开风初起', '山水一程歌'], seed: 8 }, s1)
       assert.equal(appended.writtenRange, 'p3..p4')
       assert.equal(appended.lines, 4)
-      assert.doesNotMatch(appended.view, /旋律提示/, 'two pairs of identical lines must not trigger repetition hint')
+      assert.match(appended.view, /提示：当前乐谱完全一致的小节可能过多/)
+      assert.doesNotMatch(appended.view, /旋律提示/, 'view must not pin exact identical-line groups')
 
       // Another session sees an empty canvas.
       const otherShow = await byName.svs_canvas.execute({ action: 'show' }, s2)
