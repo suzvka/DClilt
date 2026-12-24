@@ -1,13 +1,15 @@
 /**
  * The model-facing tool catalog, platform neutral.
  *
- * Four tools: one command line for the song library (`svs` — query, import,
+ * Six tools: one command line for the song library (`svs` — query, import,
  * audio, guide, usage), the render tool `svs_sing` (sings a library song or the
  * session canvas), the section melody generator `svs_melody` (writes its output
- * onto the session canvas, not the library), and `svs_canvas` (the session's
- * editing workspace). Each entry is plain data plus `execute(args, context)`
- * and `render(value)`. `context.session` is the host-level session id used to
- * isolate canvases between conversations.
+ * onto the session canvas, not the library), `svs_canvas` (canvas draft
+ * lifecycle: load/undo/clear/save), and the editor pair `canvas_read` /
+ * `canvas_edit` (read the source sheet; edit it by exact string replacement).
+ * Each entry is plain data plus `execute(args, context)` and `render(value)`.
+ * `context.session` is the host-level session id used to isolate canvases
+ * between conversations.
  *
  * Schemas are standard JSON Schema (`required: [...]`); adapters translate to
  * their dialect. See `dsh-schema.js` for the one dialect that needs it.
@@ -19,13 +21,13 @@ import { createHash } from 'node:crypto'
 import { normalizeArgv, parseTokens, readyOf, runCli, tokenize } from './cli.js'
 import * as store from './library.js'
 import { createPhraseCache } from './phrase-cache.js'
-import { applyOps, resolveRange, singPayload } from './score.js'
+import { applyOps, singPayload } from './score.js'
 import { renderTimeline } from './timeline.js'
 import { activeConnection } from './providers.js'
 import { DEFAULT_LANGUAGE, parseLanguageCode } from './languages.js'
 import { MELODY_MOODS, MELODY_SECTIONS, buildMelodySong, prepareMelodyInput } from './melody.js'
 import {
-  applyCanvasEdits, applySyllableCache, canvasLines, canvasSyllables, canvasToSongRecord,
+  applyCanvasTextEdits, applySyllableCache, canvasLines, canvasSyllables, canvasToSongRecord,
   createCanvas, loadSongIntoCanvas, normalizeSession, placeMelodyOnCanvas, pushSnapshot,
   readCanvas, renderCanvasView, requireCanvas, sessionKey, undoCanvas, writeCanvas,
 } from './canvas.js'
@@ -45,6 +47,8 @@ export function createTools({ service, jobs, mediaUrl, phrases = createPhraseCac
     singTool({ service, jobs, mediaUrl, phrases }),
     melodyTool({ service }),
     canvasTool({ service }),
+    canvasReadTool(),
+    canvasEditTool(),
   ]
 }
 
@@ -72,7 +76,7 @@ function cliTool({ service, jobs, mediaUrl }) {
     description: `歌曲库只读查询与管理命令行。command = 单行命令（无 "svs" 前缀）；完整语法：svs help。id/歌名处可写精确或不歧义的前缀。
 【唱曲库里的歌（不改词不改音）】先 "song brief <id 或歌名>" 拿每行歌词/音符数/静音、range 与每行音节数、可换气音符号，再直接调 svs_sing。
 【获取音频】合成完成唤醒后或用户索要音频时，用 "audio <jobId>"（可选 --mode voice 发语音或 --mode file 发文件）找回或发送已合成音频。
-【创作与一切修改】请走画布环境：写新旋律用 svs_melody（直接写画布、不入库），查看/微调画布用 svs_canvas，修改已有曲目先用 svs_canvas 的 load 把曲目载入画布再改。本工具的 edit / compose / lyrics update 已收敛到画布，调用会被拒绝并指引画布用法。
+【创作与一切修改】请走画布环境：写新旋律用 svs_melody（直接写画布、不入库），查看画布源文本用 canvas_read，改音高/时值/休止/词/移调用 canvas_edit，修改已有曲目先用 svs_canvas 的 load 把曲目载入画布再改，最后 svs_canvas save 入库。本工具的 edit / compose / lyrics update 已收敛到画布，调用会被拒绝并指引画布用法。
 【曲库管理】song list、song rename <id> <新名>、song intro <id> "<简介>"（省略=清空）、song delete <id> --yes、annotations 标注管理、import analyze/learn 学新歌入库；查合成配额用 "usage"；其它语法用 "help" 查全文。
 【技能库】guide list 列出内置与用户技能；guide <name> 读正文（如 guide compose 读段落创作与画布指南）。
 【输出】默认文本足够；--json 仅在需要精确解析结构时用。`,
@@ -93,7 +97,7 @@ function cliTool({ service, jobs, mediaUrl }) {
       const blocked = positional[0] === 'edit' || positional[0] === 'compose'
         || (positional[0] === 'lyrics' && positional[1] === 'update')
       if (blocked) {
-        throw new Error('修改统一在画布上进行（本次命令未执行）：创作新乐段直接用 svs_melody 写进画布；修改已有曲目先用 svs_canvas({ action: "load", songId: "<曲目id或歌名>" }) 载入画布，再用 svs_canvas({ action: "edit", ops: [...] }) 改；满意后用 svs_canvas({ action: "save" }) 另存入库。')
+        throw new Error('修改统一在画布上进行（本次命令未执行）：创作新乐段直接用 svs_melody 写进画布；修改已有曲目先用 svs_canvas({ action: "load", songId: "<曲目id或歌名>" }) 载入画布，再用 canvas_read 查看源文本、用 canvas_edit 的 old_string/new_string（或 transpose/shift）修改；满意后用 svs_canvas({ action: "save" }) 另存入库。')
       }
       return runCli(command, typeof args.input === 'string' ? args.input : undefined, { service, jobs, mediaUrl })
     },
@@ -109,7 +113,7 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
     description: `异步提交演唱任务。通常返回 pending + jobId，命中缓存时直接返回 ready；合成完成或失败时宿主会主动唤醒通知，请勿轮询。
 两种来源二选一：唱曲库已有歌曲传 songId（lines 给 range 内每行音节）；唱当前会话画布上的创作草稿传 canvas: true（songId 省略；lines 只需给要新指定拼音的行，其余行自动复用上次唱过的拼音缓存）。
 zh 语言写无声调拼音（拒汉字，多音字由你判断读音）；拖音续音符 "-" 默认不用写：每行只写发声位（非 "-" 槽位）的音节即可，系统按该行已有拖音结构原位补 "-"；也可写满每音一个（含 "-"）以改变拖音位置；en 写英文音节；SP 占一个音符渲染为休止，AP 为气口。句间静音自动处理。
-行号、每行音符数与 range：曲库歌见 "svs song brief <songId>"；画布用 svs_canvas({ action: "show" }) 查看对齐视图（"音" 行与 "词" 行按位置一一对应）。
+行号、每行音符数与 range：曲库歌见 "svs song brief <songId>"；画布用 canvas_read 查看源文本（每行 "@起拍 [标签] | 音: 音高:时值 与 R 休止 | 词: token"，「词」与「音」去掉 R 后的音符一一对应，拖音位写 "-"）。
 音频通过 svs 的 "audio <jobId>"（可选 --mode voice|file）获取或发送。`,
     parameters: {
       type: 'object', additionalProperties: false, required: [],
@@ -461,7 +465,7 @@ function melodyTool({ service }) {
         lines: { type: 'integer', description: '画布当前总行数。' },
         notes: { type: 'integer', description: '画布当前总音符数。' },
         durationSec: { type: 'number', description: '画布当前总时长（秒）。' },
-        view: { type: 'string', description: '本次写入行的紧凑对齐视图（音与词/- 逐位对齐）与画布概览。' },
+        view: { type: 'string', description: '本次写入行的源文本视图（每行 "@起拍 [标签] | 音: 音高:时值 与 R 休止 | 词: token"，可直接作为 canvas_edit 的 old_string）与画布概览。' },
         warning: { type: 'string', description: '非致命提示（如标点清洗、生僻字近似），有才返回。' },
         hint: { type: 'string', description: '下一步提示。' },
       },
@@ -525,30 +529,19 @@ function melodyTool({ service }) {
 function canvasTool({ service }) {
   return {
     name: 'svs_canvas',
-    description: `当前会话乐谱画布工作台：创作与一切修改都在画布上进行。
+    description: `当前会话画布草稿的生命周期管理（查看草稿用 canvas_read，改音/时值/词/移调用 canvas_edit）。
 【action 取值】
-- show：查看画布紧凑对齐视图。
 - load：把曲库已有曲目替换画布当前内容，可 undo。可选 range：只载入库曲的部分行、title。
-- edit：在画布上应用 ops 和/或改 bpm 或 title。常用：
-  · patchNotes：{ "kind": "patchNotes", "range": "p2", "changes": "4:F4 9:G4" } —— 只改该行第 4、9 个音的音高。
-  · setText：{ "kind": "setText", "range": "p2", "text": "一二三四五六七八九" } —— 只写歌词文本，字数须等于该行非拖音的词素/音节位数，拖音位置不漂移。
-  · transpose：{ "kind": "transpose", "range": "p5..p8", "semitones": -2 } —— 整段移调。
-  · shift：{ "kind": "shift", "range": "p3..p8", "beats": 4 } —— 把选中行整体后移（正数）或前移（负数）指定拍数。
-  · drop：{ "kind": "drop", "range": "p4" } —— 删行。
-  · setNotes：{ "kind": "setNotes", "range": "p2", "notes": "C4:1 D4:0.5 R:0.5 E4:1" } —— 重排拍数/R 休止与音高。
 - undo：回退到上一次写操作前的状态。自动保留最近 5 份快照。
 - clear：清空画布开始下一首。清空前状态也会存快照，可 undo 找回。
 - save：保存进曲库并返回 savedSongId。不传 songId：新建（或更新本画布上次保存的那首）；传 songId：覆盖保存到该已存在曲目（例如 load 进来的原曲 id，会更新它的音符/行界/BPM/标题，保留原曲 id、简介、创建时间与变体；若画布只是部分行，未载入的行会被替换掉；旧变体在新谱面上无法重放时会给出 warning），覆盖前请先征得用户同意。`,
     parameters: {
       type: 'object', additionalProperties: false, required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['show', 'load', 'edit', 'undo', 'clear', 'save'], description: '画布动作。' },
-        range: { type: 'string', description: '行范围，如 "p2"、"p1..p4" 或 "all"（用于 show / load 部分行 / detail 限制范围）。' },
-        detail: { type: 'boolean', description: '仅 show 用：true 输出精确逐音参数（一次最多 4 行）。' },
+        action: { type: 'string', enum: ['load', 'undo', 'clear', 'save'], description: '画布生命周期动作。' },
+        range: { type: 'string', description: '仅 load 用：只载入库曲的部分行，如 "p2"、"p1..p4" 或 "all"。' },
         songId: { type: 'string', description: 'load 必传（要载入的曲库歌曲 id 或歌名）；save 可选（显式指定要覆盖保存的已存在曲目 id，省略则新建或更新本画布已存曲目）。' },
-        title: { type: 'string', description: '可选：load 指定画布标题，edit 修改画布标题，clear 指定新标题。' },
-        bpm: { type: 'number', description: '仅 edit 用：修改画布速度标记 BPM（30–300，不改变音符拍数位置）。' },
-        ops: { type: 'array', items: { type: 'object' }, description: '仅 edit 用：操作数组，如 [{"kind":"patchNotes","range":"p2","changes":"4:F4"}]。' },
+        title: { type: 'string', description: '可选：load 指定画布标题，clear 指定新标题。' },
       },
     },
     output: {
@@ -560,7 +553,7 @@ function canvasTool({ service }) {
         lines: { type: 'integer' },
         notes: { type: 'integer' },
         durationSec: { type: 'number' },
-        view: { type: 'string', description: '画布紧凑对齐视图（或回执视图）。' },
+        view: { type: 'string', description: '画布源文本视图或回执。' },
         range: { type: 'string' },
         savedSongId: { type: 'string', description: 'save 后写入曲库的歌曲 id。' },
         undone: { type: 'string', description: 'undo 回退掉的快照标签。' },
@@ -572,25 +565,6 @@ function canvasTool({ service }) {
       const action = String(args.action ?? '')
       const session = normalizeSession(context.session)
       const rangeArg = optionalText(args.range)
-
-      if (action === 'show') {
-        const state = readCanvas(session)
-        if (state === null || state.notes.length === 0) {
-          return {
-            action, title: state?.title ?? '空画布', lines: 0, notes: 0, durationSec: 0,
-            view: '画布当前为空：用 svs_melody 生成第一段旋律，或用 svs_canvas({ action: "load", songId: "<曲目id>" }) 载入曲库曲目。',
-            hint: '画布里已有歌之后，用 svs_sing({ canvas: true, ... }) 试唱。',
-          }
-        }
-        const view = renderCanvasView(state, { range: rangeArg, detail: args.detail === true })
-        const stale = staleCanvasNote(state)
-        return {
-          action, title: state.title, lines: view.totalLines, notes: view.totalNotes, durationSec: view.durationSec,
-          view: stale === '' ? view.text : `${view.text}\n${stale}`,
-          ...(rangeArg === undefined ? {} : { range: rangeArg }),
-          hint: '「音」「词」两行逐位对齐；把词行汉字换成拼音即 syllables（只写发声位，系统自动补 "-"）。',
-        }
-      }
 
       if (action === 'load') {
         const songId = optionalText(args.songId)
@@ -607,27 +581,6 @@ function canvasTool({ service }) {
           action, title: state.title, lines: view.totalLines, notes: view.totalNotes, durationSec: view.durationSec,
           view: view.text, range: `p${loadedFrom}..p${loadedTo}`,
           hint: `已把曲库《${song.title}》（${song.id}）第 ${loadedFrom}-${loadedTo} 行复制进画布（原曲未改动）。可 edit 后用 svs_sing({ canvas: true }) 试唱；${saveTip}`,
-        }
-      }
-
-      if (action === 'edit') {
-        const state = requireCanvas(session)
-        const ops = Array.isArray(args.ops) ? args.ops : []
-        const linesBefore = canvasLines(state)
-        applyCanvasEdits(service, state, { ops, ...(args.bpm === undefined ? {} : { bpm: args.bpm }), ...(args.title === undefined ? {} : { title: args.title }) })
-        writeCanvas(state)
-        const commonRange = ops.length > 0 && ops.every((op) => op !== null && typeof op === 'object' && op.range === ops[0].range)
-          ? optionalText(ops[0].range) : undefined
-        // Echo the lines the ops touched, not the first screen: a multi-range
-        // edit (e.g. p1 + p12) must show p12 too.
-        const editedLines = affectedLineNumbers(state, ops, linesBefore)
-        const view = editedLines.length > 0
-          ? renderCanvasView(state, { onlyLines: editedLines, maxLines: 8 })
-          : renderCanvasView(state, { ...(commonRange === undefined ? {} : { range: commonRange }), maxLines: 8 })
-        return {
-          action, title: state.title, lines: view.totalLines, notes: view.totalNotes, durationSec: view.durationSec,
-          view: view.text, ...(commonRange === undefined ? {} : { range: commonRange }),
-          hint: '已改（未入库）；试唱 svs_sing({ canvas: true })，回退 svs_canvas({ action: "undo" })。',
         }
       }
 
@@ -695,7 +648,153 @@ function canvasTool({ service }) {
         }
       }
 
-      throw new Error(`svs_canvas 未知 action ${JSON.stringify(action)}；支持 show / load / edit / undo / clear / save。`)
+      throw new Error(`svs_canvas 未知 action ${JSON.stringify(action)}；支持 load / undo / clear / save。查看画布用 canvas_read，修改画布用 canvas_edit。`)
+    },
+    render(value) {
+      return value.hint === undefined ? value.view : `${value.view}\n${value.hint}`
+    },
+  }
+}
+
+/* ------------------------------------------------------------- canvas_read */
+
+function canvasReadTool() {
+  return {
+    name: 'canvas_read',
+    description: `查看当前会话画布草稿的源文本（只读，可传 range 看局部）。每行一句旋律，形如 "3→ @10 [主歌] | 音: C4:0.5 D4:0.5 R:0.25 E4:1 | 词: 站 台 - 风"：
+- @起拍 = 该行第一个音的起始拍；R:拍数 = 音之间的休止（不占词位）；「词」每个 token 与「音」去掉 R 后的音符一一对应，拖音位写 "-"。
+- 行首 "3→ " 只是行号，复制做 canvas_edit 的 old_string 时可带可不带。
+- 改音高/时值/休止/词、移调、平移用 canvas_edit；生成新段用 svs_melody。`,
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        range: { type: 'string', description: '可选行范围："3"、"3..7"、"p3..p7" 或 "all"；省略=全部。' },
+      },
+    },
+    output: {
+      type: 'object', additionalProperties: false,
+      required: ['title', 'lines', 'notes', 'durationSec', 'view'],
+      properties: {
+        title: { type: 'string' },
+        lines: { type: 'integer' },
+        notes: { type: 'integer' },
+        durationSec: { type: 'number' },
+        view: { type: 'string', description: '编号源文本视图。' },
+        range: { type: 'string' },
+        warning: { type: 'string' },
+        hint: { type: 'string' },
+      },
+    },
+    execute(args = {}, context = {}) {
+      const session = normalizeSession(context.session)
+      const state = readCanvas(session)
+      const rangeArg = optionalText(args.range)
+      if (state === null || state.notes.length === 0) {
+        return {
+          title: state?.title ?? '空画布', lines: 0, notes: 0, durationSec: 0,
+          view: '画布当前为空：用 svs_melody 生成第一段旋律，或用 svs_canvas({ action: "load", songId: "<曲目id>" }) 载入曲库曲目。',
+          ...(rangeArg === undefined ? {} : { range: rangeArg }),
+          hint: '画布里已有歌之后，用 svs_sing({ canvas: true, ... }) 试唱。',
+        }
+      }
+      const view = renderCanvasView(state, { range: rangeArg })
+      const stale = staleCanvasNote(state)
+      return {
+        title: state.title, lines: view.totalLines, notes: view.totalNotes, durationSec: view.durationSec,
+        view: stale === '' ? view.text : `${view.text}\n${stale}`,
+        ...(rangeArg === undefined ? {} : { range: rangeArg }),
+        hint: '改音/时值/词用 canvas_edit 的 old_string/new_string（可粘上面对应片段）；词 token 对应「音」去掉 R 后的每个音符。',
+      }
+    },
+    render(value) {
+      return value.hint === undefined ? value.view : `${value.view}\n${value.hint}`
+    },
+  }
+}
+
+/* ------------------------------------------------------------- canvas_edit */
+
+function canvasEditTool() {
+  const editItem = {
+    type: 'object', additionalProperties: false, required: ['old_string', 'new_string'],
+    properties: {
+      old_string: { type: 'string', description: '要替换的画布源文本片段（须精确匹配；可带 "3→ " 行号前缀，会自动剥掉）。' },
+      new_string: { type: 'string', description: '替换后的文本；保持整行格式 "@起拍 [标签] | 音: ... | 词: ..."。' },
+      replace_all: { type: 'boolean', description: 'true = 替换所有匹配（默认要求唯一匹配）。' },
+    },
+  }
+  return {
+    name: 'canvas_edit',
+    description: `编辑当前会话画布草稿（未入库），三种改法（改完只回显变更行的源文本）：
+1) 字符串替换（首选）：传 old_string + new_string，或用 edits: [{old_string, new_string, replace_all?}] 一次批量多处。old_string 默认须在源文本中唯一：重复的旋律片段请多带相邻音符/词上下文；要一次改所有相同片段传 replace_all: true。改一行内的音高/时值/R 不影响其它行的 @起拍；可跨行替换整行来增删/移动乐句（删行让 new_string 为空）；改完各行间不得重叠（第 i 行末音结束拍 ≤ 第 i+1 行 @起拍），否则报错且整批不写入。改词时「词」token 数须等于该行非 R 音符数；未改字的拼音缓存自动保留。
+2) 区间数值变换（不传 old_string/edits 时）：range（如 "5..8"、"p5..p8"，省略=全曲）+ transpose（±24 半音整数）和/或 shift（±64 拍）——只动 range 内行，不顺移其它行、不重新切句。
+3) 可选 bpm（30–300）、title 改元数据。
+任意失败整批不写入、不产生 undo 快照；每次成功调用可被 svs_canvas({ action: "undo" }) 整体撤销。`,
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        old_string: { type: 'string', description: '字符串替换：要被替换的精确片段（与 new_string 成对出现）。' },
+        new_string: { type: 'string', description: '字符串替换：替换后的内容。' },
+        replace_all: { type: 'boolean', description: '与 old_string/new_string 搭配：true 替换全部匹配。' },
+        edits: { type: 'array', items: editItem, description: '批量替换数组，按顺序应用；不能与顶层 old_string 同用。' },
+        range: { type: 'string', description: '仅 transpose/shift 用：行范围，如 "5..8"、"p5..p8"；省略=全部行。' },
+        transpose: { type: 'integer', description: '仅数值变换：区间整体移调半音数（-24..24）。' },
+        shift: { type: 'number', description: '仅数值变换：区间整体平移拍数（-64..64，负=提前）。' },
+        bpm: { type: 'number', description: '改画布速度标记 BPM（30–300），不改变音符拍数位置。' },
+        title: { type: 'string', description: '改画布标题。' },
+      },
+    },
+    output: {
+      type: 'object', additionalProperties: false,
+      required: ['title', 'lines', 'notes', 'durationSec', 'view'],
+      properties: {
+        title: { type: 'string' },
+        lines: { type: 'integer' },
+        notes: { type: 'integer' },
+        durationSec: { type: 'number' },
+        view: { type: 'string', description: '回显视图：只含本次变更行的源文本行（或概览）。' },
+        warning: { type: 'string' },
+        hint: { type: 'string' },
+      },
+    },
+    execute(args = {}, context = {}) {
+      const session = normalizeSession(context.session)
+      const state = requireCanvas(session)
+      const edits = []
+      const hasSingle = args.old_string !== undefined || args.new_string !== undefined
+      if (hasSingle) {
+        if (typeof args.old_string !== 'string' || typeof args.new_string !== 'string') {
+          throw new Error('canvas_edit 的 old_string 与 new_string 必须成对提供字符串。')
+        }
+        edits.push({ old_string: args.old_string, new_string: args.new_string, replace_all: args.replace_all === true })
+      }
+      if (args.edits !== undefined) {
+        if (!Array.isArray(args.edits) || args.edits.length === 0) {
+          throw new Error('canvas_edit 的 edits 必须是非空数组，每项 {old_string, new_string, replace_all?}。')
+        }
+        if (hasSingle) throw new Error('canvas_edit 不能同时传顶层 old_string/new_string 与 edits；批量替换请都放进 edits 数组。')
+        args.edits.forEach((item, index) => {
+          if (item === null || typeof item !== 'object') throw new Error(`canvas_edit edits 第 ${index + 1} 项必须是对象。`)
+          edits.push({ old_string: item.old_string, new_string: item.new_string, replace_all: item.replace_all === true })
+        })
+      }
+      const { changedLines } = applyCanvasTextEdits(state, {
+        edits,
+        ...(args.range === undefined ? {} : { range: args.range }),
+        ...(args.transpose === undefined ? {} : { transpose: args.transpose }),
+        ...(args.shift === undefined ? {} : { shift: args.shift }),
+        ...(args.bpm === undefined ? {} : { bpm: args.bpm }),
+        ...(args.title === undefined ? {} : { title: args.title }),
+      })
+      writeCanvas(state)
+      const view = changedLines.length > 0
+        ? renderCanvasView(state, { onlyLines: changedLines, maxLines: 8 })
+        : renderCanvasView(state, { maxLines: 8 })
+      return {
+        title: state.title, lines: view.totalLines, notes: view.totalNotes, durationSec: view.durationSec,
+        view: view.text,
+        hint: '已改（未入库）；试唱 svs_sing({ canvas: true })，回退 svs_canvas({ action: "undo" })。',
+      }
     },
     render(value) {
       return value.hint === undefined ? value.view : `${value.view}\n${value.hint}`
@@ -707,32 +806,6 @@ function canvasTool({ service }) {
 
 /** Hours after which an untouched draft is flagged as possibly left over from an earlier song. */
 const STALE_CANVAS_HOURS = 12
-
-/**
- * Line numbers touched by edit ops, resolving ranges against the pre-edit line
- * structure and clamping to the lines that exist after the edit.
- * @param {object} state post-edit canvas state
- * @param {any[]} ops
- * @param {object[]} linesBefore lines of the canvas before the ops ran
- * @returns {number[]}
- */
-function affectedLineNumbers(state, ops, linesBefore) {
-  const lineCountAfter = canvasLines(state).length
-  /** @type {Set<number>} */
-  const picked = new Set()
-  for (const op of ops) {
-    if (op === null || typeof op !== 'object') continue
-    const range = optionalText(op.range)
-    if (range === undefined) continue
-    try {
-      const sel = resolveRange(range, linesBefore)
-      for (let lineNo = sel.from; lineNo <= sel.to && lineNo <= lineCountAfter; lineNo++) picked.add(lineNo)
-    } catch {
-      // A range that no longer resolves (e.g. lines dropped) is not echoed.
-    }
-  }
-  return [...picked].sort((a, b) => a - b)
-}
 
 /**
  * Reminder appended to a canvas show when the draft has been sitting around:

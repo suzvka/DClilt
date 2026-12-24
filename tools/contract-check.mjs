@@ -217,11 +217,12 @@ try {
   library.writeConfig({ providers: previousProviders })
 }
 assert.equal(library.readLibrary().songs.length, beforeCount)
-contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'show' }, cs))
-contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'show', range: 'p1', detail: true }, cs))
-contract(byName.svs_canvas, await byName.svs_canvas.execute({
-  action: 'edit', ops: [{ kind: 'patchNotes', range: 'p1', changes: '1:F4' }, { kind: 'setText', range: 'p1', text: '月明' }],
+contract(byName.canvas_read, await byName.canvas_read.execute({}, cs))
+contract(byName.canvas_read, await byName.canvas_read.execute({ range: 'p1' }, cs))
+contract(byName.canvas_edit, await byName.canvas_edit.execute({
+  edits: [{ old_string: '词: 晚 - 风', new_string: '词: 月 - 明' }],
 }, cs))
+contract(byName.canvas_edit, await byName.canvas_edit.execute({ bpm: 91 }, cs))
 contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'undo' }, cs))
 contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'load', songId: song.id, range: 'p1' }, cs))
 const csSaved = await byName.svs_canvas.execute({ action: 'save' }, cs)

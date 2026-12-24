@@ -45,7 +45,7 @@ async function execute(svs, [verb, ...args]) {
   const tool = verb === 'tool' ? id : 'svs_' + verb
   const input = verb === 'tool' ? JSON.parse(opt.args ?? await stdin())
     : { songId: id, variantId: opt.variant, range: opt.range, language: opt.language, syllables: opt.syllables }
-  if (opt['read-only'] && tool !== 'svs_sing') {
+  if (opt['read-only'] && tool !== 'svs_sing' && tool !== 'canvas_read') {
     const [group, action] = parseTokens(normalizeArgv(tokenize(String(input.command ?? '')))).positional
     const readable = group === 'help' || group === 'caps' || group === 'audio' || group === 'usage' ||
       (group === 'guide' && action !== 'install' && action !== 'remove') ||

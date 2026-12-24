@@ -8,12 +8,12 @@
  * happen here; singing reads directly from here. Only an explicit `save`
  * writes a song into the library.
  *
- * Views come in two tiers:
- * - L1 (`renderCanvasView`): pitch tokens and lyric/melisma tokens aligned
- *   one-to-one by position, so the model sees contour and `-` slots at once and
- *   can turn the lyric row into pinyin without counting characters.
- * - L2 (`detail: true`, max 4 lines): per-note position, pitch/MIDI, offset and
- *   duration inside the line, plus cached pinyin — for precise local edits.
+ * The model reads and edits this sheet as source text (`canvas_read` /
+ * `canvas_edit`): one numbered line per phrase, `@start [tag] | 音: pitch:beats
+ * ... R:beats ... | 词: syllable tokens`, where rests between notes are
+ * explicit `R` tokens and lyrics map one-to-one onto the non-rest notes.
+ * Edit positions are addressed by content (`old_string`/`new_string`), so
+ * changing one line never shifts any other line's beats.
  *
  * @module svs/core/canvas
  */
@@ -22,7 +22,8 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { freshSongId, svsHome } from './library.js'
-import { applyOps, buildLines, expandSyllables, resolveRange } from './score.js'
+import { buildLines, expandSyllables, resolveRange } from './score.js'
+import { parseNoteTokens } from './compose.js'
 import { MAX_RENDERED_REST_SECONDS, breathSlots } from './compile.js'
 import { DOC_TICKS_PER_BEAT, hydrateSong, scoreDurationSeconds } from './document.js'
 import { normalizeLanguage } from './languages.js'
@@ -352,49 +353,325 @@ export function loadSongIntoCanvas(state, song, range, session, title) {
   return { state: fresh, loadedFrom: sel.from, loadedTo: sel.to }
 }
 
+/* ----------------------------------------------------------- source editor */
+
+/** Normalize a line range ("p3", "3", "p1..p4", "1..4", "all") for canvas tools. */
+export function resolveCanvasRange(range, lines) {
+  if (range === undefined || range === null) return resolveRange(undefined, lines)
+  const raw = String(range).trim()
+  if (raw === '' || raw === 'all') return resolveRange(undefined, lines)
+  const match = /^p?(\d+)(?:\.\.p?(\d+))?$/.exec(raw)
+  if (match === null) throw new Error(`range ${JSON.stringify(range)} is not "all", "3", "p3", "3..7" or "p3..p7"`)
+  const normalized = match[2] === undefined ? `p${match[1]}` : `p${match[1]}..p${match[2]}`
+  return resolveRange(normalized, lines)
+}
+
+/** Canonical source text for one phrase line: "@start [tag] | 音: ... | 词: ...". */
+function serializeLineSource(tag, notes) {
+  const tokens = []
+  for (let i = 0; i < notes.length; i++) {
+    if (i > 0) {
+      const prev = notes[i - 1]
+      const gap = round3(notes[i].start - (prev.start + prev.dur))
+      if (gap > 0.0005) tokens.push(`R:${round3(gap)}`)
+    }
+    tokens.push(`${notes[i].pitch || pitchName(notes[i].midi)}:${round3(notes[i].dur)}`)
+  }
+  const label = String(tag ?? '').trim()
+  const header = label === '' ? `@${round3(notes[0].start)}` : `@${round3(notes[0].start)} [${label}]`
+  const syllables = notes.map((note) => note.syllable || '?').join(' ')
+  return `${header} | 音: ${tokens.join(' ')} | 词: ${syllables}`
+}
+
+/** All phrase lines of a canvas as canonical editable source strings (no line-number gutter). */
+export function canvasSourceLines(state) {
+  const lines = buildLines(state.notes, state.breaks)
+  return lines.map((line, index) => serializeLineSource(state.tags[index], state.notes.slice(line.first, line.last + 1)))
+}
+
+const SOURCE_LINE_RE = /^(@\d+(?:\.\d+)?)(?:\s+\[([^\]]*)\])?\s*\|\s*音:\s*(.+?)\s*\|\s*词:\s*(.+)$/
+const SOURCE_GUTTER_RE = /^[ \t]*\d+→[ \t]*/gm
+
+/** Remove "<digits>→" line-number gutters models may copy from canvas_read. */
+function stripGutter(text) {
+  return String(text).replace(SOURCE_GUTTER_RE, '')
+}
+
+/** Parse one canonical source line into events plus its extracted notes (no metadata yet). */
+function parseSourceLine(rawLine, lineNo) {
+  const text = rawLine.trim()
+  const match = SOURCE_LINE_RE.exec(text)
+  if (match === null) {
+    throw new Error(`第 ${lineNo} 行不是合法的画布源行：${text.slice(0, 80)}${text.length > 80 ? '…' : ''}。每行格式应为 "@起拍 [标签] | 音: C4:0.5 D4:1 R:0.5 | 词: 词1 词2"（起拍是第一个音的位置，R 是音间休止，词与去掉 R 后的音符一一对应，拖音写 "-"）。`)
+  }
+  const start = Number(match[1].slice(1))
+  if (!Number.isFinite(start) || start < 0) throw new Error(`第 ${lineNo} 行起拍 ${match[1]} 不合法（应为 @ 加非负拍数）`)
+  const tag = (match[2] ?? '').trim()
+  const events = parseNoteTokens(match[3], `第 ${lineNo} 行「音」`)
+  if (!events.some((event) => event.kind === 'note')) {
+    throw new Error(`第 ${lineNo} 行「音」里至少需要一个音符（R 只是休止）`)
+  }
+  const syllables = match[4].trim().split(/\s+/).filter(Boolean)
+  const bareNotes = []
+  let cursor = round3(start)
+  for (const event of events) {
+    if (event.kind === 'rest') {
+      cursor = round3(cursor + event.beats)
+      continue
+    }
+    bareNotes.push({ midi: event.midi, start: cursor, dur: round3(event.beats) })
+    cursor = round3(cursor + event.beats)
+  }
+  if (syllables.length !== bareNotes.length) {
+    throw new Error(`第 ${lineNo} 行有 ${bareNotes.length} 个音符（R 休止不占词位），但「词」有 ${syllables.length} 个 token；「词」需与每个非 R 音符一一对应（拖音位写 "-"，休止不占词位）。`)
+  }
+  return { start, tag, events, syllables, bareNotes }
+}
+
+/** Canonical source text rebuilt from parsed tokens (used to match untouched lines). */
+function canonicalSourceFromParsed(parsed) {
+  const tokens = parsed.events.map((event) => (event.kind === 'rest' ? `R:${round3(event.beats)}` : `${pitchName(event.midi)}:${round3(event.beats)}`))
+  const header = parsed.tag === '' ? `@${round3(parsed.start)}` : `@${round3(parsed.start)} [${parsed.tag}]`
+  return `${header} | 音: ${tokens.join(' ')} | 词: ${parsed.syllables.join(' ')}`
+}
+
+/** Build canvas notes for one parsed line, reusing pinyin/language hints from an old line. */
+function notesFromParsedLine(parsed, hintNotes, groupPrefix) {
+  const hint = Array.isArray(hintNotes) ? hintNotes : []
+  const notes = []
+  let groupSerial = 0
+  parsed.bareNotes.forEach((bare, index) => {
+    const syllable = parsed.syllables[index]
+    const old = hint[index]
+    const pinyin = old !== undefined && old.syllable === syllable && typeof old.pinyin === 'string' ? old.pinyin : ''
+    let groupId
+    if (syllable === '-' && index > 0) {
+      groupId = notes[index - 1].groupId
+    } else {
+      groupSerial += 1
+      groupId = `${groupPrefix}${groupSerial}`
+    }
+    const language = normalizeLanguage(old?.language)
+    notes.push({
+      midi: bare.midi,
+      pitch: pitchName(bare.midi),
+      start: bare.start,
+      dur: bare.dur,
+      syllable,
+      pinyin,
+      groupId,
+      ...(language !== '' ? { language } : {}),
+    })
+  })
+  return notes
+}
+
+/** Rebuild notes/breaks/tags from edited source text; throws before any mutation on invalid input. */
+function rebuildFromSource(state, text) {
+  const rawLines = String(text).replace(/\r\n/g, '\n').split('\n')
+  while (rawLines.length > 0 && rawLines[rawLines.length - 1].trim() === '') rawLines.pop()
+  if (rawLines.length === 0) {
+    throw new Error('编辑后画布没有任何乐句行；要清空画布请用 svs_canvas({ action: "clear" })。')
+  }
+  const oldNotes = state.notes
+  const oldLines = buildLines(oldNotes, state.breaks)
+  const oldSources = oldLines.map((line, index) => ({
+    source: serializeLineSource(state.tags[index], oldNotes.slice(line.first, line.last + 1)),
+    notes: oldNotes.slice(line.first, line.last + 1),
+  }))
+  /** @type {Map<string, object[]>} */
+  const untouched = new Map()
+  for (const entry of oldSources) {
+    const bucket = untouched.get(entry.source) ?? []
+    bucket.push(entry)
+    untouched.set(entry.source, bucket)
+  }
+
+  const parsed = rawLines.map((raw, index) => parseSourceLine(raw, index + 1))
+  const allNotes = []
+  const breaks = []
+  const tags = []
+  parsed.forEach((line, index) => {
+    const canonical = canonicalSourceFromParsed(line)
+    const bucket = untouched.get(canonical)
+    let lineNotes
+    if (bucket !== undefined && bucket.length > 0) {
+      lineNotes = bucket.shift().notes.map((note) => ({ ...note }))
+    } else {
+      const hint = oldLines[index] === undefined ? [] : oldNotes.slice(oldLines[index].first, oldLines[index].last + 1)
+      lineNotes = notesFromParsedLine(line, hint, `g${index + 1}_`)
+    }
+    if (index > 0) breaks.push(allNotes.length)
+    allNotes.push(...lineNotes)
+    tags.push(line.tag)
+  })
+  assertLinesDoNotOverlap(allNotes, breaks)
+  return { notes: allNotes, breaks, tags }
+}
+
+/** Throw when some line's last note ends after the next line's first note starts. */
+function assertLinesDoNotOverlap(notes, breaks) {
+  const lines = buildLines(notes, breaks)
+  for (let index = 0; index + 1 < lines.length; index++) {
+    const line = lines[index]
+    const nextLine = lines[index + 1]
+    let end = 0
+    for (let i = line.first; i <= line.last; i++) end = Math.max(end, notes[i].start + notes[i].dur)
+    const nextStart = notes[nextLine.first].start
+    if (round3(end) > round3(nextStart)) {
+      throw new Error(`第 ${index + 1} 行末音结束于拍 ${round3(end)}，越过第 ${index + 2} 行起拍 @${round3(nextStart)}；本次编辑未写入。请缩短第 ${index + 1} 行末音时值，或调大第 ${index + 2} 行的 @ 起拍。`)
+    }
+  }
+}
+
+/** LCS-based changed-line numbers in the post-edit numbering (for edit echo). */
+function changedSourceLineNumbers(before, after) {
+  const n = before.length
+  const m = after.length
+  const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1))
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = before[i] === after[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1])
+    }
+  }
+  const changed = new Set()
+  let i = 0
+  let j = 0
+  while (i < n && j < m) {
+    if (before[i] === after[j]) { i += 1; j += 1; continue }
+    if (dp[i + 1][j] >= dp[i][j + 1]) { i += 1 } else { changed.add(j + 1); j += 1 }
+  }
+  while (j < m) { changed.add(j + 1); j += 1 }
+  if (changed.size === 0 && n > m && m > 0) changed.add(Math.min(n, m))
+  return [...changed].filter((lineNo) => lineNo >= 1 && lineNo <= m).sort((a, b) => a - b)
+}
+
+/** Apply {old_string, new_string, replace_all?} replacements to source text. */
+function applyTextReplacements(text, edits, replaceAllDefault) {
+  let next = text
+  edits.forEach((edit, index) => {
+    if (edit === null || typeof edit !== 'object') throw new Error(`第 ${index + 1} 条编辑必须是 {old_string, new_string} 对象。`)
+    const oldRaw = edit.old_string
+    const newRaw = edit.new_string
+    if (typeof oldRaw !== 'string' || typeof newRaw !== 'string') {
+      throw new Error(`第 ${index + 1} 条编辑需要字符串 old_string 和 new_string。`)
+    }
+    if (oldRaw === '') throw new Error(`第 ${index + 1} 条编辑的 old_string 不能为空。`)
+    const oldText = stripGutter(oldRaw.replace(/\r\n/g, '\n'))
+    const newText = stripGutter(newRaw.replace(/\r\n/g, '\n'))
+    const replaceAll = edit.replace_all === true || replaceAllDefault === true
+    const positions = []
+    let at = next.indexOf(oldText)
+    while (at !== -1) {
+      positions.push(at)
+      at = next.indexOf(oldText, at + oldText.length)
+    }
+    const preview = oldText.replace(/\n/g, '\\n').slice(0, 60)
+    if (positions.length === 0) {
+      throw new Error(`第 ${index + 1} 条编辑未找到 old_string（本次未做任何修改）：${JSON.stringify(preview)}。请先用 canvas_read 核对当前源文本。`)
+    }
+    if (positions.length > 1 && !replaceAll) {
+      throw new Error(`第 ${index + 1} 条编辑的 old_string 在画布中出现 ${positions.length} 次（本次未做任何修改）：${JSON.stringify(preview)}。请多带相邻音符/词作上下文使其唯一，或设 replace_all: true 全部替换。`)
+    }
+    if (replaceAll) {
+      next = next.split(oldText).join(newText)
+    } else {
+      next = next.slice(0, positions[0]) + newText + next.slice(positions[0] + oldText.length)
+    }
+  })
+  return next
+}
+
 /**
- * Apply canvas edit ops (via `applyOps` with line preservation) plus optional
- * bpm/title changes. Line tags follow their notes' source lines.
+ * Apply a canvas edit call: text replacements (old_string/new_string or edits)
+ * and/or numeric transforms (transpose/shift on a line range), plus optional
+ * bpm/title. Everything is validated before pushSnapshot/state mutation, so
+ * failures leave the canvas file and undo snapshots untouched.
+ * @returns {{ changedLines: number[] }}
  */
-export function applyCanvasEdits(service, state, { ops = [], bpm, title } = {}) {
-  if ((!Array.isArray(ops) || ops.length === 0) && bpm === undefined && (title === undefined || String(title).trim() === '')) {
-    throw new Error('画布 edit 需要 ops（如 patchNotes/setText/transpose/setNotes/drop）、bpm 或 title 至少一项。')
+export function applyCanvasTextEdits(state, { edits = [], replaceAll = false, range, transpose, shift, bpm, title } = {}) {
+  const textEdits = Array.isArray(edits) ? edits : []
+  const hasText = textEdits.length > 0
+  const hasTranspose = transpose !== undefined
+  const hasShift = shift !== undefined
+  const hasTitle = title !== undefined && String(title).trim() !== ''
+  if (hasText && (hasTranspose || hasShift)) {
+    throw new Error('canvas_edit 不能在同一次调用里混用 old_string/edits 与 transpose/shift；请分两次调用。')
   }
-  pushSnapshot(state, '画布修改')
-  if (Array.isArray(ops) && ops.length > 0) {
-    const lines = buildLines(state.notes, state.breaks)
-    const tagged = state.notes.map((note, index) => {
-      let li = 0
-      while (li + 1 < lines.length && index > lines[li].last) li += 1
-      return { ...note, lineTag: state.tags[li] ?? '' }
-    })
-    const edited = applyOps(service, {
-      notes: tagged,
-      lines,
-      segmentation: { mode: 'composed' },
-      ingest: { phraseGapBeats: 1.5 },
-      bpm: state.bpm,
-      meter: state.meter,
-      language: state.language,
-    }, ops)
-    state.notes = edited.notes.map((note) => {
-      const { lineTag: _tag, ...clean } = note
-      return clean
-    })
-    state.breaks = edited.lines.slice(1).map((l) => l.first)
-    state.tags = edited.lines.map((l) => edited.notes[l.first]?.lineTag ?? '')
+  if (!hasText && !hasTranspose && !hasShift && bpm === undefined && !hasTitle) {
+    throw new Error('canvas_edit 需要 old_string/new_string（或 edits）、transpose/shift、bpm、title 至少一项。')
   }
+  let nextBpm
   if (bpm !== undefined) {
     const value = Number(bpm)
     if (!Number.isFinite(value) || value < 30 || value > 300) throw new Error(`bpm must be a number between 30 and 300 (got ${JSON.stringify(bpm)})`)
-    state.bpm = Math.round(value)
+    nextBpm = Math.round(value)
   }
-  if (title !== undefined && String(title).trim() !== '') {
-    const text = String(title).trim()
-    if (text.length > MAX_TITLE) throw new Error(`title must be at most ${MAX_TITLE} characters`)
-    state.title = text
+  let nextTitle
+  if (hasTitle) {
+    nextTitle = String(title).trim()
+    if (nextTitle.length > MAX_TITLE) throw new Error(`title must be at most ${MAX_TITLE} characters`)
   }
-  return state
+
+  const beforeLines = canvasSourceLines(state)
+  let changedLines = []
+  let snapshotLabel = '画布编辑'
+  let nextNotes
+  let nextBreaks
+  let nextTags
+
+  if (hasText) {
+    const text = applyTextReplacements(beforeLines.join('\n'), textEdits, replaceAll === true)
+    const rebuilt = rebuildFromSource(state, text)
+    nextNotes = rebuilt.notes
+    nextBreaks = rebuilt.breaks
+    nextTags = rebuilt.tags
+    changedLines = changedSourceLineNumbers(beforeLines, canvasSourceLines({ notes: nextNotes, breaks: nextBreaks, tags: nextTags }))
+  } else if (hasTranspose || hasShift) {
+    const lines = buildLines(state.notes, state.breaks)
+    const sel = resolveCanvasRange(range, lines)
+    const notes = state.notes.map((note) => ({ ...note }))
+    let semitones = 0
+    if (hasTranspose) {
+      semitones = Number(transpose)
+      if (!Number.isInteger(semitones) || Math.abs(semitones) > 24) throw new Error('transpose must be an integer within ±24 semitones')
+    }
+    let beats = 0
+    if (hasShift) {
+      beats = Number(shift)
+      if (!Number.isFinite(beats) || Math.abs(beats) > 64) throw new Error('shift must be a number within ±64 beats')
+    }
+    for (let i = sel.first; i <= sel.last; i++) {
+      if (semitones !== 0) {
+        const midi = notes[i].midi + semitones
+        if (midi < 0 || midi > 127) throw new Error(`transpose 后 ${notes[i].pitch} 超出 MIDI 范围 0–127`)
+        notes[i] = { ...notes[i], midi, pitch: pitchName(midi) }
+      }
+      if (beats !== 0) {
+        const start = round3(notes[i].start + beats)
+        if (start < 0) {
+          throw new Error(`shift ${beats} 拍会让选中行的音符起点小于 0 拍；本次编辑未写入。请减小平移拍数或缩小 range。`)
+        }
+        notes[i] = { ...notes[i], start }
+      }
+    }
+    assertLinesDoNotOverlap(notes, state.breaks)
+    nextNotes = notes
+    nextBreaks = state.breaks
+    nextTags = state.tags
+    snapshotLabel = '画布变换'
+    changedLines = changedSourceLineNumbers(beforeLines, canvasSourceLines({ notes, breaks: state.breaks, tags: state.tags }))
+  }
+
+  pushSnapshot(state, snapshotLabel)
+  if (nextNotes !== undefined) {
+    state.notes = nextNotes
+    state.breaks = nextBreaks
+    state.tags = nextTags
+  }
+  if (nextBpm !== undefined) state.bpm = nextBpm
+  if (nextTitle !== undefined) state.title = nextTitle
+  return { changedLines }
 }
 
 /** Cached-pinyin syllable tokens for one line (or null when any note lacks cached pinyin). */
@@ -470,32 +747,34 @@ export function applySyllableCache(state, updates) {
 }
 
 /**
- * Render the canvas view. L1 aligns pitch and lyric tokens column by column;
- * L2 (`detail`) lists per-note position, pitch/MIDI, relative start, duration and pinyin.
+ * Render the canvas view as numbered editable source lines (no derived fields
+ * inside a line): each phrase is one `N→ @start [tag] | 音: ... | 词: ...` line
+ * that can be copied straight into `canvas_edit` old_string.
  * `onlyLines` restricts the view to those 1-based line numbers — used to echo
- * every line touched by a multi-range edit instead of the first screen.
+ * every line touched by an edit instead of the first screen.
  */
-export function renderCanvasView(state, { range, detail = false, maxLines, onlyLines } = {}) {
+export function renderCanvasView(state, { range, maxLines, onlyLines } = {}) {
   const bpm = state.bpm
   const lines = buildLines(state.notes, state.breaks)
   const totalNotes = state.notes.length
-  const lastEnd = lines.length === 0 ? 0 : state.notes[lines[lines.length - 1].last].start + state.notes[lines[lines.length - 1].last].dur
+  const lastNote = lines.length === 0 ? null : state.notes[lines[lines.length - 1].last]
+  const lastEnd = lastNote === null ? 0 : lastNote.start + lastNote.dur
   const durationSec = round2(lastEnd * 60 / Math.max(1, bpm))
   const head = `画布《${state.title}》· ${lines.length} 行 · ${totalNotes} 音 · ${durationSec}s · ${bpm} BPM · ${state.meter[0]}/${state.meter[1]}${state.savedSongId ? ` · 已存曲库 ${state.savedSongId}` : ''}`
   if (lines.length === 0) {
-    return { text: `${head}\n画布当前为空：用 svs_melody 生成第一段旋律（自动追加进画布），或 svs_canvas({ action: "load", songId }) 载入已有曲目。`, totalLines: 0, totalNotes: 0, durationSec }
+    return {
+      text: `${head}\n画布当前为空：用 svs_melody 生成第一段旋律（自动追加进画布），或用 svs_canvas({ action: "load", songId }) 载入已有曲目。`,
+      totalLines: 0, totalNotes: 0, durationSec, breathe: [],
+    }
   }
 
-  const sel = resolveRange(range, lines)
+  const sel = resolveCanvasRange(range, lines)
   const picked = Array.isArray(onlyLines)
     ? [...new Set(onlyLines.map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= lines.length))].sort((a, b) => a - b)
     : []
   // A picked line list (multi-range edit echo) may be non-contiguous; otherwise walk the range.
   const targets = picked.length > 0 ? picked : Array.from({ length: sel.to - sel.from + 1 }, (_unused, index) => sel.from + index)
-  const limit = maxLines ?? (detail ? 4 : 20)
-  if (detail && targets.length > limit) {
-    throw new Error(`detail 视图一次最多看 ${limit} 行（当前选中 ${targets.length} 行），请用 range 如 "p2" 或 "p2..p4" 指定要微调的乐句。`)
-  }
+  const limit = maxLines ?? 20
 
   const breathe = breathSlots(state.notes, {
     first: 1,
@@ -513,35 +792,14 @@ export function renderCanvasView(state, { range, detail = false, maxLines, onlyL
     prevLineNo = lineNo
     const line = lines[lineNo - 1]
     const rowNotes = state.notes.slice(line.first, line.last + 1)
-    const count = rowNotes.length
-    const slots = rowNotes.filter((n) => n.syllable !== '-').length
-    const tag = state.tags[lineNo - 1] ? ` [${state.tags[lineNo - 1]}]` : ''
-    let gapText = ' · 末行'
-    if (lineNo < lines.length) {
-      const gapBeats = Math.max(0, state.notes[line.last + 1].start - (state.notes[line.last].start + state.notes[line.last].dur))
-      gapText = gapBeats > 0.001 ? ` · 后静音 ${round2(gapBeats * 60 / bpm)}s` : ' · 后紧接'
-    }
-    const lineBreathe = breathe.filter((n) => n > line.first && n <= line.last + 1)
-    const firstStart = round2(state.notes[line.first].start)
-    const lastEnd = round2(state.notes[line.last].start + state.notes[line.last].dur)
-    const meta = `${lineNo}${tag} 拍${firstStart}起·末音尾${lastEnd} · 音${line.first + 1}–${line.last + 1} · ${slots}字/${count}音${gapText}${lineBreathe.length ? ` · 气口 ${lineBreathe.join(',')}` : ''}`
-    rows.push(meta)
-    if (detail) {
-      rowNotes.forEach((note, i) => {
-        const pinyin = note.pinyin ? ` · 拼音:${note.pinyin}` : ''
-        rows.push(`   位${i + 1}: ${note.pitch}(${note.midi}) 行内拍 ${round3(note.start - rowNotes[0].start)} 长${round3(note.dur)} 词「${note.syllable || '?'}」${pinyin}`)
-      })
-    } else {
-      rows.push(`  音: ${rowNotes.map((n) => n.pitch).join(' ')}`)
-      rows.push(`  词: ${rowNotes.map((n) => n.syllable || '?').join(' ')}`)
-    }
+    rows.push(`${lineNo}→ ${serializeLineSource(state.tags[lineNo - 1], rowNotes)}`)
   }
   const tail = []
   const omitted = targets.length - selectedLineNumbers.length
   if (omitted > 0) {
     const lastShown = selectedLineNumbers[selectedLineNumbers.length - 1]
     tail.push(picked.length > 0
-      ? `（另有 ${omitted} 个改动行未显示；用 range 分段查看）`
+      ? `（另有 ${omitted} 个改动行未显示；用 canvas_read 传 range 分段查看）`
       : `（其余 ${omitted} 行省略；用 range "p${lastShown + 1}..p${sel.to}" 分段查看）`)
   }
   tail.push(globalBreathe)

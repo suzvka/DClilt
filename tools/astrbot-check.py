@@ -259,7 +259,7 @@ async def check(folder, port):
     ctx = SimpleNamespace(context=SimpleNamespace(event=event, agent_session=session_ref))
     sing = tools['svs_sing']
     svs_cli = tools['svs']
-    assert set(tools) == {'svs', 'svs_sing'}, tools
+    assert set(tools) == {'svs', 'svs_sing', 'canvas_read'}, tools
     assert 'jobId' not in sing.parameters['properties']
     assert 'lines' in sing.parameters['properties'], sing.parameters
     assert sing.parameters['required'] == []
@@ -391,7 +391,7 @@ async def check(folder, port):
     old = load(folder, legacy=True, data_dir=home)(old_service, {'wait_ms': 5000})
     assert [r.route for r in old_service.routes] == [
         f'/{PLUGIN_NAME}/rpc', f'/{PLUGIN_NAME}/analyze'], old_service.routes
-    assert set(old_tools) == {'svs', 'svs_sing'}
+    assert set(old_tools) == {'svs', 'svs_sing', 'canvas_read'}, old_tools
     old_res = await old_tools['svs_sing'].call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh')
     assert '合成完成' in old_res and 'audio ' in old_res, old_res
     assert old_service.send_message.await_count == 0
@@ -409,7 +409,7 @@ async def check(folder, port):
     # allow_writes unlocks the library's write verbs through svs.
     write_tools = {}
     writer = load(folder, data_dir=home)(host(write_tools), {'allow_writes': True, 'wait_ms': 5000})
-    assert set(write_tools) == {'svs', 'svs_melody', 'svs_sing', 'svs_canvas'}, write_tools
+    assert set(write_tools) == {'svs', 'svs_melody', 'svs_sing', 'svs_canvas', 'canvas_read', 'canvas_edit'}, write_tools
     # Legacy edit / compose / lyrics update on the model svs tool redirect to the canvas.
     await fails(write_tools['svs'].call(ctx, command=f'edit {song} --name high --json',
         input=json.dumps([{'kind': 'transpose', 'range': 'p1', 'semitones': 1}])), '画布')
@@ -418,7 +418,8 @@ async def check(folder, port):
     await fails(write_tools['svs'].call(ctx, command=f'lyrics update {song}', input='# START_UPDATE 1\n啦\n# END_UPDATE'), '画布')
 
     # svs_melody writes into the session canvas via subprocess; library is untouched.
-    assert 'svs_melody' not in tools and 'svs_canvas' not in tools, 'read-only AstrBot instance must not register canvas write tools'
+    assert 'svs_melody' not in tools and 'svs_canvas' not in tools and 'canvas_edit' not in tools, 'read-only AstrBot instance must not register canvas write tools'
+    assert 'canvas_read' in default_tools, 'read-only AstrBot instance should expose canvas_read'
     melody_tool = write_tools['svs_melody']
     assert melody_tool.execution_timeout >= 120 and 'lines' in melody_tool.parameters['properties']
     config_path = home / 'config.json'
@@ -439,9 +440,9 @@ async def check(folder, port):
         count_after = len(json.loads(listed_after)['songs'] if 'songs' in json.loads(listed_after) else json.loads(listed_after))
         assert count_after == count_before, 'svs_melody must not add library songs'
 
-        # Canvas edit (setText auto melisma) and undo through the bridge.
-        edited_view = await write_tools['svs_canvas'].call(
-            ctx, action='edit', ops=[{'kind': 'setText', 'range': 'p1', 'text': '夜雨声'}])
+        # Canvas text edit (new_string replaces lyric tokens) and undo through the bridge.
+        edited_view = await write_tools['canvas_edit'].call(
+            ctx, old_string='词: 晚 - 风 轻', new_string='词: 夜 - 雨 声')
         assert '夜 - 雨 声' in edited_view, edited_view
         undone_view = await write_tools['svs_canvas'].call(ctx, action='undo')
         assert '晚 - 风 轻' in undone_view, undone_view
@@ -449,7 +450,7 @@ async def check(folder, port):
         # Another AstrBot session (different unified_msg_origin) has its own isolated canvas.
         ctx_other = SimpleNamespace(context=SimpleNamespace(
             event=SimpleNamespace(unified_msg_origin='test:group:99', role='member'), send_to_user=True))
-        other_view = await write_tools['svs_canvas'].call(ctx_other, action='show')
+        other_view = await write_tools['canvas_read'].call(ctx_other)
         assert '画布当前为空' in other_view, other_view
 
         # Canvas singing through AstrBot _submit_sing passes --session and caches pinyin.
@@ -729,7 +730,7 @@ async def main():
         allowed = {'string', 'text', 'int', 'float', 'bool', 'list', 'file', 'object', 'template_list', 'dict'}
         assert all(item['type'] in allowed and item.get('description') for item in schema.values()), schema
         catalog = json.loads(archive.read('catalog.json'))
-        assert [tool['name'] for tool in catalog] == ['svs', 'svs_sing', 'svs_melody', 'svs_canvas'], catalog
+        assert [tool['name'] for tool in catalog] == ['svs', 'svs_sing', 'svs_melody', 'svs_canvas', 'canvas_read', 'canvas_edit'], catalog
         assert all({'name', 'description', 'parameters'} <= set(tool) for tool in catalog)
         panel = archive.read('views/library/svs-panel.js').decode('utf-8')
         assert "customElements.define('svs-panel'" in panel
