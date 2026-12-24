@@ -535,7 +535,7 @@ function canvasTool({ service }) {
   · setNotes：{ "kind": "setNotes", "range": "p2", "notes": "C4:1 D4:0.5 R:0.5 E4:1" } —— 重排拍数/R 休止与音高（改节奏疏密、拉长尾音收小节、插句内休止时用）。
 - undo：回退到上一次写操作前的状态（自动保留最近 5 份快照，无需手动建快照）。
 - clear：清空画布开始下一首（清空前状态也会存快照，可 undo 找回）。
-- save：保存进曲库并返回 savedSongId。不传 songId：新建（或更新本画布上次保存的那首）；传 songId：覆盖保存到该已存在曲目（例如 load 进来的原曲 id，会更新它的音符/行界/BPM/标题，保留原曲 id），覆盖前请先征得用户同意。之后可 svs_sing({ songId }) 唱曲库版。
+- save：保存进曲库并返回 savedSongId。不传 songId：新建（或更新本画布上次保存的那首）；传 songId：覆盖保存到该已存在曲目（例如 load 进来的原曲 id，会更新它的音符/行界/BPM/标题，保留原曲 id、简介、创建时间与变体；若画布只是部分行，未载入的行会被替换掉；旧变体在新谱面上无法重放时会给出 warning），覆盖前请先征得用户同意。之后可 svs_sing({ songId }) 唱曲库版。
 写操作后回执自动附带改动区域的 L1 视图，无需再发一次 show。唱画布用 svs_sing({ canvas: true, ... })。`,
     parameters: {
       type: 'object', additionalProperties: false, required: ['action'],
@@ -596,10 +596,14 @@ function canvasTool({ service }) {
         const { state, loadedFrom, loadedTo } = loadSongIntoCanvas(readCanvas(session), song, rangeArg, session, optionalText(args.title))
         writeCanvas(state)
         const view = renderCanvasView(state, { maxLines: 12 })
+        const partial = loadedFrom !== 1 || loadedTo !== song.lines.length
+        const saveTip = partial
+          ? `注意：当前画布只含原曲第 ${loadedFrom}-${loadedTo} 行（原曲共 ${song.lines.length} 行）；save 传 songId: "${song.id}" 会用画布内容替换整首原曲，未载入的行将丢失。覆盖前务必征得用户同意；只想保留完整原曲时请用全量 load（不传 range）或 save 不传 songId 另存新曲。`
+          : `save 不传 songId 会另存为新曲，save 传 songId: "${song.id}" 则覆盖更新原曲（覆盖前先问用户）。`
         return {
           action, title: state.title, lines: view.totalLines, notes: view.totalNotes, durationSec: view.durationSec,
           view: view.text, range: `p${loadedFrom}..p${loadedTo}`,
-          hint: `已把曲库《${song.title}》（${song.id}）第 ${loadedFrom}-${loadedTo} 行复制进画布（原曲未改动）。可 edit 后用 svs_sing({ canvas: true }) 试唱；save 不传 songId 会另存为新曲，save 传 songId: "${song.id}" 则覆盖更新原曲（覆盖前先问用户）。`,
+          hint: `已把曲库《${song.title}》（${song.id}）第 ${loadedFrom}-${loadedTo} 行复制进画布（原曲未改动）。可 edit 后用 svs_sing({ canvas: true }) 试唱；${saveTip}`,
         }
       }
 
@@ -656,16 +660,29 @@ function canvasTool({ service }) {
         }
         const overwritten = base !== null && explicitTarget !== undefined
         const record = canvasToSongRecord(state, base)
+        const brokenVariants = []
+        for (const variant of record.variants) {
+          try {
+            applyOps(service, record, variant?.ops)
+          } catch (error) {
+            brokenVariants.push(`${variant?.id ?? '(无 id)'}（${error instanceof Error ? error.message : String(error)}）`)
+          }
+        }
+        const warning = brokenVariants.length > 0
+          ? `原曲有 ${brokenVariants.length} 个变体无法在新乐谱上重放：${brokenVariants.join('；')}。变体已保留未删，但用这些 variantId 演唱可能报错或与预期不符，请重建变体或让用户确认后清理。`
+          : undefined
         store.putSong(record)
         state.savedSongId = record.id
         writeCanvas(state)
         const view = renderCanvasView(state, { maxLines: 8 })
+        const baseHint = overwritten
+          ? `已覆盖保存到曲库原曲《${record.title}》（songId: ${record.id}，id 不变，原曲旧内容已替换）。直接 svs_sing({ songId: "${record.id}" }) 唱新版；画布仍在，可继续改。`
+          : `已正式保存到曲库（songId: ${record.id}）。以后可直接 svs_sing({ songId: "${record.id}", ... }) 唱它；画布仍可继续改。`
         return {
           action, title: state.title, lines: view.totalLines, notes: view.totalNotes, durationSec: view.durationSec,
           view: view.text, savedSongId: record.id,
-          hint: overwritten
-            ? `已覆盖保存到曲库原曲《${record.title}》（songId: ${record.id}，id 不变，原曲旧内容已替换）。直接 svs_sing({ songId: "${record.id}" }) 唱新版；画布仍在，可继续改。`
-            : `已正式保存到曲库（songId: ${record.id}）。以后可直接 svs_sing({ songId: "${record.id}", ... }) 唱它；画布仍可继续改。`,
+          ...(warning !== undefined ? { warning } : {}),
+          hint: warning !== undefined ? `${baseHint}\n注意：${warning}` : baseHint,
         }
       }
 

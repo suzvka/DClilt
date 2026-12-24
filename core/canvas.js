@@ -343,7 +343,7 @@ export function loadSongIntoCanvas(state, song, range, session, title) {
   fresh.notes = slice
   fresh.breaks = breaksFromLineCounts(counts)
   fresh.tags = counts.map(() => '库曲')
-  return { state: fresh, loadedFrom: 1, loadedTo: counts.length }
+  return { state: fresh, loadedFrom: sel.from, loadedTo: sel.to }
 }
 
 /**
@@ -591,7 +591,7 @@ export function canvasToSongRecord(state, base = null) {
   return hydrateSong({
     id,
     title: state.title,
-    intro: base?.intro || '由 DClilt 画布创作保存',
+    intro: typeof base?.intro === 'string' ? base.intro : '由 DClilt 画布创作保存',
     language: state.language || 'zh',
     source: { format: 'canvas', name: state.title, bytes: 0, importer: 'dclilt-canvas' },
     candidate: { id: 'canvas', label: 'canvas' },
@@ -604,7 +604,7 @@ export function canvasToSongRecord(state, base = null) {
     ingest: { pipelineVersion: 2, phraseGapBeats: 1.5, createdAt: base?.createdAt || now },
     createdAt: base?.createdAt || now,
     updatedAt: now,
-    manual: { lines: true, lyrics: true },
+    manual: { ...(base?.manual ?? {}), lines: true, lyrics: true },
     diagnostics: [],
     variants: Array.isArray(base?.variants) ? base.variants : [],
   })

@@ -2331,11 +2331,19 @@ try {
       assert.equal(library.readLibrary().songs.length, beforeCount + 1)
 
       // Loading a library song into canvas never touches the original song until explicit overwrite save.
+      library.updateSong(savedSongId, (record) => {
+        record.intro = ''
+        record.manual = { ...(record.manual ?? {}), tempo: true }
+      })
+      library.addVariant(savedSongId, { id: 'v_keep_p1', name: 'keep', ops: [{ kind: 'transpose', range: 'p1', semitones: 1 }] })
+      library.addVariant(savedSongId, { id: 'v_need_p4', name: 'need-p4', ops: [{ kind: 'transpose', range: 'p4', semitones: 1 }] })
       const beforeLoad = library.getSong(savedSongId)
       const loaded = await byName.svs_canvas.execute({ action: 'load', songId: savedSongId, range: 'p1' }, s2)
+      assert.equal(loaded.range, 'p1..p1', 'partial load reports original line numbers')
       assert.match(loaded.view, /云 - 开/)
       assert.match(loaded.view, /拍\d+起·末音尾[\d.]+/)
       assert.match(loaded.hint, new RegExp(`songId: "${savedSongId}"`))
+      assert.match(loaded.hint, /只含原曲第 1-1 行/, 'partial load warns before whole-song overwrite')
       await byName.svs_canvas.execute({ action: 'edit', ops: [{ kind: 'transpose', range: 'p1', semitones: 2 }] }, s2)
       assert.equal(library.getSong(savedSongId).notes[0].midi, 60, 'original library song untouched')
 
@@ -2346,10 +2354,20 @@ try {
       assert.equal(overwritten.savedSongId, savedSongId)
       assert.equal(library.readLibrary().songs.length, countBeforeOverwrite, 'overwrite must not add a new song')
       assert.equal(library.getSong(savedSongId).notes[0].midi, beforeLoad.notes[0].midi + 2, 'overwrite updates original song pitches')
-      assert.equal(library.getSong(savedSongId).intro, beforeLoad.intro, 'overwrite keeps original intro')
+      assert.equal(library.getSong(savedSongId).intro, '', 'overwrite keeps an intentionally empty intro')
+      assert.equal(library.getSong(savedSongId).manual.tempo, true, 'overwrite keeps manual flags')
+      assert.equal(library.getSong(savedSongId).manual.lines, true)
+      assert.deepEqual(library.getSong(savedSongId).variants.map((v) => v.id), ['v_keep_p1', 'v_need_p4'])
+      assert.match(overwritten.warning, /v_need_p4/, 'unplayable retained variant is reported')
+      assert.doesNotMatch(overwritten.warning, /v_keep_p1/, 'playable retained variant is not flagged')
+      assert.match(overwritten.hint, /v_need_p4/, 'variant warning also reaches rendered hint')
       // Subsequent plain save from that canvas updates the same overwritten song.
       const resave = await byName.svs_canvas.execute({ action: 'save' }, s2)
       assert.equal(resave.savedSongId, savedSongId)
+
+      const fullLoaded = await byName.svs_canvas.execute({ action: 'load', songId: song.id }, s2)
+      assert.equal(fullLoaded.range, `p1..p${song.lines.length}`)
+      assert.doesNotMatch(fullLoaded.hint, /只含原曲/)
     } finally {
       globalThis.fetch = originalFetch
       library.writeConfig({ providers: prev.providers, synthProvider: prev.synthProvider })
