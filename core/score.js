@@ -444,7 +444,7 @@ export function singPayload(song, notes, lines, options) {
         syllables: flatSyllables(options.syllables, slice.length, where, requestLanguage, storedLanguages),
         languages: slice.map((_note, index) => storedLanguages[index] || requestLanguage),
       }
-    : lineSyllables(options.lyrics, lines, range, where, requestLanguage, storedLanguages)
+    : lineSyllables(options.lyrics, lines, range, where, requestLanguage, storedLanguages, notes)
   const firstStart = slice[0].start
   // Each line goes to the service as a phrase of its own, so the silence before
   // a line is written here and never has to be sung. A cut only falls where the
@@ -480,6 +480,33 @@ export function singPayload(song, notes, lines, options) {
 }
 
 /**
+ * Expand a line's syllable input onto the line's stored lyrics.
+ *
+ * A full-length input (one token per note) is kept as written, so the caller
+ * can also move melisma `'-'` positions. An input with exactly one token per
+ * singing slot (stored notes that are not `'-'`) is filled onto those slots
+ * with every `'-'` staying where the line already has it: the caller does not
+ * have to write or count melisma notes. Anything else returns `null` so the
+ * caller can name the line in its error.
+ *
+ * @param {string[]} tokens Syllables the caller wrote for the line.
+ * @param {string[]} template One stored syllable per note (`'-'` for melisma).
+ * @returns {string[] | null} One syllable per note, or null on a count mismatch.
+ */
+export function expandSyllables(tokens, template) {
+  const count = template.length
+  if (tokens.length === 0 || count === 0) return null
+  if (tokens.length === count) return tokens
+  const slots = []
+  for (let i = 0; i < count; i++) if (template[i] !== '-') slots.push(i)
+  if (slots.length === count || tokens.length !== slots.length) return null
+  if (tokens.includes('-')) return null
+  const out = new Array(count).fill('-')
+  slots.forEach((slot, k) => { out[slot] = tokens[k] })
+  return out
+}
+
+/**
  * Turn per-line lyrics into one syllable per note of the range, resolving each
  * note's effective language.
  *
@@ -489,11 +516,13 @@ export function singPayload(song, notes, lines, options) {
  * @param {string} where
  * @param {string} [requestLanguage] Request-level language, already normalized.
  * @param {string[]} [storedLanguages] Per-note stored language overrides of the slice.
+ * @param {SongNote[]} [notes] The score's notes (same indexing as `lines`);
+ *   gives each line its melisma template for slot-only input.
  * @returns {{ syllables: string[], languages: string[] }}
  * @throws {Error} Naming the line that is missing, repeated, outside the range
  *   or of the wrong length, or a zh line token holding a hanzi.
  */
-function lineSyllables(entries, lines, range, where, requestLanguage = '', storedLanguages = []) {
+function lineSyllables(entries, lines, range, where, requestLanguage = '', storedLanguages = [], notes = []) {
   if (!Array.isArray(entries)) throw new Error(`"lines" must be an array of { line, syllables }, one entry per line of ${where}`)
   /** @type {Map<number, { syllables: string, language?: string }>} */
   const given = new Map()
@@ -526,10 +555,18 @@ function lineSyllables(entries, lines, range, where, requestLanguage = '', store
     const entry = given.get(line)
     const lineLanguage = parseLanguageCode(entry.language ?? '', { where: `line ${line} language`, optional: true })
     const tokens = parseSyllables(entry.syllables)
-    if (tokens.length !== count) {
-      throw new Error(`line ${line} has ${count} note(s) but its "syllables" has ${tokens.length} syllable(s); give exactly ${count}, one per note`)
+    const template = notes.length === 0
+      ? Array.from({ length: count }, () => '')
+      : notes.slice(phrase.first, phrase.last + 1).map((note) => note.syllable ?? '')
+    const expanded = expandSyllables(tokens, template)
+    if (expanded === null) {
+      const slots = template.length === count ? template.filter((syllable) => syllable !== '-').length : count
+      const choices = slots < count && slots > 0
+        ? `${count} (one per note, "-" for melisma) or ${slots} (singing slots only, "-" filled in place)`
+        : `${count} (one per note)`
+      throw new Error(`line ${line} has ${count} note(s) but its "syllables" has ${tokens.length} syllable(s); give ${choices}`)
     }
-    for (const [index, token] of tokens.entries()) {
+    for (const [index, token] of expanded.entries()) {
       const noteIndex = phrase.first + index - range.first
       const language = lineLanguage || storedLanguages[noteIndex] || requestLanguage
       if (isZhLanguage(language) && HANZI.test(token)) {

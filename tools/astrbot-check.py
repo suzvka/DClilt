@@ -453,9 +453,11 @@ async def check(folder, port):
         assert '画布当前为空' in other_view, other_view
 
         # Canvas singing through AstrBot _submit_sing passes --session and caches pinyin.
+        # Line 1 is 「晚 - 风 轻」(4 notes, 3 slots): only its singing slots are sent,
+        # and the melisma "-" is filled in place automatically.
         sung1 = await write_tools['svs_sing'].call(
-            ctx, canvas=True, lines=[{'line': 1, 'syllables': 'wan - feng qing'}, {'line': 2, 'syllables': 'yue liang man'}])
-        assert 'jobId' in sung1, sung1
+            ctx, canvas=True, lines=[{'line': 1, 'syllables': 'wan feng qing'}, {'line': 2, 'syllables': 'yue liang man'}])
+        assert '已提交' in sung1, sung1
         sung2 = await write_tools['svs_sing'].call(ctx, canvas=True)
         assert 'jobId' in sung2, sung2
 

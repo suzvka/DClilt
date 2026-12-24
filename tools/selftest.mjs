@@ -560,6 +560,31 @@ try {
     assert.equal(request.lyrics, `${syllablesOf(8)} SP ${syllablesOf(4)}`)
     assert.deepEqual(request.segments, [{ first: 0, last: 7 }, { first: 9, last: 12 }])
   })
+  await check('fills melisma notes from a line that only names its singing slots', () => {
+    const templated = song.notes.map((note, index) => (index === 1 ? { ...note, syllable: '-' } : note))
+    const request = score.singPayload(song, templated, song.lines, {
+      lyrics: [
+        { line: 1, syllables: 'wan feng chuan guo jiu zhan tai' },
+        { line: 2, syllables: syllablesOf(4) },
+      ],
+    })
+    assert.equal(request.lyrics, 'wan - feng chuan guo jiu zhan tai SP la la la la')
+    // A full-length line still decides where '-' goes, so melisma can be moved.
+    const moved = score.singPayload(song, templated, song.lines, {
+      lyrics: [
+        { line: 1, syllables: 'wan feng - chuan guo jiu zhan tai' },
+        { line: 2, syllables: syllablesOf(4) },
+      ],
+    })
+    assert.equal(moved.lyrics, 'wan feng - chuan guo jiu zhan tai SP la la la la')
+    assert.throws(() => score.singPayload(song, templated, song.lines, {
+      lyrics: [{ line: 1, syllables: 'la la' }, { line: 2, syllables: syllablesOf(4) }],
+    }), /line 1 has 8 note\(s\).*give 8 \(one per note, "-" for melisma\) or 7 \(singing slots only, "-" filled in place\)/)
+    // Slot-only input may not place '-' itself.
+    assert.throws(() => score.singPayload(song, templated, song.lines, {
+      lyrics: [{ line: 1, syllables: 'wan - feng chuan guo jiu zhan' }, { line: 2, syllables: syllablesOf(4) }],
+    }), /line 1 has 8 note\(s\).*or 7 \(singing slots only/)
+  })
   await check('refuses lines that leave one out', () => {
     assert.throws(() => score.singPayload(song, song.notes, song.lines, { lyrics: [{ line: 1, syllables: syllablesOf(8) }] }), /no entry for line 2/)
   })
@@ -2295,14 +2320,14 @@ try {
       // The mock provider was already registered above.
       library.writeConfig({ synthProvider: 'mock' })
       const lines2pinyin = [
-        { line: 1, syllables: 'yun - kai feng chu qi' },
+        { line: 1, syllables: 'yun kai feng chu qi' },
         { line: 2, syllables: 'shan shui yi cheng ge' },
-        { line: 3, syllables: 'yun - kai feng chu qi' },
+        { line: 3, syllables: 'yun kai feng chu qi' },
         { line: 4, syllables: 'shan shui yi cheng ge' },
       ]
       const firstSing = await byName.svs_sing.execute({ canvas: true, lines: lines2pinyin, language: 'zh' }, s1)
       assert.equal((await settleAudio(firstSing)).status, 'ready')
-      await assert.rejects(() => byName.svs_sing.execute({ canvas: true, lines: [{ line: 1, syllables: 'only three' }] }, s1), /6 个音符/)
+      await assert.rejects(() => byName.svs_sing.execute({ canvas: true, lines: [{ line: 1, syllables: 'only three' }] }, s1), /第 1 行有 6 个音符.*5 个发声位/)
       const cachedState = canvasMod.readCanvas('canvas-session-1')
       assert.equal(cachedState.notes[0].pinyin, 'yun')
       assert.equal(cachedState.notes[1].pinyin, '-')

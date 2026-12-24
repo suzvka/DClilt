@@ -605,13 +605,15 @@ function songBrief(id, flags, service) {
   const rows = phrases.flatMap((phrase, index) => {
     const line = index + 1
     const count = phrase.last - phrase.first + 1
+    const slots = notes.slice(phrase.first, phrase.last + 1).filter((note) => note.syllable !== '-').length
+    const slotText = slots < count ? ` · ${slots} slot${slots === 1 ? '' : 's'}` : ''
     const rests = restsAfter(notes, phrase, song.bpm)
       .map((rest) => `rest@${rest.after} ${rest.seconds}s`).join(', ')
     const hints = (variantId === undefined ? annotationsForLine(song, line) : [])
       .map((annotation) => `[${annotationKindLabel(annotation.kind)}] ${annotation.text}`)
     const language = lineLanguageOf(notes, phrase, songLanguage)
     return [
-      `${line}│ ${phrase.lyric === '' ? '(no lyrics)' : phrase.lyric}  (${count} note${count === 1 ? '' : 's'} · ${phrase.first + 1}–${phrase.last + 1})${language === '' ? '' : ` · lang ${language}`}${rests === '' ? '' : ` · ${rests}`}`,
+      `${line}│ ${phrase.lyric === '' ? '(no lyrics)' : phrase.lyric}  (${count} note${count === 1 ? '' : 's'}${slotText} · ${phrase.first + 1}–${phrase.last + 1})${language === '' ? '' : ` · lang ${language}`}${rests === '' ? '' : ` · ${rests}`}`,
       ...hints.map((hint) => `   ↳ ${hint}`),
     ]
   })
@@ -1604,6 +1606,7 @@ export function helpText() {
     '- --variant v2 按变体读谱；编辑可移动音符，其行/音符号可能异于原曲',
     '- 引号保留空格：song rename sq_1 "晚风 轻"',
     '- 演唱语言：歌曲有默认语言（song language <id> [<code>]，默认 zh）；svs_sing 的 language 省略时用歌曲语言，lines[].language 可逐行覆盖以混唱；须为声库支持的演唱语言。zh 写无声调拼音音节，其他语言按该语言写发音音节（英文一音符一音节、多音节词拆开写）',
+    '- 拖音续音符 "-" 可不写：svs_sing 的 lines[].syllables 只给该行发声位（非 "-" 槽位）的音节，系统按该行已有拖音结构原位补 "-"（song brief 每行 slots 即发声位数）；写满每音一个（含 "-"）则按所写指定拖音',
     '',
     '## compose（写谱，写前先读 svs guide compose）',
     'lines[].notes 是空格分隔的 token：音高:拍数（C4:1、F#4:0.5、C4:0.25、R:1 休止；拍数省略=1，可写 n/d 分数）；',

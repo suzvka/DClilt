@@ -108,7 +108,7 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
     name: 'svs_sing',
     description: `异步提交演唱任务。通常返回 pending + jobId，命中缓存时直接返回 ready；合成完成或失败时宿主会主动唤醒通知，请勿轮询。
 两种来源二选一：唱曲库已有歌曲传 songId（lines 给 range 内每行音节）；唱当前会话画布上的创作草稿传 canvas: true（songId 省略；lines 只需给要新指定拼音的行，其余行自动复用上次唱过的拼音缓存）。
-zh 语言写无声调拼音（拒汉字，多音字由你判断读音）；拖音续音符（画布「词」行的 "-"）对应位置写 "-"；en 写英文音节；SP 占一个音符渲染为休止，AP 为气口。句间静音自动处理。
+zh 语言写无声调拼音（拒汉字，多音字由你判断读音）；拖音续音符 "-" 默认不用写：每行只写发声位（非 "-" 槽位）的音节即可，系统按该行已有拖音结构原位补 "-"；也可写满每音一个（含 "-"）以改变拖音位置；en 写英文音节；SP 占一个音符渲染为休止，AP 为气口。句间静音自动处理。
 行号、每行音符数与 range：曲库歌见 "svs song brief <songId>"；画布用 svs_canvas({ action: "show" }) 查看对齐视图（"音" 行与 "词" 行按位置一一对应）。
 音频通过 svs 的 "audio <jobId>"（可选 --mode voice|file）获取或发送。`,
     parameters: {
@@ -120,12 +120,12 @@ zh 语言写无声调拼音（拒汉字，多音字由你判断读音）；拖�
         range: { type: 'string', description: '"all"|"p4"|"p4..p7"，1-based；省略=按 lines 覆盖的行推断（唱画布且未给 lines 时唱整张画布）。' },
         lines: {
           type: 'array',
-          description: '唱曲库歌曲：range 内每行一项，音节数须等于该行音符数（行号/音符数见 "svs song brief"）。唱画布（canvas:true）：只需给想新指定音节（或没有拼音缓存）的行，其余行自动复用上次唱过的拼音。',
+          description: '唱曲库歌曲：range 内每行一项；每行音节数可等于该行发声位数（非 "-" 槽位，系统原位补 "-"），也可写满该行音符数（含 "-"，可指定拖音位置）——两数见 "svs song brief" 每行的 notes/slots。唱画布（canvas:true）：只需给想新指定音节（或没有拼音缓存）的行，其余行自动复用上次唱过的拼音。',
           items: {
             type: 'object', additionalProperties: false, required: ['line', 'syllables'],
             properties: {
               line: { type: 'integer', description: '1-based 行号，同 "svs song brief" 编号。' },
-              syllables: { type: 'string', description: '空格分隔，每音符一个发音音节；按该行有效 language 书写：zh 为无声调拼音（汉字被拒），en 为英文音节（一音符一音节，多音节词拆开）；SP 占一个音符渲染为休止，AP 占一个音符渲染为气口；音符间静默已自动处理，无需额外 token。' },
+              syllables: { type: 'string', description: '空格分隔；按该行有效 language 书写：zh 为无声调拼音（汉字被拒），en 为英文音节（一音符一音节，多音节词拆开）；可只写该行发声位（非 "-" 槽位）的音节（系统按该行已有拖音结构自动原位补 "-"），或写满每音一个并用 "-" 指定拖音；SP 占一个音符渲染为休止，AP 占一个音符渲染为气口；音符间静默已自动处理，无需额外 token。' },
               language: { type: 'string', description: '可选。该行歌词语言短码（如 zh、en），覆盖请求级 language；用于一句一语言的混唱。' },
             },
           },
@@ -207,8 +207,8 @@ zh 语言写无声调拼音（拒汉字，多音字由你判断读音）；拖�
         const hasLines = Array.isArray(args.lines) && args.lines.length > 0
         const flat = typeof args.syllables === 'string' && args.syllables.trim() !== ''
         if (!hasLines && !flat) {
-          throw new Error('svs_sing 需要 "lines"：range 内每行一项，每音符一个音节（按 language 书写：zh 无声调拼音，其他语言按声库支持语言；SP=休止，AP=气口）；'
-            + '行号、音符数与 range 见 "svs song brief <songId>"')
+          throw new Error('svs_sing 需要 "lines"：range 内每行一项，给该行发声位音节（系统按原行拖音结构自动补 "-"）或写满每音一个（含 "-"）（按 language 书写：zh 无声调拼音，其他语言按声库支持语言；SP=休止，AP=气口）；'
+            + '行号、音符数/发声位数与 range 见 "svs song brief <songId>"')
         }
         variantId = optionalText(args.variantId)
         const loaded = loadScore(service, args.songId, variantId)
@@ -425,7 +425,7 @@ function melodyTool({ service }) {
 - tempo：30–300 BPM（缺省 90），只写速度标记不改变模型节奏型；画布 BPM 跟随写入段，之后可用 svs_canvas 统一调 bpm。
 - vocalRange：[低,高] MIDI 整数，35 ≤ 低 < 高 ≤ 94（A3=57、C4=60、G4=67、C5=72、G5=79；主歌如 [57,72]，副歌整体上移 3–5 半音如 [62,77]）。
 - creativity：0–1，越高越敢偏离常规（求稳 0.2–0.35，副歌 0.3–0.5；并非越高越抓耳，太散就调低并换 seed）。
-【返回与后续】返回画布局部视图（"音" 行音名与 "词" 行汉字/"-" 按位置一一对齐）。"词" 行的 "-" 是拖音续音：唱的时候把汉字换成无声调拼音、"-" 原位照抄即可。局部微调用 svs_canvas（patchNotes/setText 等），试听用 svs_sing({ canvas: true, ... })。`,
+【返回与后续】返回画布局部视图（"音" 行音名与 "词" 行汉字/"-" 按位置一一对齐）。"词" 行的 "-" 是拖音续音：唱的时候把汉字换成无声调拼音即可（只写非 "-" 发声位，系统自动原位补 "-"；写满时 "-" 原位照抄）。局部微调用 svs_canvas（patchNotes/setText 等），试听用 svs_sing({ canvas: true, ... })。`,
     parameters: {
       type: 'object', additionalProperties: false, required: ['title', 'lines'],
       properties: {
@@ -507,7 +507,7 @@ function melodyTool({ service }) {
         durationSec: view.durationSec,
         view: view.text,
         ...(built.warnings.length === 0 ? {} : { warning: built.warnings.join(' ') }),
-        hint: `本次实际 seed ${built.info.seed}（省略 seed 时已自动随机非 0 种子；想复现此版请显式传回此 seed）。已写入画布（未入曲库）。「词」行 "-" 为拖音续音：演唱时把汉字原位换成拼音、"-" 照抄，调 svs_sing({ canvas: true })。局部微调用 svs_canvas({ action: "edit", ops: [...] })；改坏了用 svs_canvas({ action: "undo" }) 回退。`,
+        hint: `本次实际 seed ${built.info.seed}（省略 seed 时已自动随机非 0 种子；想复现此版请显式传回此 seed）。已写入画布（未入曲库）。「词」行 "-" 为拖音续音：演唱时把汉字原位换成拼音即可（只写非 "-" 发声位，系统自动原位补 "-"；写满时 "-" 照抄），调 svs_sing({ canvas: true })。局部微调用 svs_canvas({ action: "edit", ops: [...] })；改坏了用 svs_canvas({ action: "undo" }) 回退。`,
       }
     },
     render(value) {
@@ -585,7 +585,7 @@ function canvasTool({ service }) {
           action, title: state.title, lines: view.totalLines, notes: view.totalNotes, durationSec: view.durationSec,
           view: view.text,
           ...(rangeArg === undefined ? {} : { range: rangeArg }),
-          hint: '「音」行与「词」行按位置一一对应：词行汉字换成拼音、"-" 照抄即为 svs_sing 的 syllables。',
+          hint: '「音」行与「词」行按位置一一对应：词行汉字换成拼音即为 svs_sing 的 syllables（只写非 "-" 发声位，系统自动原位补 "-"；写满时 "-" 照抄）。',
         }
       }
 

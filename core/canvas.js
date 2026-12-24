@@ -22,7 +22,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { freshSongId, svsHome } from './library.js'
-import { applyOps, buildLines, resolveRange } from './score.js'
+import { applyOps, buildLines, expandSyllables, resolveRange } from './score.js'
 import { MAX_RENDERED_REST_SECONDS, breathSlots } from './compile.js'
 import { DOC_TICKS_PER_BEAT, hydrateSong, scoreDurationSeconds } from './document.js'
 import { normalizeLanguage } from './languages.js'
@@ -430,11 +430,17 @@ export function canvasSyllables(state, rangeOpt, lyrics) {
     const raw = entry && typeof entry.syllables === 'string' ? entry.syllables.trim() : ''
     if (raw !== '') {
       const tokens = raw.split(/\s+/).filter(Boolean)
-      if (tokens.length !== count) {
-        throw new Error(`第 ${lineNo} 行有 ${count} 个音符，但 syllables 有 ${tokens.length} 个音节；须一音符一个（按画布「词」行把汉字换成拼音，"-" 原位保留）。`)
+      const template = state.notes.slice(line.first, line.last + 1).map((note) => note.syllable ?? '')
+      const expanded = expandSyllables(tokens, template)
+      if (expanded === null) {
+        const slots = template.filter((syllable) => syllable !== '-').length
+        const choices = slots < count && slots > 0
+          ? `须一音符一个（含 "-"），或只写 ${slots} 个发声位（系统按「词」行自动原位补 "-"）`
+          : '须一音符一个'
+        throw new Error(`第 ${lineNo} 行有 ${count} 个音符，但 syllables 有 ${tokens.length} 个音节；${choices}。`)
       }
-      outLines.push({ line: lineNo, syllables: raw, ...(entry?.language !== undefined ? { language: entry.language } : {}) })
-      for (let i = 0; i < count; i++) updates.set(line.first + i, tokens[i])
+      outLines.push({ line: lineNo, syllables: expanded.join(' '), ...(entry?.language !== undefined ? { language: entry.language } : {}) })
+      for (let i = 0; i < count; i++) updates.set(line.first + i, expanded[i])
       continue
     }
     const cached = cachedLineSyllables(state.notes, line)
@@ -445,7 +451,7 @@ export function canvasSyllables(state, rangeOpt, lyrics) {
     }
   }
   if (missing.length > 0) {
-    throw new Error(`第 ${missing.join('、')} 行还没有已缓存的拼音音节（或改过音符结构需重填）。请为这些行传 lines: [{ line, syllables }]，按画布「词」行把汉字换成无声调拼音、"-" 原位保留（SP=休止，AP=气口）。`)
+    throw new Error(`第 ${missing.join('、')} 行还没有已缓存的拼音音节（或改过音符结构需重填）。请为这些行传 lines: [{ line, syllables }]，按画布「词」行把汉字换成无声调拼音；可只写非 "-" 发声位（系统自动原位补 "-"），也可写满每音一个（含 "-"）（SP=休止，AP=气口）。`)
   }
   return { lines: outLines, updates, range: `p${sel.from}..p${sel.to}`, first: sel.first, last: sel.last }
 }
