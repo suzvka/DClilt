@@ -139,6 +139,12 @@ const singLines = song.lines.map((line, index) => ({
 const submitted = await byName.svs_sing.execute({ songId: song.id, lines: singLines, language: 'zh' }, { signal })
 contract(byName.svs_sing, submitted)
 contract(byName.svs_sing, await byName.svs_sing.execute({ songId: song.id, lines: singLines }, { signal }))
+// Non-integer etaSeconds on a real async pending result: estimateSeconds rounds to 0.1s.
+const floatSong = JSON.parse((await run('compose --json', JSON.stringify({ title: 'Contract Float ETA', bpm: 96, lines: [{ notes: 'C4:1 D4:1 E4:2', lyrics: '啦 啦 啦' }] }))).output)
+const floatSubmitted = await byName.svs_sing.execute({ songId: floatSong.songId, lines: [{ line: 1, syllables: 'la la la' }] }, { signal })
+assert.equal(floatSubmitted.status, 'pending')
+assert.ok(!Number.isInteger(floatSubmitted.etaSeconds), `expected fractional etaSeconds, got ${floatSubmitted.etaSeconds}`)
+contract(byName.svs_sing, floatSubmitted)
 let audioOut = await run(`audio ${submitted.jobId} --mode file --json`)
 contract(byName.svs, audioOut)
 let audio = JSON.parse(audioOut.output)
@@ -232,7 +238,7 @@ contract(byName.svs_sing, await byName.svs_sing.execute({ canvas: true }, cs))
 // The other branches of the svs_sing union.
 for (const shape of [
   { status: 'ready', jobId: 'j_1_abcdef01', title: 'Contract Song', notes: 4, seconds: 2.5, provider: 'mock', url: 'http://127.0.0.1/svs/media/j_1_abcdef01.wav' },
-  { status: 'pending', jobId: 'j_1_abcdef01', etaSeconds: 12, hint: 'still rendering' },
+  { status: 'pending', jobId: 'j_1_abcdef01', etaSeconds: 12.3, hint: 'still rendering' },
   { status: 'pending', jobId: 'j_2_abcdef02' },
   { status: 'failed', jobId: 'j_3_abcdef03', error: 'the synth service answered 500' },
 ]) {

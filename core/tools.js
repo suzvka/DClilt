@@ -165,7 +165,7 @@ zh 语言写无声调拼音（拒汉字，多音字由你判断读音）；拖�
             notes: { type: 'integer', description: '演唱音符数。' },
             rests: { type: 'integer', description: '渲染为休止的静默数。' },
             breaths: { type: 'integer', description: '渲染出的气口数。' },
-            etaSeconds: { type: 'integer', description: '预计剩余秒数。' },
+            etaSeconds: { type: 'number', description: '预计剩余秒数。' },
             hint: { type: 'string', description: '给调用方的提示。' },
           },
         },
