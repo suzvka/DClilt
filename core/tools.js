@@ -111,7 +111,7 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
   return {
     name: 'svs_sing',
     description: `异步提交演唱任务。通常返回 pending + jobId，命中缓存时直接返回 ready；合成完成或失败时宿主会主动唤醒通知，请勿轮询。
-两种来源二选一：唱曲库已有歌曲传 songId（lines 给 range 内每行音节）；唱当前会话画布上的创作草稿传 canvas: true（songId 省略；lines 只需给要新指定拼音的行，其余行自动复用上次唱过的拼音缓存）。
+两种来源二选一：唱曲库已有歌曲传 songId（lines 给 range 内每行音节）；唱当前会话画布上的创作草稿传 canvas: true（songId 省略；lines 只需给要新指定拼音的行，其余行自动复用上次唱过的拼音缓存；新画布还没唱过时各行都没有缓存，需传全部要唱的行）。
 zh 语言写无声调拼音（拒汉字，多音字由你判断读音）；拖音续音符 "-" 默认不用写：每行只写发声位（非 "-" 槽位）的音节即可，系统按该行已有拖音结构原位补 "-"；也可写满每音一个（含 "-"）以改变拖音位置；en 写英文音节；SP 占一个音符渲染为休止，AP 为气口。句间静音自动处理。
 行号、每行音符数与 range：曲库歌见 "svs song brief <songId>"；画布用 canvas_read 查看源文本（每行 "@起拍 [标签] | 音: 音高:时值 与 R 休止 | 词: token"，「词」与「音」去掉 R 后的音符一一对应，拖音位写 "-"）。
 音频通过 svs 的 "audio <jobId>"（可选 --mode voice|file）获取或发送。`,
@@ -119,7 +119,7 @@ zh 语言写无声调拼音（拒汉字，多音字由你判断读音）；拖�
       type: 'object', additionalProperties: false, required: [],
       properties: {
         songId: { type: 'string', description: '曲库歌曲 id 或歌名（精确或不歧义的前缀）；与 canvas: true 二选一。' },
-        canvas: { type: 'boolean', description: 'true = 唱当前会话的画布（创作/微调中的草稿，与 songId 二选一）。此时 lines 只需给改过或尚未缓存拼音的行，其余行复用已缓存的拼音。' },
+        canvas: { type: 'boolean', description: 'true = 唱当前会话的画布（创作/微调中的草稿，与 songId 二选一）。此时 lines 只需给改过或尚未缓存拼音的行，其余行复用已缓存的拼音；画布还没唱过时各行都无缓存，需传全部行。' },
         variantId: { type: 'string', description: '曲库歌曲的变体 id（仅唱曲库歌曲时可用；省略=唱原曲）。' },
         range: { type: 'string', description: '"all"|"p4"|"p4..p7"，1-based；省略=按 lines 覆盖的行推断（唱画布且未给 lines 时唱整张画布）。' },
         lines: {

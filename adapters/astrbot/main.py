@@ -321,7 +321,7 @@ class SingingPlugin(Star):
                 spec['parameters']['required'] = []
                 spec['description'] = (
                     '异步提交演唱任务（曲库歌曲或当前会话画布二选一）：唱曲库歌曲传 songId，且 lines 给 range 内每行一项 {"line": 2, "syllables": "wan feng chuan guo"}；'
-                    '唱创作中的画布传 canvas: true（不传 songId），lines 只需给改过或还没拼音缓存的行，其余行自动复用画布缓存的上次拼音。'
+                    '唱创作中的画布传 canvas: true（不传 songId），lines 只需给改过或还没拼音缓存的行，其余行自动复用画布缓存的上次拼音；画布还没唱过时所有行都需传 syllables。'
                     'zh 写无声调拼音（汉字被拒，多音字由你判断），en 写英文音节；拖音续音符 "-" 默认不用写：每行只写发声位（非 "-" 槽位）的音节，系统按该行已有拖音结构原位补 "-"；也可写满每音一个（含 "-"）以改变拖音位置。SP 休止、AP 呼吸。'
                     '曲库歌的行号、音符数与 range 取自 svs 的 "song brief <id>"；画布用 canvas_read 查看源文本（「词」token 与「音」去掉 R 休止后的音符一一对应）。'
                     '可选 breatheAfter 只取 brief / 画布视图里列出的可用气口音符号。'
@@ -1053,7 +1053,9 @@ class SingingPlugin(Star):
                         raise RuntimeError(audio_args)
                     return await self._deliver_audio(audio_args, agent)
             # Usage is a read too: it must not wait for a library write.
-            if (name == 'svs' and _is_read_command(args.get('command'))) or name == 'canvas_read':
+            if name == 'canvas_read':
+                data = await self.run(name, args, session=_session_of(agent))
+            elif name == 'svs' and _is_read_command(args.get('command')):
                 data = await self.run(name, args)
             else:
                 async with self.lock:

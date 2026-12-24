@@ -436,6 +436,11 @@ async def check(folder, port):
             ctx, title='桥接旋律段', lines=['晚风轻轻吹', '月亮慢慢睡'],
             intent={'section': 'verse', 'mood': 'positive', 'tempo': 92, 'key': 'C'}, seed=11)
         assert '词: 晚 - 风 轻' in raw_melody and '词: 月 亮 慢' in raw_melody, raw_melody
+        # canvas_read reads the same session's draft (not the anonymous empty session).
+        read_view = await write_tools['canvas_read'].call(ctx)
+        assert '画布当前为空' not in read_view and '词: 晚 - 风 轻' in read_view, read_view
+        ranged_view = await write_tools['canvas_read'].call(ctx, range='p1')
+        assert '1→' in ranged_view and '词: 晚 - 风 轻' in ranged_view, ranged_view
         listed_after = await write_tools['svs'].call(ctx, command='song list --json')
         count_after = len(json.loads(listed_after)['songs'] if 'songs' in json.loads(listed_after) else json.loads(listed_after))
         assert count_after == count_before, 'svs_melody must not add library songs'
