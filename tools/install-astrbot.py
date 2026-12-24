@@ -192,12 +192,9 @@ def install(plugin_zip, root):
             shutil.rmtree(staging, ignore_errors=True)
 
 
-def song_data_dir(root, cfg):
-    """Where the plugin keeps its library: data_dir from plugin config, else the AstrBot default."""
-    configured = cfg.get('data_dir')
-    if isinstance(configured, str) and configured.strip():
-        return Path(configured.strip())
-    return root / 'data' / 'plugin_data' / PLUGIN_NAME / 'svs'
+def song_data_dir(root):
+    """Where the plugin keeps its library: the AstrBot plugin data directory."""
+    return root / 'data' / 'plugin_data' / PLUGIN_NAME
 
 
 def next_steps(plugin_dir, data_dir, node='node'):
@@ -269,7 +266,7 @@ def main():
             with zipfile.ZipFile(plugin_zip) as archive:
                 archive.extractall(check_dir)
             tools = verify(check_dir, node)
-            data_dir = song_data_dir(root, cfg) if root else None
+            data_dir = song_data_dir(root) if root else None
             result = {
                 'ok': True, 'dryRun': True, 'astrbotRoot': str(root) if root else None,
                 'pluginDir': None, 'backup': None, 'dataDir': str(data_dir) if data_dir else None,
@@ -285,7 +282,7 @@ def main():
             raise SystemExit(root_error)
         target, backup = install(plugin_zip, root)
         tools = verify(target, node)
-        data_dir = song_data_dir(root, cfg)
+        data_dir = song_data_dir(root)
         result = {
             'ok': True, 'dryRun': False, 'astrbotRoot': str(root),
             'pluginDir': str(target), 'backup': str(backup) if backup else None,

@@ -261,11 +261,8 @@ class SingingPlugin(Star):
         super().__init__(context)
         cfg = config if isinstance(config, dict) else {}
         node = str(cfg.get('node_path') or 'node').strip() or 'node'
-        data_dir = cfg.get('data_dir')
-        data_dir = data_dir.strip() if isinstance(data_dir, str) else ''
         self.node = node
-        self.home = (Path(data_dir).expanduser().resolve() if data_dir
-                     else (StarTools.get_data_dir(PLUGIN) / 'svs').resolve())
+        self.home = StarTools.get_data_dir(PLUGIN).resolve()
         self.wait = self._clamp(cfg.get('wait_ms'), 90_000, 1_000, 2_147_483_647)
         self.writes = cfg.get('allow_writes') is True
         self.lock = asyncio.Lock()

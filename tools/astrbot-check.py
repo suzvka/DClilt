@@ -87,7 +87,7 @@ class Upload:
         Path(path).write_bytes(self._data)
 
 
-def load(folder, legacy=False, wakeups=None):
+def load(folder, legacy=False, wakeups=None, data_dir=None):
     """Load main.py with the smallest AstrBot surface it imports.
 
     `legacy` drops `astrbot.api.agents`, `astrbot.api.web`, and the 4.30
@@ -110,7 +110,7 @@ def load(folder, legacy=False, wakeups=None):
     modules['astrbot.api'].logger = __import__('logging').getLogger('test')
     modules['astrbot.api.star'].Star = Star
     modules['astrbot.api.star'].StarTools = SimpleNamespace(
-        get_data_dir=lambda name: folder / 'plugin_data' / name)
+        get_data_dir=lambda name: Path(data_dir) if data_dir is not None else folder / 'plugin_data' / name)
     modules['astrbot.api.event'].MessageChain = Chain
     modules['astrbot.api.event'].filter = SimpleNamespace(
         on_llm_request=lambda: (lambda fn: fn),
@@ -232,7 +232,7 @@ async def check(folder, port):
 
     # Plugin load seeds a fresh library before any tool call runs.
     plugin_home = folder / 'plugin seeded'
-    seeded_bot = load(folder)(host({}), {'data_dir': str(plugin_home), 'wait_ms': 5000})
+    seeded_bot = load(folder, data_dir=plugin_home)(host({}), {'wait_ms': 5000})
     await seeded_bot.terminate()
     listed = json.loads(subprocess.check_output([
         'node', folder / 'vendor/bin/svs.mjs', '--data-dir', plugin_home, 'song', 'list', '--json']))
@@ -251,7 +251,7 @@ async def check(folder, port):
     tools = {}
     wakeups = []
     service = host(tools)
-    bot = load(folder, wakeups=wakeups)(service, {'data_dir': str(home), 'wait_ms': 5000})
+    bot = load(folder, wakeups=wakeups, data_dir=home)(service, {'wait_ms': 5000})
     assert [r.route for r in service.routes] == [
         f'/{PLUGIN_NAME}/rpc', f'/{PLUGIN_NAME}/analyze'], service.routes
     session_ref = SimpleNamespace(runtime='astrbot', session_id='sess-42')
@@ -336,7 +336,7 @@ async def check(folder, port):
     # A brand new plugin instance (cold memory) can still fetch and send the cached file.
     fresh_tools = {}
     fresh_service = host(fresh_tools)
-    fresh = load(folder)(fresh_service, {'data_dir': str(home), 'wait_ms': 5000})
+    fresh = load(folder, data_dir=home)(fresh_service, {'wait_ms': 5000})
     sent_file = await fresh_tools['svs'].call(ctx, command=f'audio {job_id} --mode=file')
     assert '已以音频文件形式发送' in sent_file and job_id in sent_file, sent_file
     assert fresh_service.send_message.await_count == 1
@@ -364,7 +364,7 @@ async def check(folder, port):
     # Files outside <data_dir>/media are refused even if the router reports them.
     outside = folder / 'outside.wav'
     outside.write_bytes(b'RIFF0000WAVE')
-    guarded = load(folder)(host({}), {'data_dir': str(home), 'wait_ms': 5000})
+    guarded = load(folder, data_dir=home)(host({}), {'wait_ms': 5000})
     guarded.run = AsyncMock(return_value={'output': json.dumps({'status': 'ready', 'jobId': 'j_evil_12345678', 'file': str(outside)})})
     await fails(guarded.invoke('svs', {'command': 'audio j_evil_12345678 --mode file'}, ctx.context), '无效的音频路径')
     await guarded.terminate()
@@ -388,7 +388,7 @@ async def check(folder, port):
     # The 4.29 import fallback waits inline and still lets the model deliver via `svs audio`.
     old_tools = {}
     old_service = host(old_tools)
-    old = load(folder, legacy=True)(old_service, {'data_dir': str(home), 'wait_ms': 5000})
+    old = load(folder, legacy=True, data_dir=home)(old_service, {'wait_ms': 5000})
     assert [r.route for r in old_service.routes] == [
         f'/{PLUGIN_NAME}/rpc', f'/{PLUGIN_NAME}/analyze'], old_service.routes
     assert set(old_tools) == {'svs', 'svs_sing'}
@@ -400,13 +400,15 @@ async def check(folder, port):
     assert old_service.send_message.await_count == 1
     await old.terminate()
     default_tools = {}
-    default = load(folder)(host(default_tools), {'wait_ms': 5000})
-    assert default.home == (folder / 'plugin_data' / PLUGIN_NAME / 'svs').resolve()
+    rogue_home = folder / 'custom data dir'
+    default = load(folder)(host(default_tools), {'data_dir': str(rogue_home), 'wait_ms': 5000})
+    assert default.home == (folder / 'plugin_data' / PLUGIN_NAME).resolve()
+    assert not rogue_home.exists(), 'data_dir config must be ignored'
     await default.terminate()
 
     # allow_writes unlocks the library's write verbs through svs.
     write_tools = {}
-    writer = load(folder)(host(write_tools), {'data_dir': str(home), 'allow_writes': True, 'wait_ms': 5000})
+    writer = load(folder, data_dir=home)(host(write_tools), {'allow_writes': True, 'wait_ms': 5000})
     assert set(write_tools) == {'svs', 'svs_melody', 'svs_sing', 'svs_canvas'}, write_tools
     # Legacy edit / compose / lyrics update on the model svs tool redirect to the canvas.
     await fails(write_tools['svs'].call(ctx, command=f'edit {song} --name high --json',
@@ -479,7 +481,7 @@ async def check(folder, port):
     # ---- Web API bridge used by the library page -------------------------
     web_tools = {}
     web_service = host(web_tools)
-    web = load(folder)(web_service, {'data_dir': str(home), 'wait_ms': 5000})
+    web = load(folder, data_dir=home)(web_service, {'wait_ms': 5000})
     proxy = web.web_rpc.__globals__['web_request']
     try:
         caps = await rpc(web, 'capabilities')
@@ -576,7 +578,7 @@ async def check(folder, port):
         # allow_writes is the documented fallback when the host cannot report a
         # username (4.29 Quart compatibility).
         flag_tools = {}
-        flag = load(folder)(host(flag_tools), {'data_dir': str(home), 'allow_writes': True, 'wait_ms': 5000})
+        flag = load(folder, data_dir=home)(host(flag_tools), {'allow_writes': True, 'wait_ms': 5000})
         flag_proxy = flag.web_rpc.__globals__['web_request']
         flag_proxy.username = None
         flag_proxy.json_payload = {'op': 'songs'}
@@ -594,7 +596,7 @@ async def check(folder, port):
     # A score file sent with a message is analyzed once and offered to the
     # model as a handle plus the candidate list; the model never sees bytes.
     hint_tools = {}
-    hint = load(folder)(host(hint_tools), {'data_dir': str(home), 'allow_writes': True, 'wait_ms': 5000})
+    hint = load(folder, data_dir=home)(host(hint_tools), {'allow_writes': True, 'wait_ms': 5000})
     try:
         req = SimpleNamespace(extra_user_content_parts=[])
         event = SimpleNamespace(message_obj=SimpleNamespace(
@@ -639,7 +641,7 @@ async def check(folder, port):
         await hint.terminate()
 
     # Read-only installs say so instead of offering to learn.
-    reader = load(folder)(host({}), {'data_dir': str(home), 'wait_ms': 5000})
+    reader = load(folder, data_dir=home)(host({}), {'wait_ms': 5000})
     try:
         read_req = SimpleNamespace(extra_user_content_parts=[])
         await reader.score_upload(SimpleNamespace(message_obj=SimpleNamespace(
@@ -671,7 +673,7 @@ async def main():
         assert 'logo: https://' in meta and 'logo.png' in names, meta
         assert 'views:' in meta and 'name: library' in meta, meta
         schema = json.loads(archive.read('_conf_schema.json'))
-        assert set(schema) == {'node_path', 'data_dir', 'wait_ms', 'allow_writes'}, schema
+        assert set(schema) == {'node_path', 'wait_ms', 'allow_writes'}, schema
         allowed = {'string', 'text', 'int', 'float', 'bool', 'list', 'file', 'object', 'template_list', 'dict'}
         assert all(item['type'] in allowed and item.get('description') for item in schema.values()), schema
         catalog = json.loads(archive.read('catalog.json'))

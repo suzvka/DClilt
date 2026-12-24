@@ -76,7 +76,7 @@ python DClilt/tools/install-astrbot.py
    - 重载成功的日志标志：AstrBot 日志出现 `SVS ready: ... tools, data ..., writes ...` 一行
      （Docker 可用 `docker logs <容器> --tail 200` 查看）。
 2. **验证曲库**（期望输出 `{"songs":[],"total":0}`）：
-   - `<data-dir>` 优先取插件配置的 `data_dir`；未配置时默认为 `<root>/data/plugin_data/astrbot_plugin_dclilt/svs`。
+   - `<data-dir>` 固定为 `<root>/data/plugin_data/astrbot_plugin_dclilt`（即 `StarTools.get_data_dir` 目录），插件不提供自定义路径配置。
    - 在 AstrBot 运行环境里执行（容器内把路径换成容器内路径）：
 
    ```sh
