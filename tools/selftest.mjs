@@ -2330,11 +2330,26 @@ try {
       assert.equal(library.getSong(savedSongId).notes.length, 22)
       assert.equal(library.readLibrary().songs.length, beforeCount + 1)
 
-      // Loading a library song into canvas never touches the original song.
+      // Loading a library song into canvas never touches the original song until explicit overwrite save.
+      const beforeLoad = library.getSong(savedSongId)
       const loaded = await byName.svs_canvas.execute({ action: 'load', songId: savedSongId, range: 'p1' }, s2)
       assert.match(loaded.view, /云 - 开/)
+      assert.match(loaded.view, /拍\d+起·末音尾[\d.]+/)
+      assert.match(loaded.hint, new RegExp(`songId: "${savedSongId}"`))
       await byName.svs_canvas.execute({ action: 'edit', ops: [{ kind: 'transpose', range: 'p1', semitones: 2 }] }, s2)
       assert.equal(library.getSong(savedSongId).notes[0].midi, 60, 'original library song untouched')
+
+      // save with explicit songId overwrites that library song in place (same id, count unchanged).
+      await assert.rejects(() => byName.svs_canvas.execute({ action: 'save', songId: 'sq_does_not_exist_zzz' }, s2), /no song is/)
+      const countBeforeOverwrite = library.readLibrary().songs.length
+      const overwritten = await byName.svs_canvas.execute({ action: 'save', songId: savedSongId }, s2)
+      assert.equal(overwritten.savedSongId, savedSongId)
+      assert.equal(library.readLibrary().songs.length, countBeforeOverwrite, 'overwrite must not add a new song')
+      assert.equal(library.getSong(savedSongId).notes[0].midi, beforeLoad.notes[0].midi + 2, 'overwrite updates original song pitches')
+      assert.equal(library.getSong(savedSongId).intro, beforeLoad.intro, 'overwrite keeps original intro')
+      // Subsequent plain save from that canvas updates the same overwritten song.
+      const resave = await byName.svs_canvas.execute({ action: 'save' }, s2)
+      assert.equal(resave.savedSongId, savedSongId)
     } finally {
       globalThis.fetch = originalFetch
       library.writeConfig({ providers: prev.providers, synthProvider: prev.synthProvider })

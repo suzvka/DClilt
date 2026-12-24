@@ -502,7 +502,9 @@ export function renderCanvasView(state, { range, detail = false, maxLines } = {}
       gapText = gapBeats > 0.001 ? ` · 后静音 ${round2(gapBeats * 60 / bpm)}s` : ' · 后紧接'
     }
     const lineBreathe = breathe.filter((n) => n > line.first && n <= line.last + 1)
-    const meta = `${lineNo}${tag} 音${line.first + 1}–${line.last + 1} · ${slots}字/${count}音${gapText}${lineBreathe.length ? ` · 气口 ${lineBreathe.join(',')}` : ''}`
+    const firstStart = round2(state.notes[line.first].start)
+    const lastEnd = round2(state.notes[line.last].start + state.notes[line.last].dur)
+    const meta = `${lineNo}${tag} 拍${firstStart}起·末音尾${lastEnd} · 音${line.first + 1}–${line.last + 1} · ${slots}字/${count}音${gapText}${lineBreathe.length ? ` · 气口 ${lineBreathe.join(',')}` : ''}`
     rows.push(meta)
     if (detail) {
       rowNotes.forEach((note, i) => {
@@ -567,11 +569,11 @@ function identicalMelodyHint(state, lines) {
 
 /**
  * Convert a canvas into a library song record (not yet stored; pass to `putSong`).
- * Keeps `savedSongId` across saves of the same canvas so re-saving updates it;
- * a canvas never saved before gets a fresh library id so identical content in
- * two sessions cannot overwrite each other.
+ * `base` is an existing library record to overwrite (explicit save target or
+ * this canvas's previously saved song); its id, intro, createdAt and variants
+ * are kept so overwriting never destroys unrelated song metadata.
  */
-export function canvasToSongRecord(state) {
+export function canvasToSongRecord(state, base = null) {
   const ppq = DOC_TICKS_PER_BEAT
   const docNotes = state.notes.map((note, index) => ({
     id: `n${index + 1}`,
@@ -585,11 +587,11 @@ export function canvasToSongRecord(state) {
   }))
   const scoreDoc = { version: 1, name: state.title, tempo: state.bpm, ticksPerBeat: ppq, notes: docNotes }
   const now = new Date().toISOString()
-  const id = state.savedSongId || freshSongId()
+  const id = base?.id || state.savedSongId || freshSongId()
   return hydrateSong({
     id,
     title: state.title,
-    intro: '由 DClilt 画布创作保存',
+    intro: base?.intro || '由 DClilt 画布创作保存',
     language: state.language || 'zh',
     source: { format: 'canvas', name: state.title, bytes: 0, importer: 'dclilt-canvas' },
     candidate: { id: 'canvas', label: 'canvas' },
@@ -599,11 +601,11 @@ export function canvasToSongRecord(state) {
     breaks: [...state.breaks],
     annotations: [],
     segmentation: { mode: 'composed', gapBeats: 1.5, at: now },
-    ingest: { pipelineVersion: 2, phraseGapBeats: 1.5, createdAt: now },
-    createdAt: now,
+    ingest: { pipelineVersion: 2, phraseGapBeats: 1.5, createdAt: base?.createdAt || now },
+    createdAt: base?.createdAt || now,
     updatedAt: now,
     manual: { lines: true, lyrics: true },
     diagnostics: [],
-    variants: [],
+    variants: Array.isArray(base?.variants) ? base.variants : [],
   })
 }

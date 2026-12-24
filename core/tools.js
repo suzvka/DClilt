@@ -523,17 +523,19 @@ function canvasTool({ service }) {
     name: 'svs_canvas',
     description: `当前会话乐谱画布工作台：创作与一切修改都在画布上进行，不污染曲库、不产生 variantId。
 【action 取值】
-- show：查看画布紧凑对齐视图（每行 "音" 行音名与 "词" 行汉字/"-" 一一对齐）。可选 range（如 "p1..p4"）；加 detail: true 看逐音位置/音高 MIDI/行内拍位/时值/已缓存拼音（detail 一次最多 4 行，需指定小 range）。
+- show：查看画布紧凑对齐视图（每行 "音" 行音名与 "词" 行汉字/"-" 一一对齐；行头 "拍X起·末音尾Y" 是拍数坐标，4/4 下除以 4 即小节位置）。可选 range（如 "p1..p4"）；加 detail: true 看逐音位置/音高 MIDI/行内拍位/时值/已缓存拼音（detail 一次最多 4 行，需指定小 range）。
 - load：把曲库已有曲目复制进画布以便修改（会替换画布当前内容，可 undo）。必传 songId，可选 range（只载入库曲的部分行）、title。原曲库曲目完全不动。
+【小节规划与排谱】小节网格由你在画布排布落实，不是生成器入参：按乐段句数与字数写 lines 逼近目标乐句长度，生成后看视图拍位坐标，用整行/整段 shift 平移对齐小节线或拉开段间留白，用 setNotes 调整拍长与 R 休止（R 只在画布 setNotes 用，别写进 svs_melody 的 lines）。避免只移半行去和相邻行重叠（音符按 start 排序交错后行界会乱）；句内切分可对部分音符做 shift（先用 detail: true 看行内拍）。
 - edit：在画布上应用 ops（数组，按顺序执行）和/或改 bpm（30–300 速度标记）或 title。常用 op（range 为 1-based 行范围如 "p2"、"p1..p3"）：
   · patchNotes：{ "kind": "patchNotes", "range": "p2", "changes": "4:F4 9:G4" } —— 只改该行第 4、9 个音的音高（位置为选中范围内 1-based 序号），时值、歌词、拖音全不动。
   · setText：{ "kind": "setText", "range": "p2", "text": "就让黄昏慢慢落下来" } —— 只写新汉字（不带 "-"），字数须等于该行非 "-" 的汉字位数，系统自动把拖音续音符填 "-"，拖音位置不漂移。
   · transpose：{ "kind": "transpose", "range": "p5..p8", "semitones": -2 } —— 整段移调。
+  · shift：{ "kind": "shift", "range": "p3..p8", "beats": 4 } —— 把选中行整体后移（正数）或前移（负数）指定拍数，用于对齐小节线、插入段间留白/间奏。
   · drop：{ "kind": "drop", "range": "p4" } —— 删行。
-  · setNotes：{ "kind": "setNotes", "range": "p2", "notes": "C4:1 D4:0.5 R:0.5 E4:1" } —— 整行重排音高/拍数/R 休止（需要改节奏时才用）。
+  · setNotes：{ "kind": "setNotes", "range": "p2", "notes": "C4:1 D4:0.5 R:0.5 E4:1" } —— 重排拍数/R 休止与音高（改节奏疏密、拉长尾音收小节、插句内休止时用）。
 - undo：回退到上一次写操作前的状态（自动保留最近 5 份快照，无需手动建快照）。
 - clear：清空画布开始下一首（清空前状态也会存快照，可 undo 找回）。
-- save：把当前画布正式保存进曲库，返回 savedSongId；之后可像普通曲目一样 svs_sing({ songId })。
+- save：保存进曲库并返回 savedSongId。不传 songId：新建（或更新本画布上次保存的那首）；传 songId：覆盖保存到该已存在曲目（例如 load 进来的原曲 id，会更新它的音符/行界/BPM/标题，保留原曲 id），覆盖前请先征得用户同意。之后可 svs_sing({ songId }) 唱曲库版。
 写操作后回执自动附带改动区域的 L1 视图，无需再发一次 show。唱画布用 svs_sing({ canvas: true, ... })。`,
     parameters: {
       type: 'object', additionalProperties: false, required: ['action'],
@@ -541,7 +543,7 @@ function canvasTool({ service }) {
         action: { type: 'string', enum: ['show', 'load', 'edit', 'undo', 'clear', 'save'], description: '画布动作。' },
         range: { type: 'string', description: '行范围，如 "p2"、"p1..p4" 或 "all"（用于 show / load 部分行 / detail 限制范围）。' },
         detail: { type: 'boolean', description: '仅 show 用：true 输出精确逐音参数（一次最多 4 行）。' },
-        songId: { type: 'string', description: '仅 load 用：要载入曲库的歌曲 id 或歌名。' },
+        songId: { type: 'string', description: 'load 必传（要载入的曲库歌曲 id 或歌名）；save 可选（显式指定要覆盖保存的已存在曲目 id，省略则新建或更新本画布已存曲目）。' },
         title: { type: 'string', description: '可选：load 指定画布标题，edit 修改画布标题，clear 指定新标题。' },
         bpm: { type: 'number', description: '仅 edit 用：修改画布速度标记 BPM（30–300，不改变音符拍数位置）。' },
         ops: { type: 'array', items: { type: 'object' }, description: '仅 edit 用：操作数组，如 [{"kind":"patchNotes","range":"p2","changes":"4:F4"}]。' },
@@ -597,7 +599,7 @@ function canvasTool({ service }) {
         return {
           action, title: state.title, lines: view.totalLines, notes: view.totalNotes, durationSec: view.durationSec,
           view: view.text, range: `p${loadedFrom}..p${loadedTo}`,
-          hint: `已把曲库《${song.title}》第 ${loadedFrom}-${loadedTo} 行复制进画布（原曲未改动）。现在可在画布上 edit；用 svs_sing({ canvas: true }) 试唱，满意后 svs_canvas({ action: "save" }) 另存为新曲。`,
+          hint: `已把曲库《${song.title}》（${song.id}）第 ${loadedFrom}-${loadedTo} 行复制进画布（原曲未改动）。可 edit 后用 svs_sing({ canvas: true }) 试唱；save 不传 songId 会另存为新曲，save 传 songId: "${song.id}" 则覆盖更新原曲（覆盖前先问用户）。`,
         }
       }
 
@@ -645,7 +647,15 @@ function canvasTool({ service }) {
       if (action === 'save') {
         const state = requireCanvas(session)
         if (state.notes.length === 0) throw new Error('画布为空，没有可保存的音符。')
-        const record = canvasToSongRecord(state)
+        const explicitTarget = optionalText(args.songId)
+        let base = null
+        if (explicitTarget !== undefined) {
+          base = store.requireSong(explicitTarget)
+        } else if (state.savedSongId) {
+          try { base = store.requireSong(state.savedSongId) } catch { base = null }
+        }
+        const overwritten = base !== null && explicitTarget !== undefined
+        const record = canvasToSongRecord(state, base)
         store.putSong(record)
         state.savedSongId = record.id
         writeCanvas(state)
@@ -653,7 +663,9 @@ function canvasTool({ service }) {
         return {
           action, title: state.title, lines: view.totalLines, notes: view.totalNotes, durationSec: view.durationSec,
           view: view.text, savedSongId: record.id,
-          hint: `已正式保存到曲库（songId: ${record.id}）。以后可直接 svs_sing({ songId: "${record.id}", ... }) 唱它；画布仍可继续改。`,
+          hint: overwritten
+            ? `已覆盖保存到曲库原曲《${record.title}》（songId: ${record.id}，id 不变，原曲旧内容已替换）。直接 svs_sing({ songId: "${record.id}" }) 唱新版；画布仍在，可继续改。`
+            : `已正式保存到曲库（songId: ${record.id}）。以后可直接 svs_sing({ songId: "${record.id}", ... }) 唱它；画布仍可继续改。`,
         }
       }
 
