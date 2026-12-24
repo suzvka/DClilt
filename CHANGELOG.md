@@ -3,11 +3,8 @@
 ### 变更
 
 - 作曲工具优化。
-- 作曲 skill 优化：补充默认篇幅（未指定时写 8–16 行、45–75 秒小歌）与 seed 复现建议。
-- 画布编辑回显本次改动的所有行；精简 melody/show/edit 重复提示文本；svs 命令串容忍多余的 "svs" 前缀。
-- svs_melody 描述补充「请确保已加载作曲 skill」与 intent 字段限制提示。
-- svs 工具描述补充 song rename/intro/delete 等常用语法，减少不必要的 svs help 调用。
-- 画布读写拆分为独立工具 `canvas_read` / `canvas_edit`：画布源文本每行一句（`@起拍 [标签] | 音: 音高:时值 含显式 R 休止 | 词: token`），编辑以 `old_string/new_string` 精确替换（支持批量 `edits` 与 `replace_all`）替代原 `patchNotes/setNotes/setText` 等专用编辑 op 及 L1/L2 双视图；保留区间 `transpose/shift` 数值变换与 `bpm/title`；`svs_canvas` 收敛为 `load/save/clear/undo` 生命周期。改一行不再顺移其它行，行间重叠直接报错不落盘。
+- 画布工具优化。
+- 作曲 skill 优化。
 
 ### 修复
 
