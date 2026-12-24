@@ -73,7 +73,7 @@ function cliTool({ service, jobs, mediaUrl }) {
 【唱曲库里的歌（不改词不改音）】先 "song brief <id 或歌名>" 拿每行歌词/音符数/静音、range 与每行音节数、可换气音符号，再直接调 svs_sing。
 【获取音频】合成完成唤醒后或用户索要音频时，用 "audio <jobId>"（可选 --mode voice 发语音或 --mode file 发文件）找回或发送已合成音频。
 【创作与一切修改】请走画布环境：写新旋律用 svs_melody（直接写画布、不入库），查看/微调画布用 svs_canvas，修改已有曲目先用 svs_canvas 的 load 把曲目载入画布再改。本工具的 edit / compose / lyrics update 已收敛到画布，调用会被拒绝并指引画布用法。
-【曲库管理】song list/rename/intro/delete、annotations 标注管理、import analyze/learn 学新歌入库；查合成配额用 "usage"。
+【曲库管理】song list、song rename <id> <新名>、song intro <id> "<简介>"（省略=清空）、song delete <id> --yes、annotations 标注管理、import analyze/learn 学新歌入库；查合成配额用 "usage"；其它语法用 "help" 查全文。
 【技能库】guide list 列出内置与用户技能；guide <name> 读正文（如 guide compose 读段落创作与画布指南）。
 【输出】默认文本足够；--json 仅在需要精确解析结构时用。`,
     parameters: {

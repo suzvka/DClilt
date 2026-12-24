@@ -2208,7 +2208,7 @@ try {
       globalThis.fetch = originalFetch
     }
   })
-  await check('melody seed defaults to random non-zero; canvas view shows only a vague identical-bars hint', async () => {
+  await check('melody seed defaults to random non-zero; repetition hint fires only for 3+ identical lines', async () => {
     const { prepareMelodyInput } = await import('../core/melody.js')
     const omitted = prepareMelodyInput({ title: 'T', lines: ['晚风'] }).request.seed
     assert.ok(Number.isInteger(omitted) && omitted >= 1 && omitted <= 0xffffffff, `expected random non-zero seed, got ${omitted}`)
@@ -2225,10 +2225,12 @@ try {
       breaks: [4, 8, 12], tags: ['主歌', '主歌', '主歌', '主歌'], snapshots: [],
     }
     const before = canvasMod.renderCanvasView(state, {}).text
-    assert.match(before, /提示：当前乐谱完全一致的小节可能过多/)
-    assert.doesNotMatch(before, /旋律提示|第 1–3 行|patchNotes/)
+    assert.match(before, /旋律提示：第 1–3 行旋律（音高与节奏）完全相同/)
+    assert.match(before, /patchNotes/)
+    // Editing one of the three lines leaves only a 2-line motif: no hint afterwards.
     canvasMod.applyCanvasEdits(service, state, { ops: [{ kind: 'patchNotes', range: 'p2', changes: '4:G4' }] })
-    assert.match(canvasMod.renderCanvasView(state, {}).text, /提示：当前乐谱完全一致的小节可能过多/)
+    const after = canvasMod.renderCanvasView(state, {}).text
+    assert.doesNotMatch(after, /旋律提示|完全一致的小节/, '2-line repetition is a deliberate motif and stays unflagged')
   })
   await check('melody tempo: an explicit intent.tempo wins over the service score tempo', async () => {
     const { buildMelodySong } = await import('../core/melody.js')
@@ -2244,6 +2246,48 @@ try {
       title: 'T', request: { lines: ['晚风'] }, result: { score: { ...score, tempo: 0 }, seed: 1 },
     })
     assert.equal(missing.record.score.tempo, 90, 'invalid score tempo falls back to 90')
+  })
+  await check('clear -> melody adopts the new section tempo on the empty canvas', async () => {
+    const canvasMod = await import('../core/canvas.js')
+    const sessionId = 'canvas-clear-tempo'
+    const sClear = { signal: new AbortController().signal, agent: { id: sessionId } }
+    const prev = library.readConfig()
+    const originalFetch = globalThis.fetch
+    try {
+      await byName.svs_canvas.execute({ action: 'clear', title: '新歌' }, sClear)
+      assert.equal(canvasMod.readCanvas(sessionId).bpm, 90, 'clear leaves the default 90 BPM empty canvas')
+      library.writeConfig({ providers: [{ ...prev.providers[0], baseUrl: 'https://melody.example.test/', token: 'melody-token', singer: '' }] })
+      globalThis.fetch = async () => Response.json({
+        type: 'result',
+        melody: {
+          score: {
+            ppq: 480, meter: '4/4', tempo: 90, key: 'Am', sentences: ['站台的风有点凉'],
+            notes: [
+              { pitch: 60, startTick: 0, durationTicks: 480, bar: 0, beat: 0, sentenceIndex: 0, syllableIndex: 0 },
+              { pitch: 62, startTick: 480, durationTicks: 480, bar: 0, beat: 1, sentenceIndex: 0, syllableIndex: 1 },
+            ],
+          },
+          seed: 7,
+          meta: { key: 'Am', tempo: 90, mood: 'negative', sections: [{ lineFrom: 0, lineTo: 0, type: 'Verse' }] },
+          warnings: [],
+        },
+      })
+      const created = await byName.svs_melody.execute({
+        title: '新歌', lines: ['站台的风有点凉'],
+        intent: { key: 'Am', tempo: 76, section: 'verse' }, seed: 7,
+      }, sClear)
+      assert.equal(created.bpm, 76, 'intent.tempo must survive the empty canvas left by clear')
+      assert.match(created.view, /· 76 BPM ·/)
+      // A later section keeps the song tempo even when its intent asks for another BPM.
+      const appended = await byName.svs_melody.execute({
+        title: '新歌', lines: ['晚风轻轻吹'],
+        intent: { key: 'Am', tempo: 100, section: 'chorus' }, seed: 8,
+      }, sClear)
+      assert.equal(appended.bpm, 76, 'appending to a non-empty canvas keeps the established song tempo')
+    } finally {
+      globalThis.fetch = originalFetch
+      library.writeConfig({ providers: prev.providers, synthProvider: prev.synthProvider })
+    }
   })
 
   await check('canvas workflow: melody to canvas, session isolation, patchNotes/setText, undo, pinyin cache and save', async () => {
@@ -2304,8 +2348,8 @@ try {
       const appended = await byName.svs_melody.execute({ title: 'Melody Canvas Song', lines: ['云开风初起', '山水一程歌'], seed: 8 }, s1)
       assert.equal(appended.writtenRange, 'p3..p4')
       assert.equal(appended.lines, 4)
-      assert.match(appended.view, /提示：当前乐谱完全一致的小节可能过多/)
-      assert.doesNotMatch(appended.view, /旋律提示/, 'view must not pin exact identical-line groups')
+      // Lines 1/3 and 2/4 are identical pairs (a motif): no repetition hint.
+      assert.doesNotMatch(appended.view, /旋律提示|完全一致的小节/)
 
       // Another session sees an empty canvas.
       const otherShow = await byName.svs_canvas.execute({ action: 'show' }, s2)

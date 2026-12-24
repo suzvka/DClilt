@@ -32,8 +32,6 @@ export const DEFAULT_SESSION = 'default'
 const MAX_SESSION_LEN = 200
 const MAX_SNAPSHOTS = 5
 const MAX_TITLE = 120
-/** Vague reminder appended to canvas views; no exact line-by-line comparison. */
-const IDENTICAL_BARS_HINT = '提示：当前乐谱完全一致的小节可能过多。'
 
 /** Section intent code -> short Chinese label shown on canvas lines. */
 export const SECTION_LABELS = {
@@ -250,7 +248,13 @@ export function placeMelodyOnCanvas(state, { session, title, record, section, ra
     state = createCanvas({ session, title, bpm: record.score.tempo, language: record.language || 'zh' })
   } else {
     pushSnapshot(state, range === undefined ? `生成追加「${title}」` : `生成替换 ${range}`)
-    if (state.notes.length === 0 && title) state.title = title
+    // An empty canvas left by clear still carries the default 90 BPM; adopt the
+    // first section's tempo with its title so intent.tempo survives clear -> melody.
+    if (state.notes.length === 0) {
+      if (title) state.title = title
+      const partTempo = Number(record?.score?.tempo)
+      if (Number.isFinite(partTempo) && partTempo > 0) state.bpm = Math.round(partTempo)
+    }
   }
 
   const baseBeatsPerBar = state.meter?.[0] ?? 4
@@ -541,7 +545,8 @@ export function renderCanvasView(state, { range, detail = false, maxLines, onlyL
       : `（其余 ${omitted} 行省略；用 range "p${lastShown + 1}..p${sel.to}" 分段查看）`)
   }
   tail.push(globalBreathe)
-  tail.push(IDENTICAL_BARS_HINT)
+  const melodyHint = identicalMelodyHint(state, lines)
+  if (melodyHint !== '') tail.push(melodyHint)
   return {
     text: [head, ...rows, ...tail].join('\n'),
     totalLines: lines.length,
@@ -551,6 +556,42 @@ export function renderCanvasView(state, { range, detail = false, maxLines, onlyL
     shownTo: selectedLineNumbers[selectedLineNumbers.length - 1],
     breathe,
   }
+}
+
+/**
+ * Deterministic repetition signal: groups of >= 3 lines whose pitch AND
+ * duration sequences match exactly. Two-line repetition can be a deliberate
+ * motif, so it stays unflagged, and nothing is emitted when no such group
+ * exists (a warning shown on every view just gets ignored).
+ */
+function identicalMelodyHint(state, lines) {
+  const groups = new Map()
+  lines.forEach((line, index) => {
+    let sig = ''
+    for (let i = line.first; i <= line.last; i++) {
+      const note = state.notes[i]
+      sig += `${note.midi}:${round3(note.dur)},`
+    }
+    if (!groups.has(sig)) groups.set(sig, [])
+    groups.get(sig).push(index + 1)
+  })
+  const repeated = [...groups.values()].filter((nums) => nums.length >= 3)
+  if (repeated.length === 0) return ''
+  const spans = repeated.map((nums) => {
+    const parts = []
+    let start = nums[0]
+    let prev = nums[0]
+    for (let i = 1; i <= nums.length; i++) {
+      const n = nums[i]
+      if (n === prev + 1) { prev = n; continue }
+      parts.push(start === prev ? `${start}` : `${start}–${prev}`)
+      if (n === undefined) break
+      start = n
+      prev = n
+    }
+    return `第 ${parts.join('、')} 行`
+  }).join('；')
+  return `旋律提示：${spans}旋律（音高与节奏）完全相同。如觉单调，用 svs_canvas({ action: "edit", ops: [{ kind: "patchNotes", range: "p2", changes: "4:F4" }] }) 错开其中几行音高（changes 为行内 1-based 音序号:音高；只改音高，时值/歌词/拼音缓存不动）。`
 }
 
 /**
