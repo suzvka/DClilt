@@ -637,6 +637,56 @@ async def check(folder, port):
         follow_req = SimpleNamespace(prompt=follow_event.message_str, extra_user_content_parts=[])
         await hint.score_upload(follow_event, follow_req)
         assert follow_req.extra_user_content_parts == [], follow_req.extra_user_content_parts
+
+        # NapCat private files can carry a malformed url (http://undefined:undefined...)
+        # even though the bytes are still reachable through OneBot get_file(file_id).
+        bad_url = 'http://undefined:undefinedundefined&isthumb=0'
+        calls = []
+
+        def event_with_file(seg, file_id, call_action, msg_id):
+            obj = SimpleNamespace(
+                message_id=msg_id, message_str='', message=[seg],
+                raw_message={'message': [{'type': 'file', 'data': {
+                    'file': seg.name, 'file_id': file_id, 'url': seg.url}}]})
+            ev = SimpleNamespace(
+                message_str='', extras={}, message_obj=obj,
+                bot=SimpleNamespace(call_action=call_action))
+            ev.get_extra = lambda key: ev.extras.get(key)
+            ev.set_extra = lambda key, value: ev.extras.__setitem__(key, value)
+            return ev
+
+        async def ok_action(**kwargs):
+            calls.append(kwargs)
+            return {'file': str(midi)}
+
+        seg = File(name='song.mid', url=bad_url)
+        nap_event = event_with_file(seg, 'fid-1', ok_action, 'msg-napcat')
+        await hint.score_upload_message(nap_event)
+        assert calls == [{'action': 'get_file', 'file_id': 'fid-1'}], calls
+        assert Path(seg.file_).is_file() and seg.file_ == str(midi), seg.file_
+        assert 'import learn' in nap_event.message_str and handle in nap_event.message_str
+
+        # Remote NapCat (returned path not on this host) falls back to base64.
+        async def remote_action(**kwargs):
+            return {'file': str(home / 'missing-remote.mid'),
+                    'base64': base64.b64encode(midi.read_bytes()).decode()}
+
+        remote_seg = File(name='remote.mid', url=bad_url)
+        remote_event = event_with_file(remote_seg, 'fid-2', remote_action, 'msg-remote')
+        await hint.score_upload_message(remote_event)
+        assert 'import learn' in remote_event.message_str
+        Path(remote_seg.file_).unlink(missing_ok=True)
+
+        # Unrecoverable broken URLs are cleared so AstrBot's pre-download no-op
+        # instead of throwing InvalidURL for the whole agent request.
+        async def failing_action(**kwargs):
+            raise RuntimeError('file expired')
+
+        lost_seg = File(name='lost.mid', url=bad_url)
+        lost_event = event_with_file(lost_seg, 'fid-3', failing_action, 'msg-lost')
+        await hint.score_upload_message(lost_event)
+        assert lost_seg.url == '', lost_seg.url
+        assert '读不到文件内容' in lost_event.message_str, lost_event.message_str
     finally:
         await hint.terminate()
 

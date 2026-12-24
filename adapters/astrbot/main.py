@@ -1,9 +1,12 @@
 import asyncio
+import base64
 import inspect
 import json
 import re
 import shlex
 import subprocess
+import tempfile
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -206,6 +209,37 @@ def _fetch_capped(url):
     if len(data) > SCORE_LIMIT:
         raise ValueError(f'文件超过 {SCORE_LIMIT // 1024 // 1024} MB 上限')
     return data
+
+
+def _http_url(value):
+    """A syntactically valid http(s) URL, or '' (NapCat can emit http://undefined:undefined...)."""
+    text = str(value or '')
+    if not text.startswith(('http://', 'https://')):
+        return ''
+    try:
+        parts = urllib.parse.urlsplit(text)
+        parts.port  # raises ValueError on non-numeric or out-of-range ports
+        host = parts.hostname or ''
+    except ValueError:
+        return ''
+    return text if host and host != 'undefined' else ''
+
+
+def _onebot_file_id(message, seg):
+    """The raw OneBot file_id behind an AstrBot File segment, when present."""
+    raw = getattr(message, 'raw_message', None)
+    getter = getattr(raw, 'get', None)
+    items = getter('message') if callable(getter) else getattr(raw, 'message', None)
+    if not isinstance(items, list):
+        return ''
+    files = [item for item in items
+             if isinstance(item, dict) and item.get('type') == 'file']
+    name = str(getattr(seg, 'name', '') or '')
+    for item in files:
+        data = item.get('data') or {}
+        if name and name in (data.get('file'), data.get('file_name')):
+            return str(data.get('file_id') or '')
+    return str((files[0].get('data') or {}).get('file_id') or '') if files else ''
 
 
 def _sung_receipt(data, lines):
@@ -581,43 +615,130 @@ class SingingPlugin(Star):
         for seg in files:
             name = Path(str(getattr(seg, 'name', '') or 'upload.mid')).name or 'upload.mid'
             if not self.writes:
+                if not self._local_score_path(seg) and not _http_url(getattr(seg, 'url', '')):
+                    seg.url = ''
                 blocks.append(f'[SVS] 收到曲谱 {name}，但曲库当前只读（未开启 allow_writes），无法学习新曲。')
                 continue
             try:
                 data = await self._score_bytes(seg)
+                if data is None:
+                    data = await self._recover_score_file(event, seg, name)
             except ValueError as exc:
+                if not self._local_score_path(seg):
+                    seg.url = ''
                 blocks.append(f'[SVS] 收到曲谱 {name}，但{exc}。')
                 continue
             if data is None:
+                # AstrBot pre-downloads every File before the LLM call; leaving a
+                # dead URL on the segment would fail the whole turn.
+                if not self._local_score_path(seg):
+                    seg.url = ''
                 blocks.append(f'[SVS] 收到曲谱 {name}，但读不到文件内容；可以在「SVS 曲库」页面手动上传。')
                 continue
             blocks.append(await self._score_block(name, data))
         return '\n'.join(blocks) if blocks else None
 
+    @staticmethod
+    def _local_score_path(seg):
+        raw = str(getattr(seg, 'file_', None) or '')
+        if raw == '' and not hasattr(seg, 'file_'):
+            raw = str(getattr(seg, 'file', '') or '')
+        if not raw or raw.startswith(('http://', 'https://')):
+            return None
+        try:
+            path = Path(raw)
+            return path if path.is_file() else None
+        except OSError:
+            return None
+
+    @staticmethod
+    def _bind_local_score(seg, path):
+        seg.file_ = path
+        try:
+            seg.file = path  # File.file setter writes file_; keeps duck-typed mocks in sync
+        except Exception:
+            pass
+
+    async def _fetch_score_url(self, url):
+        url = _http_url(url)
+        if not url:
+            return None
+        try:
+            return await asyncio.to_thread(_fetch_capped, url)
+        except ValueError:
+            raise
+        except Exception:
+            return None
+
     async def _score_bytes(self, seg):
         """The bytes of one File segment: a local path, else a URL, else None."""
         getter = getattr(seg, 'get_file', None)
-        if callable(getter):
+        if callable(getter) and (_http_url(getattr(seg, 'url', '')) or self._local_score_path(seg)):
             try:
                 path = await getter()
             except Exception:
                 path = ''
             if path and Path(path).is_file():
-                return _read_capped(Path(path))
-        # File.path is a sync getter that cannot download inside a running loop;
+                try:
+                    return _read_capped(Path(path))
+                except OSError:
+                    return None
+        # File.file is a sync getter that cannot download inside a running loop;
         # read the raw storage field instead when the host has one.
         raw = str(getattr(seg, 'file_', None) or '')
         if raw == '' and not hasattr(seg, 'file_'):
             raw = str(getattr(seg, 'file', '') or '')
         if raw.startswith(('http://', 'https://')):
-            return await asyncio.to_thread(_fetch_capped, raw)
-        if raw != '':
-            path = Path(raw)
+            return await self._fetch_score_url(raw)
+        local = self._local_score_path(seg)
+        if local is not None:
+            try:
+                return _read_capped(local)
+            except OSError:
+                return None
+        return await self._fetch_score_url(getattr(seg, 'url', ''))
+
+    async def _recover_score_file(self, event, seg, name):
+        """Recover via OneBot get_file(file_id) when the File's download URL failed."""
+        file_id = _onebot_file_id(getattr(event, 'message_obj', None), seg)
+        caller = getattr(getattr(event, 'bot', None), 'call_action', None)
+        if not file_id or not callable(caller):
+            return None
+        try:
+            ret = caller(action='get_file', file_id=file_id)
+            if inspect.isawaitable(ret):
+                ret = await ret
+        except Exception:
+            return None
+        if not isinstance(ret, dict):
+            return None
+        local = str(ret.get('file') or '')
+        if local and not local.startswith(('http://', 'https://')):
+            path = Path(local)
             if path.is_file():
-                return _read_capped(path)
-        url = str(getattr(seg, 'url', '') or '')
-        if url.startswith(('http://', 'https://')):
-            return await asyncio.to_thread(_fetch_capped, url)
+                data = _read_capped(path)
+                self._bind_local_score(seg, str(path))
+                return data
+        encoded = ret.get('base64')
+        if encoded:
+            try:
+                data = base64.b64decode(encoded, validate=True)
+            except Exception:
+                data = b''
+            if data and len(data) <= SCORE_LIMIT:
+                path = Path(tempfile.gettempdir()) / f'dclilt-score-{uuid.uuid4().hex}{Path(name).suffix or ".mid"}'
+                try:
+                    path.write_bytes(data)
+                except OSError:
+                    return None
+                self._bind_local_score(seg, str(path))
+                return data
+        url = _http_url(ret.get('url'))
+        if url:
+            data = await self._fetch_score_url(url)
+            if data is not None:
+                seg.url = url
+                return data
         return None
 
     async def _score_block(self, name, data):
