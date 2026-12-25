@@ -512,31 +512,50 @@ async function usageCommand(flags, service) {
   return jsonWanted(flags) ? json(value) : renderUsage(value)
 }
 
+/**
+ * Counts for one manifest summary (scores are not loaded for `song list`).
+ * @param {any} song
+ */
+function manifestCounts(song) {
+  if (Array.isArray(song.lines) && Array.isArray(song.notes)) {
+    return { lines: song.lines.length, notes: song.notes.length }
+  }
+  const notes = Number.isInteger(song.noteCount) ? song.noteCount : 0
+  const breaks = Array.isArray(song.breaks) ? song.breaks.length : 0
+  return { lines: notes === 0 ? 0 : breaks + 1, notes }
+}
+
 /** @param {Map<string, any>} flags */
 function songList(flags) {
   const limit = numberFlag(flags, 'limit', 20)
   const songs = listSongs()
   const shown = songs.slice(0, limit)
-  const rows = shown.map((song) => ({
-    id: song.id,
-    title: song.title,
-    lines: String(song.lines.length),
-    notes: String(song.notes.length),
-    ann: String(annotationCount(song)),
-    intro: song.intro === '' ? '' : truncate(song.intro, 60),
-  }))
+  const rows = shown.map((song) => {
+    const counts = manifestCounts(song)
+    return {
+      id: song.id,
+      title: song.title,
+      lines: String(counts.lines),
+      notes: String(counts.notes),
+      ann: String(annotationCount(song)),
+      intro: song.intro === '' ? '' : truncate(song.intro, 60),
+    }
+  })
   if (jsonWanted(flags)) {
     return json({
-      songs: shown.map((song) => ({
-        id: song.id,
-        title: song.title,
-        intro: song.intro,
-        lines: song.lines.length,
-        notes: song.notes.length,
-        annotations: annotationCount(song),
-        durationSec: song.durationSec,
-        createdAt: song.createdAt,
-      })),
+      songs: shown.map((song) => {
+        const counts = manifestCounts(song)
+        return {
+          id: song.id,
+          title: song.title,
+          intro: song.intro,
+          lines: counts.lines,
+          notes: counts.notes,
+          annotations: annotationCount(song),
+          durationSec: song.durationSec,
+          createdAt: song.createdAt,
+        }
+      }),
       total: songs.length,
     })
   }

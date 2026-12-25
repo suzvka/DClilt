@@ -12,6 +12,7 @@
 import { midiImporter } from './import/midi-importer.js'
 import { createJobs } from './jobs.js'
 import { configure, readConfig } from './library.js'
+import { runStartupMigrations } from './migrations.js'
 import { builtinOperations } from './ops.js'
 import { SvsService } from './service.js'
 import { createDcsynthSynth } from './synth/dcsynth.js'
@@ -50,6 +51,8 @@ export { ERROR_CODES, svsError } from './errors.js'
  */
 export function createSvs({ dataDir, mediaUrl, effect, jobs } = {}) {
   if (dataDir !== undefined) configure({ dataDir })
+  // Convert legacy libraries/canvases once before any tool or route is served.
+  runStartupMigrations()
 
   /** @type {Array<() => void>} */
   const disposers = []

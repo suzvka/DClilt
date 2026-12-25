@@ -152,6 +152,8 @@ if (!usingRealTools) {
   installedShim = true
 }
 
+const vocalNotesOf = (scoreDoc) => scoreDoc.tracks.find((track) => track.kind === 'vocal').notes
+
 let failures = 0
 async function check(label, body) {
   try {
@@ -332,7 +334,7 @@ try {
   await check('fills missing imported lyrics with the default syllable', () => {
     assert.equal(song.notes[0].syllable, '晚')
     assert.equal(song.notes[8].syllable, '呐')
-    assert.equal(song.score.notes[8].lyric, '呐')
+    assert.equal(vocalNotesOf(song.score)[8].lyric, '呐')
   })
   await check('language helpers normalize codes, split by language and pick default lyrics', () => {
     assert.equal(languages.DEFAULT_LANGUAGE, 'zh')
@@ -356,7 +358,7 @@ try {
     assert.equal(en.language, 'en')
     assert.equal(en.notes[0].syllable, '晚')
     assert.equal(en.notes[8].syllable, 'la')
-    assert.equal(en.score.notes[8].lyric, 'la')
+    assert.equal(vocalNotesOf(en.score)[8].lyric, 'la')
     assert.throws(() => score.buildSong({ id: 'sq_bad_lang', title: 'Bad', source, imported, candidateId: 't1c0', language: 'bad code' }), /language/)
   })
 
@@ -1483,26 +1485,34 @@ try {
     assert.equal(library.getSong(song.id).title, 'Test Song')
     assert.equal(library.listSongs().length, 1)
   })
-  await check('stores the score as a ScoreDoc with breaks only', () => {
+  await check('stores the score as an .osr and keeps only metadata and breaks in library.json', () => {
     const raw = JSON.parse(readFileSync(join(tempHome, 'svs', 'library.json'), 'utf8'))
-    assert.equal(raw.version, 7)
+    assert.equal(raw.version, 8)
     const record = raw.songs.find((entry) => entry.id === song.id)
     assert.equal(record.language, 'zh')
     assert.equal(record.notes, undefined)
     assert.equal(record.bpm, undefined)
     assert.equal(record.lines, undefined)
+    assert.equal(record.score, undefined)
+    assert.equal(record.formatVersion, 8)
+    assert.equal(record.scorePath, `scores/${song.id}.osr`)
+    assert.equal(record.noteCount, 12)
     assert.deepEqual(record.breaks, [8])
-    assert.equal(record.score.version, 1)
-    assert.equal(record.score.name, 'Test Song')
-    assert.equal(record.score.tempo, 120)
-    assert.equal(record.score.ticksPerBeat, 1000)
-    assert.equal(record.score.notes.length, 12)
-    assert.equal(record.score.notes[0].id, 'n1')
-    assert.equal(record.score.notes[0].start, 0)
-    assert.equal(record.score.notes[0].length, 1000)
-    assert.equal(record.score.notes[0].lyric, '晚')
-    assert.equal(record.score.notes[0].pinyin, '')
-    assert.equal(record.score.notes[0].groupId, 'n1')
+    const score = JSON.parse(readFileSync(join(tempHome, 'svs', record.scorePath), 'utf8'))
+    assert.equal(score.version, 2)
+    assert.equal(score.name, 'Test Song')
+    assert.equal(score.tempo, 120)
+    assert.equal(score.ticksPerBeat, 1000)
+    assert.equal(score.tracks.length, 1)
+    assert.equal(score.tracks[0].kind, 'vocal')
+    const notes = vocalNotesOf(score)
+    assert.equal(notes.length, 12)
+    assert.equal(notes[0].id, 'n1')
+    assert.equal(notes[0].start, 0)
+    assert.equal(notes[0].length, 1000)
+    assert.equal(notes[0].lyric, '晚')
+    assert.equal(notes[0].pinyin, '')
+    assert.equal(notes[0].groupId, 'n1')
     const stored = library.getSong(song.id)
     assert.equal(stored.bpm, 120)
     assert.deepEqual(stored.notes, song.notes)
@@ -1515,29 +1525,81 @@ try {
     assert.equal(stored.variants.length, 1)
     assert.equal(library.findVariant(stored, 'v1').name, 'low')
   })
-  await check('migrates a version-1 library to 1-based lines', () => {
-    const path = join(tempHome, 'svs', 'library.json')
-    const original = readFileSync(path, 'utf8')
-    const current = library.getSong(song.id)
+  const migrations = await import('../core/migrations.js')
+  const canvasModule = await import('../core/canvas.js')
+  const migrationRoot = join(tempHome, 'svs')
+  const migrationLibraryPath = join(migrationRoot, 'library.json')
+  const originalLibraryText = readFileSync(migrationLibraryPath, 'utf8')
+  const legacyIds = new Set()
+  let legacyCanvasKey = ''
+  const cleanupMigrationArtifacts = () => {
+    writeFileSync(migrationLibraryPath, originalLibraryText, 'utf8')
+    for (const id of legacyIds) rmSync(join(migrationRoot, 'scores', `${id}.osr`), { force: true })
+    legacyIds.clear()
+    if (legacyCanvasKey !== '') {
+      rmSync(join(migrationRoot, 'canvas', `${legacyCanvasKey}.json`), { force: true })
+      rmSync(join(migrationRoot, 'canvas', `${legacyCanvasKey}.osr`), { force: true })
+      legacyCanvasKey = ''
+    }
+    rmSync(join(migrationRoot, 'backups'), { recursive: true, force: true })
+    rmSync(join(migrationRoot, 'quarantine'), { recursive: true, force: true })
+    rmSync(join(migrationRoot, 'migration-report.json'), { force: true })
+  }
+  const legacyRecord = (id, extra = {}) => ({
+    id,
+    title: song.title,
+    intro: '',
+    language: 'zh',
+    source: JSON.parse(JSON.stringify(song.source)),
+    candidate: { id: 't1c0', label: 'Vocal' },
+    meter: [4, 4],
+    annotations: [],
+    variants: [],
+    manual: {},
+    ...extra,
+  })
+  // A version-1 flat ScoreDoc: tick positions, lyric per note.
+  const flatLegacyScore = () => ({
+    version: 1,
+    name: song.title,
+    tempo: 120,
+    ticksPerBeat: 1000,
+    notes: JSON.parse(JSON.stringify(vocalNotesOf(song.score))),
+  })
+
+  await check('startup migration is a cheap no-op for a v8 library with no report', () => {
+    assert.deepEqual(migrations.readMigrationStatus(), { pending: 0 })
+    const result = migrations.runStartupMigrations()
+    assert.equal(result.skipped, true)
+    assert.equal(existsSync(join(migrationRoot, 'migration-report.json')), false)
+  })
+  await check('migrates a version-1 library to 1-based lines and v8 storage', () => {
+    legacyIds.add('sq_lgv1')
     const legacy = {
       version: 1,
-      songs: [{
-        ...current,
-        phrases: current.lines.map((line, index) => ({ ...line, i: index })),
+      songs: [legacyRecord('sq_lgv1', {
+        notes: song.notes,
+        bpm: 120,
+        phrases: song.lines.map((line, index) => ({ ...line, i: index })),
         variants: [{ id: 'v9', name: 'legacy', ops: [{ kind: 'transpose', range: 'p0..p1', semitones: 1 }] }],
-      }],
+      })],
     }
-    delete legacy.songs[0].lines
-    delete legacy.songs[0].breaks
-    delete legacy.songs[0].segmentation
-    delete legacy.songs[0].intro
-    delete legacy.songs[0].createdAt
-    delete legacy.songs[0].updatedAt
-    delete legacy.songs[0].manual
-    delete legacy.songs[0].annotations
     try {
-      writeFileSync(path, JSON.stringify(legacy), 'utf8')
-      const migrated = library.getSong(song.id)
+      writeFileSync(migrationLibraryPath, JSON.stringify(legacy), 'utf8')
+      const result = migrations.runStartupMigrations()
+      assert.equal(result.fromVersion, 1)
+      assert.equal(result.backup, 'backups/library.v1.json')
+      assert.deepEqual(result.migrated.map((entry) => entry.id), ['sq_lgv1'])
+      assert.deepEqual(result.failed, [])
+      assert.equal(readFileSync(join(migrationRoot, 'backups', 'library.v1.json'), 'utf8'), JSON.stringify(legacy))
+      const raw = JSON.parse(readFileSync(migrationLibraryPath, 'utf8'))
+      assert.equal(raw.version, 8)
+      assert.equal(raw.songs.length, 1)
+      assert.equal(raw.songs[0].formatVersion, 8)
+      assert.equal(raw.songs[0].scorePath, 'scores/sq_lgv1.osr')
+      assert.equal(raw.songs[0].score, undefined)
+      assert.equal(raw.songs[0].phrases, undefined)
+      const migrated = library.getSong('sq_lgv1')
       assert.equal(migrated.lines[0].i, 1)
       assert.equal(migrated.lines[1].i, 2)
       assert.equal(migrated.variants[0].ops[0].range, 'p1..p2')
@@ -1546,109 +1608,145 @@ try {
       assert.equal(typeof migrated.createdAt, 'string')
       assert.equal(migrated.segmentation.mode, 'gap')
       assert.equal(migrated.phrases, undefined)
+      const osr = JSON.parse(readFileSync(join(migrationRoot, 'scores', 'sq_lgv1.osr'), 'utf8'))
+      assert.equal(osr.version, 2)
+      assert.equal(osr.tracks.length, 1)
+      assert.equal(vocalNotesOf(osr).length, 12)
     } finally {
-      writeFileSync(path, original, 'utf8')
+      cleanupMigrationArtifacts()
     }
   })
   await check('migrates a version-2 library from phrases to lines', () => {
-    const path = join(tempHome, 'svs', 'library.json')
-    const original = readFileSync(path, 'utf8')
-    const current = library.getSong(song.id)
+    legacyIds.add('sq_lgv2')
     const legacy = {
       version: 2,
-      songs: [{
-        ...current,
-        phrases: current.lines,
-      }],
+      songs: [legacyRecord('sq_lgv2', { notes: song.notes, bpm: 120, phrases: song.lines })],
     }
-    delete legacy.songs[0].lines
-    delete legacy.songs[0].breaks
-    delete legacy.songs[0].segmentation
     try {
-      writeFileSync(path, JSON.stringify(legacy), 'utf8')
-      const migrated = library.getSong(song.id)
+      writeFileSync(migrationLibraryPath, JSON.stringify(legacy), 'utf8')
+      migrations.runStartupMigrations()
+      const migrated = library.getSong('sq_lgv2')
       assert.equal(migrated.lines.length, 2)
       assert.equal(migrated.lines[0].i, 1)
       assert.equal(migrated.phrases, undefined)
       assert.equal(migrated.segmentation.mode, 'gap')
       assert.equal(migrated.segmentation.gapBeats, 1.5)
     } finally {
-      writeFileSync(path, original, 'utf8')
+      cleanupMigrationArtifacts()
     }
   })
-  await check('migrates a version-4 library from beat notes to a ScoreDoc', () => {
-    const path = join(tempHome, 'svs', 'library.json')
-    const original = readFileSync(path, 'utf8')
-    const current = library.getSong(song.id)
-    const legacySong = { ...current, notes: current.notes, bpm: current.bpm }
-    delete legacySong.score
-    delete legacySong.breaks
+  await check('migrates a version-4 library from beat notes to a StudioDoc v2 .osr', () => {
+    legacyIds.add('sq_lgv4')
+    const legacyNotes = song.notes
+    const legacy = {
+      version: 4,
+      songs: [legacyRecord('sq_lgv4', { notes: legacyNotes, bpm: 120, lines: song.lines })],
+    }
     try {
-      writeFileSync(path, JSON.stringify({ version: 4, songs: [legacySong] }), 'utf8')
-      const migrated = library.getSong(song.id)
-      assert.equal(migrated.score.version, 1)
+      writeFileSync(migrationLibraryPath, JSON.stringify(legacy), 'utf8')
+      migrations.runStartupMigrations()
+      const migrated = library.getSong('sq_lgv4')
+      assert.equal(migrated.score.version, 2)
       assert.equal(migrated.score.name, 'Test Song')
       assert.equal(migrated.score.tempo, 120)
       assert.equal(migrated.score.ticksPerBeat, 1000)
-      assert.equal(migrated.score.notes.length, 12)
-      assert.equal(migrated.score.notes[0].lyric, '晚')
+      assert.equal(vocalNotesOf(migrated.score).length, 12)
+      assert.equal(vocalNotesOf(migrated.score)[0].lyric, '晚')
       assert.equal(migrated.bpm, 120)
-      assert.deepEqual(migrated.notes, legacySong.notes)
+      assert.deepEqual(migrated.notes, legacyNotes)
       assert.deepEqual(migrated.breaks, [8])
-      assert.deepEqual(migrated.lines.map((line) => [line.first, line.last]), current.lines.map((line) => [line.first, line.last]))
-      library.writeLibrary(library.readLibrary())
-      const raw = JSON.parse(readFileSync(path, 'utf8'))
-      assert.equal(raw.version, 7)
-      assert.equal(raw.songs[0].score.version, 1)
+      assert.deepEqual(migrated.lines.map((line) => [line.first, line.last]), [[0, 7], [8, 11]])
+      const raw = JSON.parse(readFileSync(migrationLibraryPath, 'utf8'))
+      assert.equal(raw.version, 8)
+      assert.equal(raw.songs[0].score, undefined)
       assert.equal(raw.songs[0].notes, undefined)
       assert.equal(raw.songs[0].bpm, undefined)
       assert.equal(raw.songs[0].lines, undefined)
+      assert.equal(raw.songs[0].scorePath, 'scores/sq_lgv4.osr')
       assert.deepEqual(raw.songs[0].breaks, [8])
     } finally {
-      writeFileSync(path, original, 'utf8')
+      cleanupMigrationArtifacts()
     }
   })
   await check('migrates a version-5 library from materialized lines to breaks', () => {
-    const path = join(tempHome, 'svs', 'library.json')
-    const original = readFileSync(path, 'utf8')
-    const current = library.getSong(song.id)
-    const legacy = JSON.parse(JSON.stringify(current))
-    delete legacy.breaks
+    legacyIds.add('sq_lgv5')
+    const legacy = {
+      version: 5,
+      songs: [legacyRecord('sq_lgv5', { score: flatLegacyScore(), lines: song.lines })],
+    }
     try {
-      writeFileSync(path, JSON.stringify({ version: 5, songs: [legacy] }), 'utf8')
-      const migrated = library.getSong(song.id)
+      writeFileSync(migrationLibraryPath, JSON.stringify(legacy), 'utf8')
+      migrations.runStartupMigrations()
+      const migrated = library.getSong('sq_lgv5')
       assert.deepEqual(migrated.breaks, [8])
-      assert.deepEqual(migrated.lines.map((line) => [line.first, line.last]), current.lines.map((line) => [line.first, line.last]))
-      library.writeLibrary(library.readLibrary())
-      const raw = JSON.parse(readFileSync(path, 'utf8'))
-      assert.equal(raw.version, 7)
+      assert.deepEqual(migrated.lines.map((line) => line.first), [0, 8])
+      const raw = JSON.parse(readFileSync(migrationLibraryPath, 'utf8'))
+      assert.equal(raw.version, 8)
+      assert.equal(raw.songs[0].score, undefined)
       assert.equal(raw.songs[0].lines, undefined)
+      assert.equal(raw.songs[0].scorePath, 'scores/sq_lgv5.osr')
       assert.deepEqual(raw.songs[0].breaks, [8])
     } finally {
-      writeFileSync(path, original, 'utf8')
+      cleanupMigrationArtifacts()
     }
   })
   await check('migrates a version-6 library by defaulting the song language to zh', () => {
-    const path = join(tempHome, 'svs', 'library.json')
-    const original = readFileSync(path, 'utf8')
-    const current = library.getSong(song.id)
-    const legacy = JSON.parse(JSON.stringify(current))
-    delete legacy.language
+    legacyIds.add('sq_lgv6')
+    const record = legacyRecord('sq_lgv6', { score: flatLegacyScore(), breaks: [8] })
+    delete record.language
     try {
-      writeFileSync(path, JSON.stringify({ version: 6, songs: [legacy] }), 'utf8')
-      const migrated = library.getSong(song.id)
+      writeFileSync(migrationLibraryPath, JSON.stringify({ version: 6, songs: [record] }), 'utf8')
+      migrations.runStartupMigrations()
+      const migrated = library.getSong('sq_lgv6')
       assert.equal(migrated.language, 'zh')
-      library.writeLibrary(library.readLibrary())
-      const raw = JSON.parse(readFileSync(path, 'utf8'))
-      assert.equal(raw.version, 7)
+      assert.equal(migrated.score.tracks[0].language, 'zh')
+      const raw = JSON.parse(readFileSync(migrationLibraryPath, 'utf8'))
+      assert.equal(raw.version, 8)
       assert.equal(raw.songs[0].language, 'zh')
+      assert.equal(raw.songs[0].formatVersion, 8)
     } finally {
-      writeFileSync(path, original, 'utf8')
+      cleanupMigrationArtifacts()
+    }
+  })
+  await check('migrates a version-7 library into an external StudioDoc v2 .osr', () => {
+    legacyIds.add('sq_lgv7')
+    const record = legacyRecord('sq_lgv7', { score: flatLegacyScore(), breaks: [8], language: 'zh' })
+    try {
+      writeFileSync(migrationLibraryPath, JSON.stringify({ version: 7, songs: [record] }), 'utf8')
+      const result = migrations.runStartupMigrations()
+      assert.equal(result.fromVersion, 7)
+      assert.equal(result.backup, 'backups/library.v7.json')
+      assert.deepEqual(result.migrated.map((entry) => entry.id), ['sq_lgv7'])
+      const osrPath = join(migrationRoot, 'scores', 'sq_lgv7.osr')
+      assert.equal(existsSync(osrPath), true)
+      const osr = JSON.parse(readFileSync(osrPath, 'utf8'))
+      assert.equal(osr.version, 2)
+      assert.equal(osr.name, 'Test Song')
+      assert.equal(osr.tempo, 120)
+      assert.equal(osr.ticksPerBeat, 1000)
+      assert.equal(osr.tracks.length, 1)
+      assert.equal(osr.tracks[0].kind, 'vocal')
+      assert.equal(vocalNotesOf(osr).length, 12)
+      const raw = JSON.parse(readFileSync(migrationLibraryPath, 'utf8'))
+      assert.equal(raw.version, 8)
+      assert.equal(raw.songs[0].score, undefined)
+      assert.equal(raw.songs[0].scorePath, 'scores/sq_lgv7.osr')
+      assert.equal(raw.songs[0].noteCount, 12)
+      assert.equal(raw.songs[0].formatVersion, 8)
+      const migrated = library.getSong('sq_lgv7')
+      assert.equal(migrated.bpm, 120)
+      assert.equal(migrated.notes.length, 12)
+      assert.deepEqual(migrated.notes, song.notes)
+      assert.equal(migrated.durationSec, song.durationSec)
+      const status = migrations.readMigrationStatus()
+      assert.equal(status.pending, 0)
+      assert.equal(status.reportPath, 'migration-report.json')
+      assert.equal(status.backup, 'backups/library.v7.json')
+    } finally {
+      cleanupMigrationArtifacts()
     }
   })
   await check('projects lines, notes and bpm from the canonical score with no write-back', () => {
-    const path = join(tempHome, 'svs', 'library.json')
-    const original = readFileSync(path, 'utf8')
     const copy = library.copySong(song.id, { title: 'Projection' })
     try {
       const record = library.getSong(copy.id)
@@ -1657,7 +1755,9 @@ try {
       record.score = {
         ...record.score,
         tempo: 90,
-        notes: record.score.notes.map((note, index) => (index === 0 ? { ...note, midi: 72, lyric: '啦' } : note)),
+        tracks: record.score.tracks.map((track) => track.kind === 'vocal'
+          ? { ...track, notes: track.notes.map((note, index) => (index === 0 ? { ...note, midi: 72, lyric: '啦' } : note)) }
+          : track),
       }
       assert.equal(record.bpm, 90)
       assert.equal(record.notes[0].pitch, 'C5')
@@ -1672,13 +1772,124 @@ try {
       assert.equal(stored.lines, undefined)
       assert.equal(stored.notes, undefined)
       assert.equal(stored.bpm, undefined)
+      assert.equal(stored.score, undefined)
+      assert.equal(stored.formatVersion, 8)
+      assert.equal(stored.scorePath, `scores/${copy.id}.osr`)
       assert.deepEqual(stored.breaks, [8])
-      assert.equal(stored.score.tempo, 90)
-      assert.equal(stored.score.notes[0].midi, 72)
       assert.equal(stored.durationSec, 9.3)
+      const osr = JSON.parse(readFileSync(join(tempHome, 'svs', stored.scorePath), 'utf8'))
+      assert.equal(osr.tempo, 90)
+      assert.equal(vocalNotesOf(osr)[0].midi, 72)
     } finally {
       library.removeSong(copy.id)
-      writeFileSync(path, original, 'utf8')
+    }
+  })
+  await check('quarantines a broken legacy song and retries it on the next start', () => {
+    legacyIds.add('sq_lgok')
+    legacyIds.add('sq_lgbad')
+    const good = legacyRecord('sq_lgok', { score: flatLegacyScore(), breaks: [8] })
+    const badScore = flatLegacyScore()
+    badScore.notes = badScore.notes.map((note, index) => (index === 3 ? { ...note, midi: 999 } : note))
+    const bad = legacyRecord('sq_lgbad', { score: badScore, breaks: [8] })
+    try {
+      writeFileSync(migrationLibraryPath, JSON.stringify({ version: 7, songs: [good, bad] }), 'utf8')
+      const first = migrations.runStartupMigrations()
+      assert.deepEqual(first.migrated.map((entry) => entry.id), ['sq_lgok'])
+      assert.equal(first.failed.length, 1)
+      assert.equal(first.failed[0].id, 'sq_lgbad')
+      assert.match(first.failed[0].reason, /MIDI|音高/)
+      const raw = JSON.parse(readFileSync(migrationLibraryPath, 'utf8'))
+      assert.deepEqual(raw.songs.map((entry) => entry.id), ['sq_lgok'])
+      assert.equal(library.getSong('sq_lgbad'), undefined)
+      const quarantinePath = join(migrationRoot, 'quarantine', 'sq_lgbad.json')
+      const quarantine = JSON.parse(readFileSync(quarantinePath, 'utf8'))
+      assert.equal(quarantine.id, 'sq_lgbad')
+      assert.equal(quarantine.sourceVersion, 7)
+      assert.equal(quarantine.song.id, 'sq_lgbad')
+      let status = migrations.readMigrationStatus()
+      assert.equal(status.pending, 1)
+      assert.equal(status.pendingSongs, 1)
+      // A later 0.3.x patch fixes the converter; the next start retries quarantine files.
+      quarantine.song.score.notes[3].midi = 64
+      writeFileSync(quarantinePath, JSON.stringify(quarantine), 'utf8')
+      const second = migrations.runStartupMigrations()
+      assert.deepEqual(second.migrated.map((entry) => entry.id), ['sq_lgbad'])
+      assert.deepEqual(second.failed, [])
+      assert.equal(existsSync(quarantinePath), false)
+      assert.equal(library.getSong('sq_lgbad').title, 'Test Song')
+      status = migrations.readMigrationStatus()
+      assert.equal(status.pending, 0)
+    } finally {
+      cleanupMigrationArtifacts()
+    }
+  })
+  await check('migrates a legacy session canvas to .osr, clearing snapshots and keeping a backup', () => {
+    legacyCanvasKey = canvasModule.sessionKey('legacy-session')
+    const legacyCanvas = {
+      session: 'legacy-session',
+      title: '旧画布',
+      bpm: 88,
+      meter: [4, 4],
+      language: 'zh',
+      notes: song.notes.slice(0, 4),
+      breaks: [2],
+      tags: ['A', 'B'],
+      snapshots: [{ label: 'snap', at: '2026-01-01T00:00:00.000Z', notes: song.notes.slice(0, 2) }],
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }
+    try {
+      mkdirSync(join(migrationRoot, 'canvas'), { recursive: true })
+      writeFileSync(join(migrationRoot, 'canvas', `${legacyCanvasKey}.json`), JSON.stringify(legacyCanvas), 'utf8')
+      const result = migrations.runStartupMigrations()
+      assert.deepEqual(result.canvas.migrated.map((entry) => entry.file), [`canvas/${legacyCanvasKey}.json`])
+      assert.deepEqual(result.canvas.failed, [])
+      assert.equal(
+        readFileSync(join(migrationRoot, 'backups', 'canvas', `${legacyCanvasKey}.json`), 'utf8'),
+        JSON.stringify(legacyCanvas),
+      )
+      const manifest = JSON.parse(readFileSync(join(migrationRoot, 'canvas', `${legacyCanvasKey}.json`), 'utf8'))
+      assert.equal(manifest.version, 2)
+      assert.equal(manifest.scorePath, `canvas/${legacyCanvasKey}.osr`)
+      assert.deepEqual(manifest.snapshots, [])
+      assert.deepEqual(manifest.breaks, [2])
+      assert.deepEqual(manifest.tags, ['A', 'B'])
+      assert.equal(manifest.bpm, 88)
+      const osr = JSON.parse(readFileSync(join(migrationRoot, 'canvas', `${legacyCanvasKey}.osr`), 'utf8'))
+      assert.equal(osr.version, 2)
+      assert.equal(osr.tempo, 88)
+      assert.equal(osr.name, '旧画布')
+      assert.equal(vocalNotesOf(osr).length, 4)
+      const state = canvasModule.readCanvas('legacy-session')
+      assert.equal(state.title, '旧画布')
+      assert.equal(state.notes.length, 4)
+      assert.equal(state.notes[0].syllable, '晚')
+      assert.equal(state.notes[0].pinyin, '')
+      assert.equal(state.snapshots.length, 0)
+    } finally {
+      cleanupMigrationArtifacts()
+    }
+  })
+  await check('library refuses score paths outside scores/ and missing or non-v2 .osr files', () => {
+    const manifest = JSON.parse(originalLibraryText)
+    const base = manifest.songs[0]
+    const writeWith = (song) => writeFileSync(migrationLibraryPath, JSON.stringify({ version: 8, songs: [song] }), 'utf8')
+    try {
+      writeWith({ ...base, id: 'sq_escape', scorePath: 'canvas/other.osr' })
+      assert.throws(() => library.getSong('sq_escape'), /scores\/<name>\.osr|scorePath/)
+      writeWith({ ...base, id: 'sq_traverse', scorePath: 'scores/../escape.osr' })
+      assert.throws(() => library.getSong('sq_traverse'), /parent segments|scorePath/)
+      writeWith({ ...base, id: 'sq_missing_osr', scorePath: 'scores/sq_missing_osr.osr' })
+      assert.throws(() => library.getSong('sq_missing_osr'), /乐谱文件不存在/)
+      writeFileSync(
+        join(migrationRoot, 'scores', 'sq_old.osr'),
+        JSON.stringify({ version: 1, name: 'old', tempo: 120, ticksPerBeat: 1000, notes: [] }),
+        'utf8',
+      )
+      writeWith({ ...base, id: 'sq_old', scorePath: 'scores/sq_old.osr' })
+      assert.throws(() => library.getSong('sq_old'), /乐谱文件损坏/)
+    } finally {
+      rmSync(join(migrationRoot, 'scores', 'sq_old.osr'), { force: true })
+      writeFileSync(migrationLibraryPath, originalLibraryText, 'utf8')
     }
   })
 
@@ -3321,9 +3532,9 @@ try {
     assert.equal(json.song.language, 'zh')
     assert.equal(json.song.notes.length, 12)
     assert.equal(json.song.notes[0].pitch, 'C4')
-    assert.equal(json.song.score.version, 1)
+    assert.equal(json.song.score.version, 2)
     assert.equal(json.song.score.ticksPerBeat, 1000)
-    assert.equal(json.song.score.notes.length, 12)
+    assert.equal(vocalNotesOf(json.song.score).length, 12)
   })
   await check('a second import of the same line is refused', async () => {
     const analyzed = await call(midi, '/svs/api/analyze?name=test.mid')
@@ -3371,7 +3582,7 @@ try {
     const stored = library.getSong(json.song.id)
     try {
       assert.equal(stored.language, 'en')
-      assert.equal(stored.score.notes[0].language, 'zh')
+      assert.equal(vocalNotesOf(stored.score)[0].language, 'zh')
       assert.equal(stored.notes[0].language, 'zh')
       assert.equal(stored.manual.languages, true)
     } finally {
@@ -3435,14 +3646,14 @@ try {
     const stored = library.getSong(json.song.id)
     assert.equal(stored.language, 'en')
     assert.equal(stored.notes[1].language, 'zh')
-    assert.equal(stored.score.notes[1].language, 'zh')
+    assert.equal(vocalNotesOf(stored.score)[1].language, 'zh')
     assert.equal(stored.manual.languages, true)
     assert.equal(stored.notes[0].syllable, '晚')
     assert.equal(stored.notes[0].pitch, 'D4')
     assert.equal(stored.notes[1].syllable, '夜')
     assert.equal(stored.notes[3].syllable, undefined)
-    assert.equal(stored.score.notes[1].lyric, '夜')
-    assert.equal(stored.score.notes[3].lyric, '')
+    assert.equal(vocalNotesOf(stored.score)[1].lyric, '夜')
+    assert.equal(vocalNotesOf(stored.score)[3].lyric, '')
     assert.deepEqual(stored.lines.map((line) => line.first), [0, 2])
     assert.equal(stored.lines[0].lyric, '晚夜')
     assert.equal(stored.manual.lyrics, true)
@@ -3589,7 +3800,7 @@ try {
   const { saveSettings } = await import('../core/settings.js')
   await check('editSong applies one atomic, coded document edit', () => {
     const original = library.copySong(song.id, { title: 'Atomic Edit' })
-    const noteIds = original.score.notes.map((note) => note.id)
+    const noteIds = vocalNotesOf(original.score).map((note) => note.id)
     try {
       const summary = editSong(original.id, {
         expectedUpdatedAt: original.updatedAt,
@@ -3602,10 +3813,10 @@ try {
       const stored = library.getSong(original.id)
       assert.deepEqual(stored.lines.map((line) => line.first), [0, 4, 8])
       assert.equal(stored.notes[4].syllable, '啦')
-      assert.equal(stored.score.notes[4].lyric, '啦')
-      assert.equal(stored.score.notes[4].pinyin, '')
+      assert.equal(vocalNotesOf(stored.score)[4].lyric, '啦')
+      assert.equal(vocalNotesOf(stored.score)[4].pinyin, '')
       assert.equal(stored.score.name, '已编辑')
-      assert.deepEqual(stored.score.notes.map((note) => note.id), noteIds)
+      assert.deepEqual(vocalNotesOf(stored.score).map((note) => note.id), noteIds)
       assert.equal(stored.segmentation.mode, 'manual')
       assert.equal(stored.manual.lines, true)
       assert.equal(stored.manual.title, true)
@@ -3704,8 +3915,8 @@ try {
       assert.equal(summary.language, 'en')
       let stored = library.getSong(copy.id)
       assert.equal(stored.language, 'en')
-      assert.equal(stored.score.notes[0].language, 'zh')
-      assert.equal(stored.score.notes[1].language, 'zh')
+      assert.equal(vocalNotesOf(stored.score)[0].language, 'zh')
+      assert.equal(vocalNotesOf(stored.score)[1].language, 'zh')
       assert.equal(stored.notes[0].language, 'zh')
       assert.equal(stored.notes[0].syllable, 'wan')
       assert.equal(stored.manual.language, true)
@@ -3713,8 +3924,8 @@ try {
       // An empty code, or one matching the song default, clears the override.
       editSong(copy.id, { languageEdits: [{ index: 0, language: '' }, { index: 1, language: 'en' }] })
       stored = library.getSong(copy.id)
-      assert.equal(stored.score.notes[0].language, undefined)
-      assert.equal(stored.score.notes[1].language, undefined)
+      assert.equal(vocalNotesOf(stored.score)[0].language, undefined)
+      assert.equal(vocalNotesOf(stored.score)[1].language, undefined)
       const before = JSON.stringify(stored)
       assert.throws(() => editSong(copy.id, { language: 'bad code' }), (error) => error.code === 'invalid')
       assert.throws(() => editSong(copy.id, { languageEdits: [{ index: 99, language: 'zh' }] }), (error) => error.code === 'invalid')
@@ -3832,8 +4043,8 @@ try {
     assert.equal(stored.manual.annotations, true)
     assert.equal(stored.language, 'zh')
     assert.equal(stored.score.ticksPerBeat, 1000)
-    assert.deepEqual(stored.score.notes.map((note) => note.lyric), ['晚', '风', '轻', '吹', '过', '了'])
-    assert.equal(stored.score.notes[4].length, 500)
+    assert.deepEqual(vocalNotesOf(stored.score).map((note) => note.lyric), ['晚', '风', '轻', '吹', '过', '了'])
+    assert.equal(vocalNotesOf(stored.score)[4].length, 500)
     assert.deepEqual(stored.lines.map((line) => line.lyric), ['晚风轻', '吹过了'])
     assert.deepEqual(stored.lines.map((line) => line.first), [0, 3])
     assert.equal(stored.notes[3].start, 4)
@@ -3887,14 +4098,14 @@ try {
         { notes: 'E4:1 G4:1 A4:2' },
       ],
     })
-    assert.deepEqual(built.record.score.notes.map((note) => note.lyric), ['晚', '风', '呐', '呐', '呐'])
+    assert.deepEqual(vocalNotesOf(built.record.score).map((note) => note.lyric), ['晚', '风', '呐', '呐', '呐'])
     assert.deepEqual(built.record.lines.map((line) => line.lyric), ['晚风', '呐呐呐'])
     assert.equal(built.record.manual.lyrics, true)
     const allDefault = composeModule.buildComposedSong({
       title: '全默认歌词',
       lines: [{ notes: 'C4:1 D4:1' }],
     })
-    assert.deepEqual(allDefault.record.score.notes.map((note) => note.lyric), ['呐', '呐'])
+    assert.deepEqual(vocalNotesOf(allDefault.record.score).map((note) => note.lyric), ['呐', '呐'])
     assert.equal(allDefault.record.manual.lyrics, undefined)
     const explicit = composeModule.buildComposedSong({
       title: '全默认歌词',
@@ -3914,8 +4125,8 @@ try {
     })
     const record = built.record
     assert.equal(record.language, 'en')
-    assert.deepEqual(record.score.notes.map((note) => note.lyric), ['hello', 'world', '晚', '风', 'la', 'la'])
-    assert.deepEqual(record.score.notes.map((note) => note.language), [undefined, undefined, 'zh', 'zh', undefined, undefined])
+    assert.deepEqual(vocalNotesOf(record.score).map((note) => note.lyric), ['hello', 'world', '晚', '风', 'la', 'la'])
+    assert.deepEqual(vocalNotesOf(record.score).map((note) => note.language), [undefined, undefined, 'zh', 'zh', undefined, undefined])
     assert.equal(record.manual.languages, true)
     assert.equal(record.manual.lyrics, true)
     assert.deepEqual(record.lines.map((line) => line.lyric), ['helloworld', '晚风', 'lala'])
@@ -3942,7 +4153,7 @@ try {
       title: '身份', lines: [{ notes: 'C4:1 D4:1', lyrics: 'la la', language: 'zh' }],
     }).record
     assert.equal(explicitZh.id, plain)
-    assert.equal(explicitZh.score.notes[0].language, undefined)
+    assert.equal(vocalNotesOf(explicitZh.score)[0].language, undefined)
     assert.equal(explicitZh.manual.languages, true)
   })
   await check('svs compose returns the existing song for the same score', async () => {
@@ -3987,7 +4198,7 @@ try {
     await assert.rejects(() => run('compose', ''), /JSON/)
     const jsonOutput = JSON.parse(await run('compose --json', JSON.stringify({ title: 'CLI 写谱二', lines: [{ notes: 'E4:1' }] })))
     assert.equal(jsonOutput.created, true)
-    assert.equal(library.getSong(jsonOutput.songId).score.notes[0].lyric, '呐')
+    assert.equal(vocalNotesOf(library.getSong(jsonOutput.songId).score)[0].lyric, '呐')
     library.removeSong(jsonOutput.songId)
   })
   if (composedId !== '') library.removeSong(composedId)
@@ -4400,7 +4611,7 @@ try {
     assert.equal(afterLyricsUpdate.notes, 5)
 
     // Changing one note of line 2 invalidates only line 2's fingerprint.
-    library.updateSong(id, (record) => { record.score.notes[3].midi += 1 })
+    library.updateSong(id, (record) => { vocalNotesOf(record.score)[3].midi += 1 })
     await assert.rejects(
       () => byName.svs_sing.execute({ songId: id, language: 'zh' }, { signal: new AbortController().signal }),
       (error) => {
@@ -4546,10 +4757,11 @@ try {
 
     // setLineLyrics applies the line language, splits English by whitespace and clears stale pinyin on change.
     library.updateSong(mixedId, (record) => {
-      record.score.notes[0].pinyin = 'wan'
-      record.score.notes[2].pinyin = 'la'
-      record.score.notes[3].pinyin = 'li'
-      record.score.notes[4].pinyin = 'lu'
+      const notes = vocalNotesOf(record.score)
+      notes[0].pinyin = 'wan'
+      notes[2].pinyin = 'la'
+      notes[3].pinyin = 'li'
+      notes[4].pinyin = 'lu'
     })
     const storedMixed = library.getSong(mixedId)
     const sameText = score.setLineLyrics(storedMixed, 2, 'la li lu')
@@ -5505,17 +5717,24 @@ try {
     assert.match(brief, /· lang zh ·/)
     assert.match(brief, /sing: range "p1\.\.p6"/)
     const raw = JSON.parse(readFileSync(join(freshLibrary, 'library.json'), 'utf8'))
-    assert.equal(raw.version, 7)
+    assert.equal(raw.version, 8)
     assert.equal(raw.songs.length, 1)
     const stored = raw.songs[0]
     assert.equal(stored.id, 'sq_2394ea7933')
     assert.equal(stored.title, '小星星')
     assert.equal(stored.language, 'zh')
-    assert.equal(stored.score.tempo, 120)
-    assert.equal(stored.score.ticksPerBeat, 1000)
-    assert.equal(stored.score.notes.length, 42)
+    assert.equal(stored.formatVersion, 8)
+    assert.equal(stored.scorePath, 'scores/sq_2394ea7933.osr')
+    assert.equal(stored.score, undefined)
+    assert.equal(stored.noteCount, 42)
     assert.deepEqual(stored.breaks, [7, 14, 21, 28, 35])
     assert.equal(stored.durationSec, 24)
+    const osr = JSON.parse(readFileSync(join(freshLibrary, stored.scorePath), 'utf8'))
+    assert.equal(osr.version, 2)
+    assert.equal(osr.name, '小星星')
+    assert.equal(osr.tempo, 120)
+    assert.equal(osr.ticksPerBeat, 1000)
+    assert.equal(vocalNotesOf(osr).length, 42)
     assert.equal(stored.source.sha256, '4d1b0c0b18bb232515e019ff055e410f932031cac4bfce3aa37b74dbfe5cc4d7')
     assert.equal(existsSync(join(freshLibrary, 'sources', `${stored.source.sha256}.mid`)), true)
   })

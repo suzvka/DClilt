@@ -14,7 +14,7 @@
  */
 
 import { createHash, randomInt } from 'node:crypto'
-import { DOC_TICKS_PER_BEAT, hydrateSong, scoreDurationSeconds } from './document.js'
+import { DOC_TICKS_PER_BEAT, hydrateSong, scoreDurationSeconds, studioDocFromNotes } from './document.js'
 import { MAX_TITLE, readConfig } from './library.js'
 import { PIPELINE_VERSION } from './score.js'
 import { HANZI } from './languages.js'
@@ -363,7 +363,7 @@ export function buildMelodySong({ title, request, result }) {
   const intentText = [
     `section ${info.section}`, `mood ${info.mood}`, `key ${info.key}`, `bpm ${tempo}`, `seed ${info.seed}`,
   ].join(' · ')
-  const scoreDoc = { version: 1, name: title, tempo, ticksPerBeat: DOC_TICKS_PER_BEAT, notes: docNotes }
+  const scoreDoc = studioDocFromNotes(docNotes, { name: title, tempo, ticksPerBeat: DOC_TICKS_PER_BEAT, language: 'zh' })
   const record = hydrateSong({
     id: `sq_${identity.slice(0, 10)}`,
     title,

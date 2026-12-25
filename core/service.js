@@ -15,6 +15,7 @@
  */
 
 import { assertImporter, assertImported, assertOperation, assertSynth } from './contracts.js'
+import { readMigrationStatus } from './migrations.js'
 import { createRegistry } from './registry.js'
 
 export class SvsService {
@@ -148,6 +149,7 @@ export class SvsService {
         fields: operation.fields,
       })),
       synths,
+      migration: readMigrationStatus(),
     }
   }
 }

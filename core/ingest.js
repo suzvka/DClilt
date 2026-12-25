@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { getSong, putSong, putSource, readSource, readConfig, MAX_TITLE, MAX_INTRO } from './library.js'
 import { buildLines, breaksOf, buildSong, segmentLines, withDefaultLyrics } from './score.js'
-import { beatNotesOfDoc } from './document.js'
+import { beatNotesOfDoc, docNotes, withStudioNotes } from './document.js'
 import { annotationCount, normalizeAnnotations } from './annotations.js'
 import { ERROR_CODES, svsError } from './errors.js'
 import { DEFAULT_LANGUAGE, defaultLyricFor, normalizeLanguage, parseLanguageCode } from './languages.js'
@@ -129,31 +129,32 @@ export function learn(service, body) {
 export function applySyllableEdits(song, edits) {
   if (edits === undefined) return
   const doc = song.score
-  if (!Array.isArray(edits) || edits.length > doc.notes.length) throw new Error('歌词修改必须是有效的音符列表。')
+  const currentNotes = docNotes(doc)
+  if (!Array.isArray(edits) || edits.length > currentNotes.length) throw new Error('歌词修改必须是有效的音符列表。')
   if (edits.length === 0) return
   const seen = new Set()
   /** @type {Map<number, string>} */
   const changes = new Map()
   for (const edit of edits) {
     const { index, syllable } = edit ?? {}
-    if (!Number.isInteger(index) || index < 0 || index >= doc.notes.length || seen.has(index)) {
+    if (!Number.isInteger(index) || index < 0 || index >= currentNotes.length || seen.has(index)) {
       throw new Error('歌词修改的音符编号无效或重复。')
     }
     if (typeof syllable !== 'string' || /[\r\n]/.test(syllable)) throw new Error(`音符 ${index + 1} 的歌词必须是单行文本。`)
     seen.add(index)
     changes.set(index, syllable.trim())
   }
-  const notes = doc.notes.map((note, index) => {
+  const notes = currentNotes.map((note, index) => {
     if (!changes.has(index)) return note
     const lyric = changes.get(index) ?? ''
     if (lyric === note.lyric) return note
-    const { phonemes: _stale, ...rest } = note
+    const { syllable: _staleSyllable, ...rest } = note
     return { ...rest, lyric, pinyin: '' }
   })
   const breaks = Array.isArray(song.breaks)
     ? song.breaks
     : (Array.isArray(song.lines) ? breaksOf(song.lines) : [])
-  song.score = { ...doc, notes }
+  song.score = withStudioNotes(doc, notes)
   song.breaks = [...breaks]
   // Hydrated records expose `lines` as a derived accessor; plain copies get the
   // projected list so a caller can read the result of this call.
@@ -165,14 +166,15 @@ export function applySyllableEdits(song, edits) {
 export function applyLanguageEdits(song, edits) {
   if (edits === undefined) return
   const doc = song.score
-  if (!Array.isArray(edits) || edits.length > doc.notes.length) throw new Error('语言修改必须是有效的音符列表。')
+  const currentNotes = docNotes(doc)
+  if (!Array.isArray(edits) || edits.length > currentNotes.length) throw new Error('语言修改必须是有效的音符列表。')
   if (edits.length === 0) return
   const seen = new Set()
   /** @type {Map<number, string>} */
   const changes = new Map()
   for (const edit of edits) {
     const { index, language } = edit ?? {}
-    if (!Number.isInteger(index) || index < 0 || index >= doc.notes.length || seen.has(index)) {
+    if (!Number.isInteger(index) || index < 0 || index >= currentNotes.length || seen.has(index)) {
       throw new Error('语言修改的音符编号无效或重复。')
     }
     if (typeof language !== 'string') throw new Error(`音符 ${index + 1} 的语言必须是语言代码。`)
@@ -180,7 +182,7 @@ export function applyLanguageEdits(song, edits) {
     changes.set(index, parseLanguageCode(language, { where: `note ${index + 1} language`, optional: true }))
   }
   const songLanguage = normalizeLanguage(song.language) || DEFAULT_LANGUAGE
-  const notes = doc.notes.map((note, index) => {
+  const notes = currentNotes.map((note, index) => {
     if (!changes.has(index)) return note
     const language = changes.get(index)
     if (!language || language === songLanguage) {
@@ -194,7 +196,7 @@ export function applyLanguageEdits(song, edits) {
   const breaks = Array.isArray(song.breaks)
     ? song.breaks
     : (Array.isArray(song.lines) ? breaksOf(song.lines) : [])
-  song.score = { ...doc, notes }
+  song.score = withStudioNotes(doc, notes)
   song.breaks = [...breaks]
   song.lines = buildLines(beatNotesOfDoc(song.score), song.breaks)
   song.manual = { ...song.manual, languages: true }
@@ -205,6 +207,13 @@ export function applyLanguageEdits(song, edits) {
  * @returns {object} Panel-facing summary without the note list.
  */
 export function publicSong(song) {
+  const hasScore = song.score !== undefined && song.score !== null
+  const noteCount = hasScore
+    ? docNotes(song.score).length
+    : (Number.isInteger(song.noteCount) ? song.noteCount : (song.notes?.length ?? 0))
+  const lineCount = hasScore && Array.isArray(song.lines)
+    ? song.lines.length
+    : (noteCount === 0 ? 0 : (Array.isArray(song.breaks) ? song.breaks.length + 1 : 0))
   return {
     id: song.id,
     title: song.title,
@@ -212,8 +221,8 @@ export function publicSong(song) {
     language: normalizeLanguage(song.language) || DEFAULT_LANGUAGE,
     line: song.candidate?.label ?? '',
     format: song.source?.format ?? '',
-    notes: (song.score?.notes ?? song.notes).length,
-    lines: song.lines.length,
+    notes: noteCount,
+    lines: lineCount,
     annotations: annotationCount(song),
     segmentation: song.segmentation?.mode ?? 'gap',
     durationSec: song.durationSec,

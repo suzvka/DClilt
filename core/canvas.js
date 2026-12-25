@@ -18,19 +18,23 @@
  * @module svs/core/canvas
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { freshSongId, svsHome } from './library.js'
 import { buildLines, expandSyllables, resolveRange } from './score.js'
 import { parseNoteTokens } from './compose.js'
 import { MAX_RENDERED_REST_SECONDS, breathSlots } from './compile.js'
-import { DOC_TICKS_PER_BEAT, hydrateSong, scoreDurationSeconds } from './document.js'
+import {
+  DOC_TICKS_PER_BEAT, createScoreDoc, docNotes, hydrateSong, scoreDurationSeconds, withBeatNotes,
+} from './document.js'
+import { canvasScoreRelativePath, readScoreFile, resolveScoreFilePath, writeJsonAtomic, writeScoreFile } from './score-files.js'
 import { normalizeLanguage, HANZI, isZhLanguage } from './languages.js'
 import { pitchName } from './midi.js'
 import { remapAnnotations } from './annotations.js'
 
 export const DEFAULT_SESSION = 'default'
+export const CANVAS_VERSION = 2
 const MAX_SESSION_LEN = 200
 const MAX_SNAPSHOTS = 5
 const MAX_TITLE = 120
@@ -84,19 +88,144 @@ function round2(value) {
   return Math.round(value * 100) / 100
 }
 
+/** Deep-copy one StudioDoc for snapshots. */
+function cloneDoc(doc) {
+  return JSON.parse(JSON.stringify(doc))
+}
+
+/** Beat-note projection for canvas code (always keeps syllable/pinyin strings). */
+function canvasBeatNotes(doc) {
+  const ppq = Number(doc?.ticksPerBeat) > 0 ? Number(doc.ticksPerBeat) : DOC_TICKS_PER_BEAT
+  return docNotes(doc).map((note) => {
+    const beat = {
+      midi: note.midi,
+      pitch: pitchName(note.midi),
+      start: round3(note.start / ppq),
+      dur: round3(note.length / ppq),
+      syllable: typeof note.lyric === 'string' ? note.lyric : '',
+      pinyin: typeof note.pinyin === 'string' ? note.pinyin : '',
+    }
+    if (typeof note.groupId === 'string' && note.groupId !== '') beat.groupId = note.groupId
+    const language = normalizeLanguage(note.language)
+    if (language !== '') beat.language = language
+    return beat
+  })
+}
+
 /**
- * Fresh empty canvas state.
+ * Attach the non-enumerable live beat-note `notes` array to a canvas state.
+ * Canvas code may mutate it in place (`push`, index writes) or assign to it;
+ * `flushCanvasNotes` rebuilds the primary vocal track from it at save/snapshot
+ * boundaries.
+ */
+function attachCanvasAccessors(state) {
+  const descriptor = Object.getOwnPropertyDescriptor(state, 'notes')
+  if (descriptor !== undefined && 'get' in descriptor) return state
+  const initial = state.score !== null && typeof state.score === 'object'
+    ? canvasBeatNotes(state.score)
+    : (Array.isArray(state.notes) ? state.notes.map((note) => ({ ...note })) : [])
+  Object.defineProperty(state, '_canvasNotes', {
+    value: initial,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  })
+  Object.defineProperty(state, 'notes', {
+    enumerable: false,
+    configurable: true,
+    get() {
+      return state._canvasNotes
+    },
+    set(notes) {
+      const base = state.score !== null && typeof state.score === 'object'
+        ? state.score
+        : createScoreDoc({
+            name: state.title ?? '未命名画布',
+            tempo: Number(state.bpm) > 0 ? Number(state.bpm) : 90,
+            ticksPerBeat: DOC_TICKS_PER_BEAT,
+            language: state.language ?? 'zh',
+          })
+      state.score = withBeatNotes(base, notes, {
+        name: state.title ?? base.name,
+        tempo: Number(state.bpm) > 0 ? Number(state.bpm) : base.tempo,
+        ...(state.language === undefined ? {} : { language: state.language }),
+      })
+      state._canvasNotes = canvasBeatNotes(state.score)
+    },
+  })
+  return state
+}
+
+/** Push in-place mutations of the live `notes` array back into the StudioDoc. */
+function flushCanvasNotes(state) {
+  const descriptor = Object.getOwnPropertyDescriptor(state, 'notes')
+  if (descriptor === undefined || !('get' in descriptor)) return
+  const base = state.score !== null && typeof state.score === 'object'
+    ? state.score
+    : createScoreDoc({
+        name: state.title ?? '未命名画布',
+        tempo: Number(state.bpm) > 0 ? Number(state.bpm) : 90,
+        ticksPerBeat: DOC_TICKS_PER_BEAT,
+        language: state.language ?? 'zh',
+      })
+  state.score = withBeatNotes(base, state._canvasNotes, {
+    name: state.title ?? base.name,
+    tempo: Number(state.bpm) > 0 ? Number(state.bpm) : base.tempo,
+    ...(state.language === undefined ? {} : { language: state.language }),
+  })
+}
+
+/** Ensure a canvas state has a StudioDoc v2 and beat-note accessors. */
+function ensureCanvasState(state) {
+  if (state.score === undefined || state.score === null || state.score.version !== 2 || !Array.isArray(state.score.tracks)) {
+    state.score = createScoreDoc({
+      name: state.title ?? '未命名画布',
+      tempo: Number(state.bpm) > 0 ? Number(state.bpm) : 90,
+      ticksPerBeat: DOC_TICKS_PER_BEAT,
+      notes: Array.isArray(state.notes) ? state.notes : [],
+      language: state.language ?? 'zh',
+    })
+  }
+  return attachCanvasAccessors(state)
+}
+
+/** Mirror the host title/tempo fields into the canvas StudioDoc. */
+function syncCanvasDocMeta(state) {
+  flushCanvasNotes(state)
+  const doc = ensureCanvasState(state).score
+  const title = typeof state.title === 'string' && state.title !== '' ? state.title : (doc.name || '未命名画布')
+  const tempo = Number(state.bpm) > 0 ? Number(state.bpm) : (Number(doc.tempo) > 0 ? Number(doc.tempo) : 90)
+  state.title = title
+  state.bpm = tempo
+  if (doc.name !== title || doc.tempo !== tempo || doc.version !== 2) {
+    state.score = { ...doc, version: 2, name: title, tempo }
+  }
+  return state.score
+}
+
+/**
+ * Fresh empty canvas state (host metadata + in-memory StudioDoc v2).
  * @param {{ session: string, title?: string, bpm?: number, language?: string }} input
  */
 export function createCanvas({ session, title = '未命名画布', bpm = 90, language = 'zh' }) {
-  return {
-    version: 1,
-    session: normalizeSession(session),
+  const normalizedSession = normalizeSession(session)
+  const safeTempo = Number(bpm) > 0 ? Number(bpm) : 90
+  const score = createScoreDoc({
+    name: title,
+    tempo: safeTempo,
+    ticksPerBeat: DOC_TICKS_PER_BEAT,
+    notes: [],
+    language,
+  })
+  const state = {
+    version: CANVAS_VERSION,
+    session: normalizedSession,
+    scorePath: canvasScoreRelativePath(sessionKey(normalizedSession)),
+    score,
     title,
-    bpm,
+    bpm: safeTempo,
     meter: [4, 4],
     language,
-    notes: [],
     breaks: [],
     tags: [],
     snapshots: [],
@@ -104,6 +233,7 @@ export function createCanvas({ session, title = '未命名画布', bpm = 90, lan
     sourceNoteOffset: 0,
     updatedAt: new Date().toISOString(),
   }
+  return attachCanvasAccessors(state)
 }
 
 /**
@@ -113,20 +243,60 @@ export function createCanvas({ session, title = '未命名画布', bpm = 90, lan
 export function readCanvas(session) {
   const path = canvasPath(session)
   if (!existsSync(path)) return null
+  let parsed
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8'))
-    if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.notes)) return null
-    parsed.breaks = Array.isArray(parsed.breaks) ? parsed.breaks : []
-    parsed.snapshots = Array.isArray(parsed.snapshots) ? parsed.snapshots : []
-    parsed.sourceNoteOffset = Number.isInteger(parsed.sourceNoteOffset) && parsed.sourceNoteOffset > 0 ? parsed.sourceNoteOffset : 0
-    const lineCount = buildLines(parsed.notes, parsed.breaks).length
-    if (!Array.isArray(parsed.tags) || parsed.tags.length !== lineCount) {
-      parsed.tags = buildLines(parsed.notes, parsed.breaks).map(() => '')
-    }
-    return parsed
-  } catch {
-    return null
+    parsed = JSON.parse(readFileSync(path, 'utf8'))
+  } catch (error) {
+    throw new Error(`画布文件无法读取（${path}）：${error instanceof Error ? error.message : String(error)}`)
   }
+  if (parsed === null || typeof parsed !== 'object') {
+    throw new Error(`画布文件格式错误（${path}）`)
+  }
+  const normalizedSession = normalizeSession(session)
+  let state
+  if (parsed.version >= CANVAS_VERSION && typeof parsed.scorePath === 'string') {
+    const file = resolveScoreFilePath(svsHome(), parsed.scorePath, 'canvas')
+    const doc = readScoreFile(file, `canvas ${sessionKey(normalizedSession)}`)
+    state = {
+      ...parsed,
+      session: normalizedSession,
+      score: doc,
+      title: typeof doc.name === 'string' && doc.name !== '' ? doc.name : (parsed.title ?? '未命名画布'),
+      bpm: Number(doc.tempo) > 0 ? Number(doc.tempo) : (Number(parsed.bpm) > 0 ? Number(parsed.bpm) : 90),
+    }
+  } else if (Array.isArray(parsed.notes)) {
+    // Legacy canvas fallback: startup migration normally converts old files on
+    // disk, but an in-memory conversion keeps reads working while it waits.
+    const doc = createScoreDoc({
+      name: typeof parsed.title === 'string' && parsed.title !== '' ? parsed.title : '未命名画布',
+      tempo: Number(parsed.bpm) > 0 ? Number(parsed.bpm) : 90,
+      ticksPerBeat: DOC_TICKS_PER_BEAT,
+      notes: parsed.notes,
+      language: parsed.language ?? 'zh',
+    })
+    state = {
+      ...parsed,
+      version: CANVAS_VERSION,
+      session: normalizedSession,
+      scorePath: canvasScoreRelativePath(sessionKey(normalizedSession)),
+      score: doc,
+      title: doc.name,
+      bpm: doc.tempo,
+      snapshots: [],
+    }
+  } else {
+    throw new Error(`画布文件缺少乐谱（${path}）`)
+  }
+  state.breaks = Array.isArray(state.breaks) ? state.breaks : []
+  state.snapshots = Array.isArray(state.snapshots) ? state.snapshots : []
+  state.sourceNoteOffset = Number.isInteger(state.sourceNoteOffset) && state.sourceNoteOffset > 0 ? state.sourceNoteOffset : 0
+  state.language = normalizeLanguage(state.language) || 'zh'
+  if (!Array.isArray(state.meter) || state.meter.length !== 2) state.meter = [4, 4]
+  const lines = buildLines(canvasBeatNotes(state.score), state.breaks)
+  if (!Array.isArray(state.tags) || state.tags.length !== lines.length) {
+    state.tags = lines.map(() => '')
+  }
+  return attachCanvasAccessors(state)
 }
 
 /** @param {object} state */
@@ -141,11 +311,30 @@ export function requireCanvas(session) {
 /** @param {object} state */
 export function writeCanvas(state) {
   state.updatedAt = new Date().toISOString()
-  const path = canvasPath(state.session)
-  mkdirSync(dirname(path), { recursive: true })
-  const tmp = `${path}.${process.pid}.tmp`
-  writeFileSync(tmp, JSON.stringify(state), 'utf8')
-  renameSync(tmp, path)
+  const normalizedSession = normalizeSession(state.session)
+  state.session = normalizedSession
+  state.version = CANVAS_VERSION
+  state.scorePath = canvasScoreRelativePath(sessionKey(normalizedSession))
+  const doc = syncCanvasDocMeta(state)
+  const scoreFile = resolveScoreFilePath(svsHome(), state.scorePath, 'canvas')
+  writeScoreFile(scoreFile, doc, `canvas ${normalizedSession}`)
+  const path = canvasPath(normalizedSession)
+  const manifest = {
+    version: CANVAS_VERSION,
+    session: normalizedSession,
+    scorePath: state.scorePath,
+    title: state.title,
+    bpm: state.bpm,
+    meter: Array.isArray(state.meter) ? state.meter : [4, 4],
+    language: state.language || 'zh',
+    breaks: Array.isArray(state.breaks) ? state.breaks : [],
+    tags: Array.isArray(state.tags) ? state.tags : [],
+    snapshots: Array.isArray(state.snapshots) ? state.snapshots : [],
+    savedSongId: state.savedSongId ?? null,
+    sourceNoteOffset: Number.isInteger(state.sourceNoteOffset) && state.sourceNoteOffset > 0 ? state.sourceNoteOffset : 0,
+    updatedAt: state.updatedAt,
+  }
+  writeJsonAtomic(path, manifest)
   return state
 }
 
@@ -155,6 +344,8 @@ export function writeCanvas(state) {
  * @param {string} label
  */
 export function pushSnapshot(state, label) {
+  ensureCanvasState(state)
+  flushCanvasNotes(state)
   state.snapshots = Array.isArray(state.snapshots) ? state.snapshots : []
   state.snapshots.push({
     label: String(label ?? 'edit'),
@@ -165,9 +356,9 @@ export function pushSnapshot(state, label) {
     meter: Array.isArray(state.meter) ? [...state.meter] : [4, 4],
     savedSongId: state.savedSongId || null,
     sourceNoteOffset: Number.isInteger(state.sourceNoteOffset) && state.sourceNoteOffset > 0 ? state.sourceNoteOffset : 0,
-    notes: state.notes.map((note) => ({ ...note })),
-    breaks: [...state.breaks],
-    tags: [...state.tags],
+    breaks: [...(state.breaks ?? [])],
+    tags: [...(state.tags ?? [])],
+    score: cloneDoc(state.score),
   })
   while (state.snapshots.length > MAX_SNAPSHOTS) state.snapshots.shift()
 }
@@ -186,9 +377,23 @@ export function undoCanvas(state) {
     : (Array.isArray(state.meter) ? [...state.meter] : [4, 4])
   state.savedSongId = snap.savedSongId ?? null
   state.sourceNoteOffset = Number.isInteger(snap.sourceNoteOffset) && snap.sourceNoteOffset > 0 ? snap.sourceNoteOffset : 0
-  state.notes = snap.notes.map((note) => ({ ...note }))
-  state.breaks = [...snap.breaks]
-  state.tags = [...snap.tags]
+  if (snap.score !== null && typeof snap.score === 'object') {
+    state.score = cloneDoc(snap.score)
+  } else if (Array.isArray(snap.notes)) {
+    state.score = createScoreDoc({
+      name: state.title ?? '未命名画布',
+      tempo: Number(state.bpm) > 0 ? Number(state.bpm) : 90,
+      ticksPerBeat: DOC_TICKS_PER_BEAT,
+      notes: snap.notes,
+      language: state.language,
+    })
+  }
+  attachCanvasAccessors(state)
+  if (state.score !== null && typeof state.score === 'object') {
+    state._canvasNotes = canvasBeatNotes(state.score)
+  }
+  state.breaks = [...(snap.breaks ?? [])]
+  state.tags = [...(snap.tags ?? [])]
   return snap.label
 }
 
@@ -250,6 +455,7 @@ export function placeNotesOnCanvas(state, { session, title, bpm, language, notes
       language: normalizeLanguage(language) || 'zh',
     })
   } else {
+    ensureCanvasState(state)
     pushSnapshot(state, range === undefined ? `生成追加「${title}」` : `生成替换 ${range}`)
     // An empty canvas left by clear still carries the default 90 BPM; adopt the
     // first section's tempo with its title so intent.tempo survives clear -> melody.
@@ -648,6 +854,7 @@ export function applyCanvasTextEdits(state, { edits = [], replaceAll = false, sy
     if (nextTitle.length > MAX_TITLE) throw new Error(`title must be at most ${MAX_TITLE} characters`)
   }
 
+  ensureCanvasState(state)
   const beforeLines = canvasSourceLines(state)
   let changedLines = []
   let snapshotLabel = '画布编辑'
@@ -762,13 +969,13 @@ export function applyCanvasTextEdits(state, { edits = [], replaceAll = false, sy
   }
 
   pushSnapshot(state, snapshotLabel)
+  if (nextTitle !== undefined) state.title = nextTitle
+  if (nextBpm !== undefined) state.bpm = nextBpm
   if (nextNotes !== undefined) {
     state.notes = nextNotes
     state.breaks = nextBreaks
     state.tags = nextTags
   }
-  if (nextBpm !== undefined) state.bpm = nextBpm
-  if (nextTitle !== undefined) state.title = nextTitle
   return { changedLines }
 }
 
@@ -781,18 +988,21 @@ export function applyCanvasTextEdits(state, { edits = [], replaceAll = false, sy
  * @param {Map<number, { syllable: string, language: string }>} updates
  */
 export function applySyllableCache(state, updates) {
+  ensureCanvasState(state)
   const baseLanguage = normalizeLanguage(state.language) || 'zh'
+  const notes = state.notes.map((note) => ({ ...note }))
   for (const [index, update] of updates.entries()) {
-    if (index < 0 || index >= state.notes.length) continue
+    if (index < 0 || index >= notes.length) continue
     if (update === null || typeof update !== 'object') continue
-    const note = { ...state.notes[index], pinyin: update.syllable }
+    const note = { ...notes[index], pinyin: update.syllable }
     const language = normalizeLanguage(update.language)
     if (language !== '') {
       if (language !== baseLanguage) note.language = language
       else delete note.language
     }
-    state.notes[index] = note
+    notes[index] = note
   }
+  state.notes = notes
 }
 
 /**
@@ -912,18 +1122,22 @@ function identicalMelodyHint(state, lines) {
  * on lines outside a partial load have no anchor left on this canvas and are dropped.
  */
 export function canvasToSongRecord(state, base = null) {
-  const ppq = DOC_TICKS_PER_BEAT
-  const docNotes = state.notes.map((note, index) => ({
-    id: `n${index + 1}`,
-    start: Math.max(0, Math.round(note.start * ppq)),
-    length: Math.max(1, Math.round(note.dur * ppq)),
+  const beatNotes = state.notes.map((note) => ({
     midi: Math.round(note.midi),
-    lyric: note.syllable || '呐',
+    start: note.start,
+    dur: note.dur,
+    syllable: note.syllable || '呐',
     pinyin: note.pinyin || '',
-    groupId: note.groupId || `n${index + 1}`,
+    groupId: note.groupId || '',
     ...(normalizeLanguage(note.language) !== '' ? { language: normalizeLanguage(note.language) } : {}),
   }))
-  const scoreDoc = { version: 1, name: state.title, tempo: state.bpm, ticksPerBeat: ppq, notes: docNotes }
+  const scoreDoc = createScoreDoc({
+    name: state.title,
+    tempo: Number(state.bpm) > 0 ? Number(state.bpm) : 90,
+    ticksPerBeat: DOC_TICKS_PER_BEAT,
+    notes: beatNotes,
+    language: state.language || 'zh',
+  })
   const now = new Date().toISOString()
   const id = base?.id || state.savedSongId || freshSongId()
   const lines = buildLines(state.notes, state.breaks)

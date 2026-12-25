@@ -1,35 +1,42 @@
 /**
  * Canonical score document layer.
  *
- * A stored song keeps its musical content in a neutral `ScoreDoc` from
- * `@yungui/omni-score` (tick positions, per-note lyric/pinyin/groupId/phonemes)
- * and its line breaks as a plain list of note indices (`breaks`, 0-based).
- * Everything else on the record — title, intro, annotations, variants, source,
- * voice, segmentation — stays DClilt host metadata.
+ * A stored song keeps its musical content in a neutral `StudioDoc` v2 from
+ * `@yungui/omni-score` (multi-track document with one primary vocal track) in
+ * an external `.osr` file, and its line breaks as a plain list of note indices
+ * (`breaks`, 0-based) in the song manifest. Everything else on the record —
+ * title, intro, annotations, variants, source, voice, segmentation — stays
+ * DClilt host metadata.
  *
  * Every other representation is a read-only projection computed here:
  *
  * - `lines` rebuilds the line summaries from `score` + `breaks` on access;
- * - `notes` projects beat positions from `score`;
+ * - `notes` projects beat positions from the primary vocal track;
  * - `bpm` reads `score.tempo`;
  *
  * so none of them is persisted or can go stale when the document changes.
  * `persistedSong()` and `songView()` are the two explicit output shapes: the
- * on-disk record (no derived fields) and the API view (derived fields added).
+ * on-disk manifest record (no derived fields, no inline score) and the API
+ * view (derived fields added).
  *
  * @module svs/core/document
  */
 
-import { emptyDoc, noteId, tickToSec } from '@yungui/omni-score'
+import { defaultCurveStep, emptyCurves, tickToSec } from '@yungui/omni-score'
 import { pitchName } from './midi.js'
 import { buildLines } from './lines.js'
 import { DEFAULT_LANGUAGE, normalizeLanguage } from './languages.js'
+import { STORAGE_VERSION, songScoreRelativePath } from './score-files.js'
 
 /**
  * Ticks per quarter used for stored documents. The importer stores beat
  * positions to three decimals, so 1000 ticks per beat round-trips exactly.
  */
 export const DOC_TICKS_PER_BEAT = 1000
+
+/** Stable id / name of the single primary vocal track DClilt edits and sings. */
+export const PRIMARY_TRACK_ID = 'vt_main'
+export const PRIMARY_TRACK_NAME = '主唱'
 
 /** @param {number} value @returns {number} */
 function round3(value) {
@@ -44,7 +51,7 @@ function positive(value, fallback) {
 
 /**
  * The value of an own data property, or undefined for an accessor or a
- * missing property. Used to tell a raw/legacy record from a hydrated one.
+ * missing property.
  * @param {object} object
  * @param {string} key
  * @returns {{ present: boolean, value: unknown }}
@@ -56,44 +63,302 @@ function ownData(object, key) {
     : { present: false, value: undefined }
 }
 
-/**
- * Build a ScoreDoc from legacy beat notes (importer output, tests, old records).
- *
- * @param {{ name?: string, tempo?: number, ticksPerBeat?: number, notes?: object[] }} [input]
- * @returns {import('@yungui/omni-score').ScoreDoc}
- */
-export function createScoreDoc({ name = 'Untitled', tempo = 120, ticksPerBeat = DOC_TICKS_PER_BEAT, notes = [] } = {}) {
-  const ppq = positive(ticksPerBeat, DOC_TICKS_PER_BEAT)
-  const bpm = positive(tempo, 120)
+/* ------------------------------------------------------------- track helpers */
+
+/** The single primary vocal track (first `kind: 'vocal'` track). */
+export function primaryVocalTrack(doc) {
+  if (doc === null || typeof doc !== 'object' || !Array.isArray(doc.tracks)) return undefined
+  return doc.tracks.find((track) => track !== null && typeof track === 'object' && track.kind === 'vocal')
+}
+
+/** Studio notes of the primary vocal track (empty when the doc has no track). */
+export function docNotes(doc) {
+  const track = primaryVocalTrack(doc)
+  if (track !== undefined && Array.isArray(track.notes)) return track.notes
+  if (doc !== null && typeof doc === 'object' && Array.isArray(doc.notes)) return doc.notes
+  return []
+}
+
+/** Whether `doc` already has the StudioDoc v2 multi-track shape. */
+export function isStudioDocV2(doc) {
+  return doc !== null
+    && typeof doc === 'object'
+    && doc.version === 2
+    && Array.isArray(doc.tracks)
+    && doc.tracks.length > 0
+}
+
+/** Normalize a studio note array in place-free fashion, preserving extensions. */
+function normalizeStudioNotes(notes, { ppq = DOC_TICKS_PER_BEAT } = {}) {
+  const safePpq = positive(ppq, DOC_TICKS_PER_BEAT)
+  const usedIds = new Set()
+  const out = []
+  for (const [index, raw] of (Array.isArray(notes) ? notes : []).entries()) {
+    if (raw === null || typeof raw !== 'object') {
+      throw new Error(`note ${index + 1} must be an object`)
+    }
+    let id = typeof raw.id === 'string' && raw.id !== '' ? raw.id : ''
+    if (id === '' || usedIds.has(id)) {
+      let serial = index + 1
+      do {
+        id = `n${serial}`
+        serial += 1
+      } while (usedIds.has(id))
+    }
+    usedIds.add(id)
+
+    const startNumber = Number(raw.start)
+    const lengthNumber = Number(raw.length)
+    const midiNumber = Number(raw.midi)
+    if (!Number.isFinite(startNumber)) throw new Error(`note ${id}: start must be a finite number`)
+    if (!Number.isFinite(lengthNumber) || lengthNumber <= 0) throw new Error(`note ${id}: length must be a positive number`)
+    if (!Number.isFinite(midiNumber) || Math.round(midiNumber) < 0 || Math.round(midiNumber) > 127) {
+      throw new Error(`note ${id}: midi must be within 0..127`)
+    }
+    const start = Math.max(0, Math.round(startNumber))
+    const length = Math.max(1, Math.round(lengthNumber))
+    const midi = Math.round(midiNumber)
+    const lyric = typeof raw.lyric === 'string'
+      ? raw.lyric
+      : (typeof raw.syllable === 'string' ? raw.syllable : '')
+    const pinyin = typeof raw.pinyin === 'string' ? raw.pinyin : ''
+    const { language: rawLanguage, ...rest } = raw
+    const language = normalizeLanguage(rawLanguage)
+    let groupId = typeof raw.groupId === 'string' && raw.groupId !== '' ? raw.groupId : id
+    if (lyric.trim() === '-' && out.length > 0) groupId = out[out.length - 1].groupId
+    out.push({
+      ...rest,
+      id,
+      start,
+      length,
+      midi,
+      lyric,
+      pinyin,
+      ...(language === '' ? {} : { language }),
+      groupId,
+    })
+  }
+  return out
+}
+
+/** Convert legacy beat notes (`start/dur` in beats, `syllable`) to StudioNotes. */
+function studioNotesFromBeatNotes(beatNotes, { ppq = DOC_TICKS_PER_BEAT } = {}) {
+  const safePpq = positive(ppq, DOC_TICKS_PER_BEAT)
+  const out = []
   let serial = 0
-  const docNotes = notes.map((note) => {
+  for (const raw of (Array.isArray(beatNotes) ? beatNotes : [])) {
+    if (raw === null || typeof raw !== 'object') throw new Error('beat note must be an object')
     serial += 1
     const id = `n${serial}`
-    const language = normalizeLanguage(note.language)
-    return {
-      id,
-      start: Math.max(0, Math.round(Number(note.start ?? 0) * ppq)),
-      length: Math.max(1, Math.round(Number(note.dur ?? 0) * ppq)),
-      midi: Math.round(Number(note.midi ?? 0)),
-      lyric: typeof note.syllable === 'string' ? note.syllable : '',
-      pinyin: '',
-      ...(language === '' ? {} : { language }),
-      groupId: id,
+    const startNumber = Number(raw.start ?? 0)
+    const durNumber = Number(raw.dur ?? 0)
+    const midiNumber = Number(raw.midi ?? 0)
+    if (!Number.isFinite(startNumber)) throw new Error(`note ${serial}: start must be a finite number`)
+    if (!Number.isFinite(durNumber)) throw new Error(`note ${serial}: dur must be a finite number`)
+    if (!Number.isFinite(midiNumber) || Math.round(midiNumber) < 0 || Math.round(midiNumber) > 127) {
+      throw new Error(`note ${serial}: midi must be within 0..127`)
     }
-  })
-  return { ...emptyDoc(name), tempo: bpm, ticksPerBeat: ppq, notes: docNotes }
+    const start = Math.max(0, Math.round(startNumber * safePpq))
+    const length = Math.max(1, Math.round(durNumber * safePpq))
+    const midi = Math.round(midiNumber)
+    const lyric = typeof raw.syllable === 'string'
+      ? raw.syllable
+      : (typeof raw.lyric === 'string' ? raw.lyric : '')
+    const pinyin = typeof raw.pinyin === 'string' ? raw.pinyin : ''
+    const language = normalizeLanguage(raw.language)
+    let groupId = typeof raw.groupId === 'string' && raw.groupId !== '' ? raw.groupId : id
+    if (lyric.trim() === '-' && out.length > 0) groupId = out[out.length - 1].groupId
+    out.push({
+      id,
+      start,
+      length,
+      midi,
+      lyric,
+      pinyin,
+      ...(language === '' ? {} : { language }),
+      groupId,
+    })
+  }
+  return out
 }
+
+/**
+ * Build a StudioDoc v2 with one primary vocal track from StudioNote-shaped
+ * notes (already in ticks).
+ */
+export function studioDocFromNotes(notes, {
+  name = 'Untitled',
+  tempo = 120,
+  ticksPerBeat = DOC_TICKS_PER_BEAT,
+  language = '',
+} = {}) {
+  const ppq = positive(ticksPerBeat, DOC_TICKS_PER_BEAT)
+  const bpm = positive(tempo, 120)
+  const cleanName = typeof name === 'string' && name.trim() !== '' ? name : 'Untitled'
+  const lang = normalizeLanguage(language)
+  return {
+    version: 2,
+    name: cleanName,
+    tempo: bpm,
+    ticksPerBeat: ppq,
+    tracks: [{
+      id: PRIMARY_TRACK_ID,
+      kind: 'vocal',
+      name: PRIMARY_TRACK_NAME,
+      ...(lang === '' ? {} : { language: lang }),
+      notes: normalizeStudioNotes(notes, { ppq }),
+      curves: emptyCurves(defaultCurveStep(ppq)),
+    }],
+  }
+}
+
+/**
+ * Build a StudioDoc v2 from legacy beat notes (importer output, tests, old
+ * beat-note records).
+ *
+ * @param {{ name?: string, tempo?: number, ticksPerBeat?: number, notes?: object[], language?: string }} [input]
+ * @returns {import('@yungui/omni-score').StudioDoc}
+ */
+export function createScoreDoc({
+  name = 'Untitled',
+  tempo = 120,
+  ticksPerBeat = DOC_TICKS_PER_BEAT,
+  notes = [],
+  language = '',
+} = {}) {
+  const ppq = positive(ticksPerBeat, DOC_TICKS_PER_BEAT)
+  return studioDocFromNotes(studioNotesFromBeatNotes(notes, { ppq }), {
+    name,
+    tempo,
+    ticksPerBeat: ppq,
+    language,
+  })
+}
+
+/**
+ * Normalize an existing StudioDoc v2 (or convert a legacy v1 flat score doc)
+ * without losing unknown extension fields.
+ *
+ * @param {object} doc
+ * @param {{ name?: string, tempo?: number, language?: string }} [options]
+ */
+export function normalizeScoreDoc(doc, options = {}) {
+  if (doc === null || typeof doc !== 'object') {
+    throw new Error('score document must be an object')
+  }
+  if (!isStudioDocV2(doc)) {
+    if (doc.version === 1 || Array.isArray(doc.notes)) {
+      const notes = Array.isArray(doc.notes) ? doc.notes : []
+      const looksLikeBeatNotes = notes.length > 0
+        && notes.every((note) => note !== null && typeof note === 'object')
+        && notes.some((note) => typeof note.dur === 'number' && typeof note.length !== 'number' && typeof note.lyric !== 'string')
+      const converted = looksLikeBeatNotes
+        ? studioNotesFromBeatNotes(notes, { ppq: positive(doc.ticksPerBeat, DOC_TICKS_PER_BEAT) })
+        : notes
+      return studioDocFromNotes(converted, {
+        name: options.name ?? doc.name,
+        tempo: options.tempo ?? doc.tempo,
+        ticksPerBeat: positive(doc.ticksPerBeat, DOC_TICKS_PER_BEAT),
+        language: options.language ?? '',
+      })
+    }
+    throw new Error('score must be a StudioDoc v2 with tracks')
+  }
+  const ppq = positive(doc.ticksPerBeat, DOC_TICKS_PER_BEAT)
+  const bpm = positive(options.tempo ?? doc.tempo, 120)
+  const name = typeof options.name === 'string' && options.name.trim() !== ''
+    ? options.name
+    : (typeof doc.name === 'string' && doc.name.trim() !== '' ? doc.name : 'Untitled')
+  const tracks = Array.isArray(doc.tracks) ? doc.tracks.slice() : []
+  let trackIndex = tracks.findIndex((track) => track !== null && typeof track === 'object' && track.kind === 'vocal')
+  if (trackIndex === -1) {
+    tracks.unshift({
+      id: PRIMARY_TRACK_ID,
+      kind: 'vocal',
+      name: PRIMARY_TRACK_NAME,
+      notes: [],
+      curves: emptyCurves(defaultCurveStep(ppq)),
+    })
+    trackIndex = 0
+  }
+  const currentTrack = tracks[trackIndex]
+  const notes = normalizeStudioNotes(currentTrack.notes, { ppq })
+  const rawLanguage = options.language !== undefined ? options.language : currentTrack.language
+  const language = normalizeLanguage(rawLanguage)
+  const curves = currentTrack.curves !== null
+    && typeof currentTrack.curves === 'object'
+    && Number.isFinite(currentTrack.curves.stepTick)
+    && currentTrack.curves.stepTick > 0
+    && Array.isArray(currentTrack.curves.curves)
+    ? currentTrack.curves
+    : emptyCurves(defaultCurveStep(ppq))
+  const { language: _oldLanguage, ...trackRest } = currentTrack
+  tracks[trackIndex] = {
+    ...trackRest,
+    id: typeof currentTrack.id === 'string' && currentTrack.id !== '' ? currentTrack.id : PRIMARY_TRACK_ID,
+    kind: 'vocal',
+    name: typeof currentTrack.name === 'string' && currentTrack.name !== '' ? currentTrack.name : PRIMARY_TRACK_NAME,
+    ...(language === '' ? {} : { language }),
+    notes,
+    curves,
+  }
+  return { ...doc, version: 2, name, tempo: bpm, ticksPerBeat: ppq, tracks }
+}
+
+/** Replace the primary vocal track's notes with StudioNote-shaped notes. */
+export function withStudioNotes(doc, notes, options = {}) {
+  const base = normalizeScoreDoc(doc, options)
+  const ppq = base.ticksPerBeat
+  const normalized = normalizeStudioNotes(notes, { ppq })
+  const track = primaryVocalTrack(base)
+  return {
+    ...base,
+    tracks: base.tracks.map((item) => (item === track ? { ...item, notes: normalized } : item)),
+  }
+}
+
+/**
+ * Replace the primary vocal track's notes from beat notes (`start/dur` in
+ * beats, `syllable`), preserving the document's other tracks and curves.
+ */
+export function withBeatNotes(doc, beatNotes, options = {}) {
+  const base = normalizeScoreDoc(doc, options)
+  const ppq = base.ticksPerBeat
+  const notes = studioNotesFromBeatNotes(beatNotes, { ppq })
+  const track = primaryVocalTrack(base)
+  return {
+    ...base,
+    tracks: base.tracks.map((item) => (item === track ? { ...item, notes } : item)),
+  }
+}
+
+/** Set the primary vocal track's default language (synced from host metadata). */
+export function withDocLanguage(doc, language) {
+  const base = normalizeScoreDoc(doc)
+  const lang = normalizeLanguage(language)
+  const track = primaryVocalTrack(base)
+  return {
+    ...base,
+    tracks: base.tracks.map((item) => {
+      if (item !== track) return item
+      const { language: _old, ...rest } = item
+      return lang === '' ? rest : { ...rest, language: lang }
+    }),
+  }
+}
+
+/* ---------------------------------------------------------- song projections */
 
 /**
  * Project one stored document into the beat-note view used by the compile and
  * compatibility surfaces. Order and values match the old `song.notes` list.
  *
- * @param {import('@yungui/omni-score').ScoreDoc} doc
+ * @param {import('@yungui/omni-score').StudioDoc} doc
  * @returns {import('./contracts.js').SongNote[]}
  */
 export function beatNotesOfDoc(doc) {
   const ppq = positive(doc?.ticksPerBeat, DOC_TICKS_PER_BEAT)
-  return (doc?.notes ?? []).map((note) => {
+  return docNotes(doc).map((note) => {
     const beat = {
       midi: note.midi,
       pitch: pitchName(note.midi),
@@ -145,20 +410,24 @@ export function normalizeBreaks(breaks, noteCount) {
 /**
  * Wall-clock duration of a stored document, rounded like `durationSeconds`.
  *
- * @param {import('@yungui/omni-score').ScoreDoc} doc
+ * @param {import('@yungui/omni-score').StudioDoc} doc
  * @returns {number} Seconds to one decimal.
  */
 export function scoreDurationSeconds(doc) {
   const ppq = positive(doc?.ticksPerBeat, DOC_TICKS_PER_BEAT)
   const tempo = positive(doc?.tempo, 120)
-  const endTick = (doc?.notes ?? []).reduce((max, note) => Math.max(max, note.start + note.length), 0)
+  const endTick = docNotes(doc).reduce((max, note) => Math.max(max, note.start + note.length), 0)
   return Math.round(tickToSec(endTick, tempo, ppq) * 10) / 10
 }
 
 /**
- * Normalize a song record in place for version 6 storage: make sure it has a
- * well-formed `score` and `breaks`, drop legacy persisted `notes`/`bpm`/`lines`
- * fields, and sync the derived duration.
+ * Normalize a song record in place for library storage version 8: require a
+ * StudioDoc v2 in `score`, derive `scorePath` from the song id, drop legacy
+ * persisted `notes`/`bpm`/`lines`/`phrases` fields and sync manifest caches
+ * (`noteCount`, `breaks`, `durationSec`, `formatVersion`).
+ *
+ * This never converts a legacy v1–v7 manifest record by itself; startup
+ * migration does that before the record reaches a hydrated reader.
  *
  * @template {object} T
  * @param {T} song
@@ -170,49 +439,49 @@ export function ensureSongDocument(song) {
   const linesProp = ownData(song, 'lines')
   const language = normalizeLanguage(song.language)
   song.language = language === '' ? DEFAULT_LANGUAGE : language
+
   if (song.score === undefined || song.score === null) {
-    song.score = createScoreDoc({
-      name: song.title ?? 'Untitled',
-      tempo: bpmProp.present ? bpmProp.value : 120,
-      notes: notesProp.present && Array.isArray(notesProp.value) ? notesProp.value : [],
-    })
+    if (notesProp.present && Array.isArray(notesProp.value)) {
+      // Internal callers may hand over plain beat notes; build a fresh doc.
+      song.score = createScoreDoc({
+        name: song.title ?? 'Untitled',
+        tempo: bpmProp.present ? bpmProp.value : 120,
+        notes: notesProp.value,
+        language: song.language,
+      })
+    } else {
+      throw new Error(`song ${JSON.stringify(song.id ?? '(unknown)')} is missing its score document`)
+    }
   }
+
+  const title = typeof song.title === 'string' && song.title !== '' ? song.title : 'Untitled'
+  const normalized = normalizeScoreDoc(song.score, {
+    name: title,
+    tempo: song.score.tempo ?? (bpmProp.present ? bpmProp.value : undefined),
+    language: song.language,
+  })
+  song.score = normalized
+
   if (notesProp.present) delete song.notes
   if (bpmProp.present) delete song.bpm
+  if (linesProp.present) delete song.lines
+  if (Object.hasOwn(song, 'phrases')) delete song.phrases
 
-  const current = song.score ?? {}
-  const ppq = positive(current.ticksPerBeat, DOC_TICKS_PER_BEAT)
-  const tempo = positive(current.tempo, 120)
-  const title = typeof song.title === 'string' && song.title !== '' ? song.title : (current.name || 'Untitled')
-  const notes = (Array.isArray(current.notes) ? current.notes : []).map((note, index) => {
-    const id = typeof note.id === 'string' && note.id !== '' ? note.id : `n${index + 1}`
-    const { language: noteLanguage, ...rest } = note
-    const normalizedLanguage = normalizeLanguage(noteLanguage)
-    return {
-      ...rest,
-      id,
-      start: Math.max(0, Math.round(Number(note.start ?? 0))),
-      length: Math.max(1, Math.round(Number(note.length ?? 0))),
-      midi: Math.round(Number(note.midi ?? 0)),
-      lyric: typeof note.lyric === 'string' ? note.lyric : '',
-      pinyin: typeof note.pinyin === 'string' ? note.pinyin : '',
-      ...(normalizedLanguage === '' ? {} : { language: normalizedLanguage }),
-      groupId: typeof note.groupId === 'string' && note.groupId !== '' ? note.groupId : id,
-    }
-  })
-  song.score = {
-    version: 1,
-    name: title,
-    tempo,
-    ticksPerBeat: ppq,
-    notes,
-  }
+  if (typeof song.intro !== 'string') song.intro = ''
+  if (!Array.isArray(song.annotations)) song.annotations = []
+  if (typeof song.createdAt !== 'string') song.createdAt = song.ingest?.createdAt ?? new Date(0).toISOString()
+  if (typeof song.updatedAt !== 'string') song.updatedAt = song.createdAt
+  if (song.manual === undefined || song.manual === null) song.manual = {}
+
+  const noteCount = docNotes(normalized).length
   const rawBreaks = Array.isArray(song.breaks)
     ? song.breaks
     : (linesProp.present ? breaksOfLines(linesProp.value) : [])
-  song.breaks = normalizeBreaks(rawBreaks, notes.length)
-  if (linesProp.present) delete song.lines
-  song.durationSec = scoreDurationSeconds(song.score)
+  song.scorePath = songScoreRelativePath(song.id)
+  song.formatVersion = STORAGE_VERSION
+  song.noteCount = noteCount
+  song.breaks = normalizeBreaks(rawBreaks, noteCount)
+  song.durationSec = scoreDurationSeconds(normalized)
   return song
 }
 
@@ -259,7 +528,7 @@ export function hydrateSong(song) {
         return buildLines(notes, normalizeBreaks(raw, notes.length))
       },
       set(lines) {
-        const noteCount = (song.score?.notes ?? []).length
+        const noteCount = docNotes(song.score).length
         song.breaks = normalizeBreaks(breaksOfLines(lines), noteCount)
       },
     })
@@ -280,8 +549,8 @@ export function linesOfSong(song) {
 }
 
 /**
- * A record that can be serialized to disk: canonical fields only, no derived
- * `lines`/`notes`/`bpm`, and line truth as `breaks`.
+ * A record that can be serialized to disk: canonical manifest fields only, no
+ * derived `lines`/`notes`/`bpm`, no inline `score` (it lives in `scorePath`).
  *
  * @param {object} song
  * @returns {object}
@@ -291,17 +560,27 @@ export function persistedSong(song) {
   delete copy.notes
   delete copy.bpm
   delete copy.lines
-  const noteCount = (song.score?.notes ?? []).length
+  delete copy.phrases
+  delete copy.score
+  const hasScore = song.score !== null && typeof song.score === 'object'
+  const noteCount = hasScore ? docNotes(song.score).length : (Number.isInteger(song.noteCount) ? song.noteCount : 0)
+  copy.noteCount = noteCount
   copy.breaks = Array.isArray(song.breaks)
     ? normalizeBreaks(song.breaks, noteCount)
-    : normalizeBreaks(breaksOfLines(song.lines), noteCount)
+    : normalizeBreaks(song.lines !== undefined ? breaksOfLines(song.lines) : [], noteCount)
+  copy.scorePath = typeof song.scorePath === 'string' && song.scorePath !== ''
+    ? song.scorePath
+    : (typeof song.id === 'string' && song.id !== '' ? songScoreRelativePath(song.id) : undefined)
+  if (copy.scorePath === undefined) delete copy.scorePath
+  copy.formatVersion = STORAGE_VERSION
+  if (hasScore) copy.durationSec = scoreDurationSeconds(song.score)
   return copy
 }
 
 /**
- * A plain JSON-safe song document for API responses: canonical `score` and
- * host metadata, plus the derived `lines`, `notes` and `bpm` projections the
- * panel and existing clients read.
+ * A plain JSON-safe song document for API responses: canonical manifest fields
+ * and host metadata, plus the derived `lines`, `notes` and `bpm` projections
+ * the panel and existing clients read.
  *
  * @param {object} song
  * @returns {object}
@@ -309,7 +588,8 @@ export function persistedSong(song) {
 export function songView(song) {
   return {
     ...persistedSong(song),
-    bpm: positive(song.score?.tempo, 120),
+    ...(song.score !== undefined ? { score: song.score } : {}),
+    bpm: positive(song.score?.tempo ?? song.bpm, 120),
     notes: beatNotesOfDoc(song.score),
     lines: linesOfSong(song),
   }

@@ -5,8 +5,10 @@
  * package under `examples/<name>/`:
  *
  * ```
- * examples/<name>/song.json    one stored song record (canonical ScoreDoc +
- *                              breaks + host metadata, library version 7)
+ * examples/<name>/song.json    one stored song record (legacy library v7
+ *                              shape, converted to a StudioDoc v2 `.osr`
+ *                              when seeded into a fresh library; breaks +
+ *                              host metadata)
  * examples/<name>/source.mid   original score bytes named by `source.sha256`
  * ```
  *

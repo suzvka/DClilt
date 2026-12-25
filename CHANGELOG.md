@@ -1,3 +1,17 @@
+## [0.3.0] - 2026-12-25
+
+### 新增
+
+- 启动自动迁移：曲库（v1–v7）与会话画布升级到 omni-score StudioDoc v2；失败曲目移出活跃曲库并落入 `quarantine/`，迁移前备份为 `backups/library.v<旧版本>.json`，结果写入 `migration-report.json`，0.3.x 后续启动会自动重试隔离曲目。
+- 能力接口新增 `migration` 状态（待处理数量、报告路径与备份路径）。
+
+### 变更
+
+- 乐谱与画布统一使用 `@yungui/omni-score` StudioDoc v2（单条主 vocal 轨）；曲库升级到 v8、画布升级到 v2，乐谱分别外置到 `scores/<songId>.osr` 与 `canvas/<key>.osr`，宿主元数据只记录相对路径 `scorePath` 与分句等信息。
+- 曲库列表只读取元数据清单，歌曲详情按需加载 `.osr`；画布快照内联保存 StudioDoc 深拷贝，旧画布迁移时保留当前乐谱并清空历史快照。
+- 写盘改为临时文件 + 原子重命名；`scorePath` 严格限定在 `scores/` 与 `canvas/` 目录内。
+- 同步依赖 `@yungui/omni-score` 到 `^0.2.1`，AstrBot 插件包内置对应构建产物。
+
 ## [0.2.4] - 2026-12-25
 
 ### 新增

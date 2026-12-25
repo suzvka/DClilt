@@ -23,7 +23,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { DOC_TICKS_PER_BEAT, hydrateSong, scoreDurationSeconds } from './document.js'
+import { DOC_TICKS_PER_BEAT, docNotes, hydrateSong, scoreDurationSeconds, studioDocFromNotes } from './document.js'
 import { MAX_INTRO, MAX_TITLE, getSong, putSong, readConfig } from './library.js'
 import { pitchName, pitchNumber } from './midi.js'
 import { MAX_ANNOTATION_TEXT, normalizeAnnotations } from './annotations.js'
@@ -297,7 +297,12 @@ export function buildComposedSong(payload) {
   }
 
   const annotations = annotationInputs.length === 0 ? [] : normalizeAnnotations(annotationInputs, input.lines.length)
-  const score = { version: 1, name: title, tempo: bpm, ticksPerBeat: DOC_TICKS_PER_BEAT, notes: docNotes }
+  const score = studioDocFromNotes(docNotes, {
+    name: title,
+    tempo: bpm,
+    ticksPerBeat: DOC_TICKS_PER_BEAT,
+    language: songLanguage,
+  })
   const identity = createHash('sha256')
     .update(JSON.stringify({
       title, bpm, meter,
@@ -365,7 +370,7 @@ export function composeSummary({ song, created, warnings }) {
   return {
     songId: song.id,
     title: song.title,
-    notes: (song.score?.notes ?? song.notes ?? []).length,
+    notes: song.score !== undefined ? docNotes(song.score).length : (song.noteCount ?? song.notes?.length ?? 0),
     lines: song.lines.length,
     durationSec: song.durationSec,
     created,

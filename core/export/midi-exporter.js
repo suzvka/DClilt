@@ -9,7 +9,7 @@
  * @module svs/core/export/midi-exporter
  */
 
-import { DOC_TICKS_PER_BEAT } from '../document.js'
+import { DOC_TICKS_PER_BEAT, docNotes } from '../document.js'
 import { writeMidi } from '../midi.js'
 
 /**
@@ -22,7 +22,7 @@ export function songMidi(song) {
   const title = typeof rawTitle === 'string' && rawTitle.trim() !== '' ? rawTitle.trim() : 'Untitled'
   const ppq = Number.isInteger(score.ticksPerBeat) && score.ticksPerBeat > 0 ? score.ticksPerBeat : DOC_TICKS_PER_BEAT
   const tempo = Number(score.tempo) > 0 ? Number(score.tempo) : 120
-  const notes = (Array.isArray(score.notes) ? score.notes : []).map((note) => ({
+  const notes = docNotes(score).map((note) => ({
     midi: note.midi,
     start: note.start,
     length: note.length,

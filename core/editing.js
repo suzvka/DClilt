@@ -26,7 +26,7 @@ import { applyLanguageEdits, applySyllableEdits, publicSong } from './ingest.js'
 import { ERROR_CODES, svsError } from './errors.js'
 import { normalizeAnnotations, remapAnnotations } from './annotations.js'
 import { assertLines, breaksOf, buildLines, normalizeLines, parseLanguageCode } from './score.js'
-import { beatNotesOfDoc } from './document.js'
+import { beatNotesOfDoc, withDocLanguage } from './document.js'
 
 /**
  * Apply a patch to one in-memory song record.
@@ -86,6 +86,7 @@ function applyPatch(record, patch) {
   if (patch.language !== undefined) {
     if (typeof patch.language !== 'string') throw new Error('language must be a language code such as "zh" or "en"')
     record.language = parseLanguageCode(patch.language, { where: 'language' })
+    if (record.score !== undefined) record.score = withDocLanguage(record.score, record.language)
     record.manual = { ...(record.manual ?? {}), language: true }
   }
   applyLanguageEdits(record, patch.languageEdits)

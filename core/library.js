@@ -5,18 +5,18 @@
  *
  * ```
  * config.json          synth endpoint + ingest defaults
- * library.json         song manifest (atomic rewrite); each record holds a
- *                      canonical ScoreDoc in `score` plus its line breaks
- *                      (`breaks`) (library version 7)
+ * library.json         song manifest (atomic rewrite); each record holds host
+ *                      metadata, line breaks and `scorePath` (library version 8)
+ * scores/<id>.osr      omni-score StudioDoc v2 per song, referenced relatively
  * sources/<sha>.mid    immutable uploaded score bytes, content-addressed
  * media/<id>.<ext>     rendered audio cache keyed by job id (or content hash),
  *                      pruned oldest-first past `mediaCacheLimitMB`
  * ```
  *
  * Storing the original bytes content-addressed is what makes `pipelineVersion`
- * meaningful. The stored document itself is format-neutral (`score` + line
- * breaks), so lines, beat notes and bpm are projections derived on read and
- * never persisted.
+ * meaningful. The score file itself is format-neutral (`StudioDoc` v2), so
+ * lines, beat notes and bpm are projections derived on read and never
+ * persisted in the manifest.
  *
  * @module svs/core/library
  */
@@ -25,8 +25,11 @@ import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { breaksOfLines, createScoreDoc, ensureSongDocument, hydrateSong, persistedSong } from './document.js'
+import { ensureSongDocument, hydrateSong, persistedSong } from './document.js'
 import { builtinProvider, normalizeConfig } from './providers.js'
+import {
+  STORAGE_VERSION, readScoreFile, resolveScoreFilePath, writeJsonAtomic, writeScoreFile,
+} from './score-files.js'
 
 /** Default synth settings written on first read. */
 export const DEFAULT_CONFIG = {
@@ -140,116 +143,86 @@ export const MAX_TITLE = 120
 /** Longest intro an agent or a human may set. */
 export const MAX_INTRO = 2000
 
-/** The on-disk shape this build writes. Older records need `migrateSong`. */
-export const LIBRARY_VERSION = 7
+/** The on-disk shape this build writes. Older records are migrated at startup. */
+export const LIBRARY_VERSION = STORAGE_VERSION
 
-/**
- * Bring one stored record up to the current shape.
- *
- * - **1 → 2** numbered lines from 0 and had no `intro`; version 2 numbers them
- *   from 1, so the line indices and the ranges baked into stored variant ops
- *   both shift by one.
- * - **2 → 3** renamed the stored `phrases` to `lines` (the unit lyrics, notes
- *   and ranges address) and recorded how those lines came to be.
- * - **3 → 4** added line-level `annotations`; older records get an empty list,
- *   which is also what every existing field keeps working with.
- * - **4 → 5** replaced the importer-shaped `notes`/`bpm` fields with a
- *   canonical `score: ScoreDoc` (`@yungui/omni-score`). The beat-note view is
- *   derived on read through non-enumerable accessors.
- * - **5 → 6** replaced the materialized `lines` summary with the break list
- *   (`breaks`). Line summaries are derived from `score` + `breaks` on read.
- * - **6 → 7** added the stored song `language` (default `zh`); per-note
- *   `language` overrides stay optional on `score.notes`.
- *
- * @param {any} song
- * @param {number} version The version the record was written with.
- * @returns {any}
- */
-function migrateSong(song, version) {
-  const next = { ...song }
-  if (typeof next.intro !== 'string') next.intro = ''
-  if (version < 7 && (typeof next.language !== 'string' || next.language.trim() === '')) next.language = 'zh'
-  if (!Array.isArray(next.annotations)) next.annotations = []
-  if (typeof next.createdAt !== 'string') next.createdAt = next.ingest?.createdAt ?? new Date(0).toISOString()
-  if (typeof next.updatedAt !== 'string') next.updatedAt = next.createdAt
-  if (next.manual === undefined || next.manual === null) next.manual = {}
-  if (version < 3) {
-    if (Array.isArray(next.phrases) && !Array.isArray(next.lines)) next.lines = next.phrases
-    delete next.phrases
-    if (next.segmentation === undefined) {
-      next.segmentation = {
-        mode: 'gap',
-        gapBeats: next.ingest?.phraseGapBeats ?? 1.5,
-        at: next.createdAt,
-      }
-    }
-  }
-  if (version < 2) {
-    if (Array.isArray(next.lines)) next.lines = next.lines.map((line, index) => ({ ...line, i: index + 1 }))
-    if (Array.isArray(next.variants)) next.variants = next.variants.map(shiftVariant)
-  }
-  if (version < 5) {
-    if (next.score === undefined || next.score === null) {
-      const tempo = Number(next.bpm) > 0 ? Number(next.bpm) : 120
-      next.score = createScoreDoc({
-        name: next.title ?? 'Untitled',
-        tempo,
-        notes: Array.isArray(next.notes) ? next.notes : [],
-      })
-    }
-    delete next.notes
-    delete next.bpm
-  }
-  if (version < 6) {
-    if (!Array.isArray(next.breaks)) next.breaks = breaksOfLines(next.lines)
-    delete next.lines
-  }
-  ensureSongDocument(next)
-  return hydrateSong(next)
-}
-
-/** @param {any} variant */
-function shiftVariant(variant) {
-  if (variant === null || typeof variant !== 'object' || !Array.isArray(variant.ops)) return variant
-  return {
-    ...variant,
-    ops: variant.ops.map((op) => op !== null && typeof op === 'object' && typeof op.range === 'string'
-      ? { ...op, range: shiftRange(op.range) }
-      : op),
-  }
+/** @returns {string} */
+function manifestPath() {
+  return join(svsHome(), 'library.json')
 }
 
 /**
- * @param {string} range A stored phrase range such as `p4..p7`.
- * @returns {string} The same range numbering from 1.
+ * Read the raw song manifest without loading any `.osr` score files.
+ * @returns {{ version: number, songs: object[] }}
  */
-function shiftRange(range) {
-  return range.replace(/^p(\d+)(?:\.\.p?(\d+))?$/, (_whole, from, to) => (
-    to === undefined ? `p${Number(from) + 1}` : `p${Number(from) + 1}..p${Number(to) + 1}`
-  ))
-}
-
-/** @returns {{ version: number, songs: object[] }} */
-export function readLibrary() {
-  const path = join(svsHome(), 'library.json')
+function readManifest() {
+  const path = manifestPath()
   if (!existsSync(path)) return { version: LIBRARY_VERSION, songs: [] }
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf8'))
-    if (!Array.isArray(parsed.songs)) return { version: LIBRARY_VERSION, songs: [] }
-    const version = typeof parsed.version === 'number' ? parsed.version : 1
-    return { version: LIBRARY_VERSION, songs: parsed.songs.map((song) => migrateSong(song, version)) }
+    if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.songs)) {
+      return { version: LIBRARY_VERSION, songs: [] }
+    }
+    return { version: typeof parsed.version === 'number' ? parsed.version : 1, songs: parsed.songs }
   } catch {
     throw new Error(`library.json is unreadable; move ${path} aside to start over`)
   }
 }
 
-/** @param {{ version: number, songs: object[] }} library */
+/** @param {object[]} songs */
+function writeManifest(songs) {
+  writeJsonAtomic(manifestPath(), { version: LIBRARY_VERSION, songs })
+}
+
+/**
+ * Load one manifest record together with its external `.osr` score.
+ * @param {object} record
+ */
+function loadSongRecord(record) {
+  if (record === null || typeof record !== 'object') {
+    throw new Error('library.json contains a non-object song record')
+  }
+  if (record.formatVersion !== LIBRARY_VERSION || typeof record.scorePath !== 'string') {
+    throw new Error(
+      `song ${JSON.stringify(record.id ?? '(unknown)')} is not migrated to library version ${LIBRARY_VERSION}; restart DClilt to run startup migration`,
+    )
+  }
+  const file = resolveScoreFilePath(svsHome(), record.scorePath, 'scores')
+  const score = readScoreFile(file, `song ${record.id}`)
+  return hydrateSong({ ...record, score })
+}
+
+/**
+ * Read every stored song with its score loaded from `.osr`.
+ * @returns {{ version: number, songs: object[] }}
+ */
+export function readLibrary() {
+  const manifest = readManifest()
+  return { version: LIBRARY_VERSION, songs: manifest.songs.map(loadSongRecord) }
+}
+
+/**
+ * Write the whole library (scores first, then the manifest).
+ * @param {{ version?: number, songs: object[] }} library
+ */
 export function writeLibrary(library) {
   ensureDir()
-  writeJson(join(svsHome(), 'library.json'), {
-    version: LIBRARY_VERSION,
-    songs: library.songs.map(persistedSong),
+  const songs = Array.isArray(library?.songs) ? library.songs : []
+  const persisted = songs.map((song) => {
+    if (song === null || typeof song !== 'object') throw new Error('library song must be an object')
+    if (song.score !== undefined && song.score !== null) {
+      ensureSongDocument(song)
+      hydrateSong(song)
+      const file = resolveScoreFilePath(svsHome(), song.scorePath, 'scores')
+      writeScoreFile(file, song.score, `song ${song.id}`)
+      return persistedSong(song)
+    }
+    if (song.formatVersion !== LIBRARY_VERSION || typeof song.scorePath !== 'string') {
+      throw new Error(`song ${JSON.stringify(song.id ?? '(unknown)')} is missing its score document`)
+    }
+    return persistedSong(song)
   })
+  writeManifest(persisted)
 }
 
 /**
@@ -439,15 +412,19 @@ export function clearMedia() {
   return { removed, freedBytes }
 }
 
-/** @returns {object[]} Songs newest first by creation time. */
+/**
+ * Manifest summaries newest first by creation time (scores are not loaded).
+ * @returns {object[]}
+ */
 export function listSongs() {
   const stamp = (song) => String(song.createdAt ?? song.ingest?.createdAt ?? '')
-  return readLibrary().songs.slice().sort((a, b) => stamp(b).localeCompare(stamp(a)))
+  return readManifest().songs.slice().sort((a, b) => stamp(b).localeCompare(stamp(a)))
 }
 
 /** @param {string} id @returns {object | undefined} */
 export function getSong(id) {
-  return readLibrary().songs.find((song) => song.id === id)
+  const record = readManifest().songs.find((song) => song?.id === id)
+  return record === undefined ? undefined : loadSongRecord(record)
 }
 
 /**
@@ -466,13 +443,13 @@ export function requireSong(ref) {
   const wanted = String(ref ?? '').trim()
   const songs = listSongs()
   const byId = songs.find((entry) => entry.id === wanted)
-  if (byId !== undefined) return byId
+  if (byId !== undefined) return loadSongRecord(byId)
   const titlesOf = (matches) => matches.map((entry) => `${entry.id} "${entry.title}"`).join(', ')
   const titled = wanted === '' ? [] : songs.filter((entry) => String(entry.title ?? '').trim() === wanted)
-  if (titled.length === 1) return titled[0]
+  if (titled.length === 1) return loadSongRecord(titled[0])
   if (titled.length > 1) throw new Error(`${titled.length} songs are titled ${JSON.stringify(wanted)}; use the id: ${titlesOf(titled)}`)
   const prefixed = wanted === '' ? [] : songs.filter((entry) => String(entry.title ?? '').startsWith(wanted))
-  if (prefixed.length === 1) return prefixed[0]
+  if (prefixed.length === 1) return loadSongRecord(prefixed[0])
   if (prefixed.length > 1) throw new Error(`${prefixed.length} songs start with ${JSON.stringify(wanted)}; use the id: ${titlesOf(prefixed)}`)
   const known = titlesOf(songs.slice(0, 12))
   throw new Error(`no song is ${JSON.stringify(wanted)}${known === '' ? '' : `; known songs: ${known}`}`)
@@ -485,11 +462,16 @@ export function requireSong(ref) {
 export function putSong(song) {
   ensureSongDocument(song)
   hydrateSong(song)
-  const library = readLibrary()
-  const index = library.songs.findIndex((entry) => entry.id === song.id)
-  if (index === -1) library.songs.push(song)
-  else library.songs[index] = song
-  writeLibrary(library)
+  const file = resolveScoreFilePath(svsHome(), song.scorePath, 'scores')
+  writeScoreFile(file, song.score, `song ${song.id}`)
+  const manifest = readManifest()
+  const songs = manifest.songs.slice()
+  const index = songs.findIndex((entry) => entry?.id === song.id)
+  const persisted = persistedSong(song)
+  if (index === -1) songs.push(persisted)
+  else songs[index] = persisted
+  ensureDir()
+  writeManifest(songs)
 }
 
 /**
@@ -516,16 +498,20 @@ export function updateSong(id, mutate) {
  */
 export function copySong(id, overrides = {}) {
   const origin = requireSong(id)
-  const copy = JSON.parse(JSON.stringify(origin))
   const now = new Date().toISOString()
-  copy.id = freshSongId()
-  copy.title = typeof overrides.title === 'string' && overrides.title.trim() !== ''
-    ? overrides.title.trim()
-    : `${origin.title} (copy)`
+  const copy = {
+    ...JSON.parse(JSON.stringify(persistedSong(origin))),
+    score: JSON.parse(JSON.stringify(origin.score)),
+    id: freshSongId(),
+    title: typeof overrides.title === 'string' && overrides.title.trim() !== ''
+      ? overrides.title.trim()
+      : `${origin.title} (copy)`,
+    copiedFrom: { songId: origin.id, at: now },
+    createdAt: now,
+    updatedAt: now,
+  }
   if (typeof overrides.intro === 'string') copy.intro = overrides.intro
-  copy.copiedFrom = { songId: origin.id, at: now }
-  copy.createdAt = now
-  copy.updatedAt = now
+  delete copy.scorePath
   putSong(copy)
   return copy
 }
@@ -534,9 +520,10 @@ export function copySong(id, overrides = {}) {
  * @returns {string} An unused `sq_<8 hex>` id.
  */
 export function freshSongId() {
+  const existing = new Set(readManifest().songs.map((song) => song?.id))
   for (let attempt = 0; attempt < 32; attempt++) {
     const id = `sq_${randomBytes(4).toString('hex')}`
-    if (getSong(id) === undefined) return id
+    if (!existing.has(id)) return id
   }
   throw new Error('could not allocate a song id')
 }
@@ -546,11 +533,20 @@ export function freshSongId() {
  * @returns {boolean} Whether a song was removed.
  */
 export function removeSong(id) {
-  const library = readLibrary()
-  const before = library.songs.length
-  library.songs = library.songs.filter((song) => song.id !== id)
-  if (library.songs.length === before) return false
-  writeLibrary(library)
+  const manifest = readManifest()
+  const before = manifest.songs.length
+  const target = manifest.songs.find((song) => song?.id === id)
+  const songs = manifest.songs.filter((song) => song?.id !== id)
+  if (songs.length === before) return false
+  ensureDir()
+  writeManifest(songs)
+  if (target !== undefined && typeof target.scorePath === 'string') {
+    try {
+      rmSync(resolveScoreFilePath(svsHome(), target.scorePath, 'scores'), { force: true })
+    } catch {
+      // A malformed legacy path must not prevent removing the manifest entry.
+    }
+  }
   return true
 }
 
@@ -577,7 +573,7 @@ export function findVariant(song, id) {
 
 /** Delete every stored score whose bytes are no longer referenced by a song. */
 export function pruneSources() {
-  const referenced = new Set(readLibrary().songs.map((song) => song.source?.sha256).filter(Boolean))
+  const referenced = new Set(readManifest().songs.map((song) => song.source?.sha256).filter(Boolean))
   const dir = join(svsHome(), 'sources')
   if (!existsSync(dir)) return 0
   let removed = 0
