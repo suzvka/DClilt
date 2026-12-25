@@ -114,6 +114,8 @@ const run = async (command, input) => {
 }
 contract(byName.svs, await run('help'))
 contract(byName.svs, await run('caps'))
+contract(byName.svs, await run('version'))
+contract(byName.svs, await run('version --json'))
 contract(byName.svs, await run('guide'))
 contract(byName.svs, await run('guide compose'))
 contract(byName.svs, await run('guide compose --json'))

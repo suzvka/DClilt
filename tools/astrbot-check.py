@@ -227,6 +227,10 @@ async def check(folder, port):
     def cli(*args):
         return json.loads(subprocess.check_output(['node', folder / 'vendor/bin/svs.mjs', '--data-dir', home, *args]))
 
+    meta_text = (folder / 'metadata.yaml').read_text(encoding='utf-8')
+    version = re.search(r'^version:\s*["\']?([^"\'\s#]+)', meta_text, re.M).group(1)
+    assert cli('version', '--json') == {'version': version}, cli('version', '--json')
+
     seeded = json.loads(subprocess.check_output([
         'node', folder / 'vendor/bin/seed.mjs', '--data-dir', home]))
     assert seeded['seeded'] == ['sq_2394ea7933'], seeded
@@ -265,8 +269,9 @@ async def check(folder, port):
     assert 'lines' in sing.parameters['properties'], sing.parameters
     assert {'songId', 'canvas', 'fragmentId', 'notes', 'syllables', 'bpm', 'meter', 'range', 'lines', 'language'} <= set(sing.parameters['properties']), sing.parameters
     assert sing.parameters['required'] == []
-    assert '四种来源严格四选一' in sing.description and 'fragmentId' in sing.description, sing.description
+    assert '作曲 skill' in sing.description and 'fragmentId' in sing.parameters['properties'], sing.description
     assert 'canvas' in sing.parameters['properties']
+    assert 'input' not in svs_cli.parameters['properties'], svs_cli.parameters
     assert '当前曲库只读' in svs_cli.description, svs_cli.description
     assert sing.execution_timeout == 60 and svs_cli.execution_timeout == 60
     assert song in await svs_cli.call(ctx, command='song list')
@@ -285,6 +290,8 @@ async def check(folder, port):
     assert is_read('audio j_12345678 --mode file')
     assert is_read('usage')
     assert is_read('usage --json')
+    assert is_read('version')
+    assert is_read('version --json')
     assert not is_read('edit sq_1 --ops []')
     assert not is_read('compose')
     assert is_read('guide compose')
@@ -417,11 +424,9 @@ async def check(folder, port):
     writer = load(folder, data_dir=home)(host(write_tools), {'allow_writes': True, 'wait_ms': 5000})
     assert set(write_tools) == {'svs', 'svs_melody', 'svs_sing', 'svs_canvas', 'canvas_read', 'canvas_edit'}, write_tools
     # Legacy edit / compose / lyrics update on the model svs tool redirect to the canvas.
-    await fails(write_tools['svs'].call(ctx, command=f'edit {song} --name high --json',
-        input=json.dumps([{'kind': 'transpose', 'range': 'p1', 'semitones': 1}])), '画布')
-    await fails(write_tools['svs'].call(ctx, command='compose --json',
-        input=json.dumps({'title': '写谱测试', 'lines': [{'notes': 'C4:1 D4:1', 'lyrics': '啦 啦'}]})), '画布')
-    await fails(write_tools['svs'].call(ctx, command=f'lyrics update {song}', input='# START_UPDATE 1\n啦\n# END_UPDATE'), '画布')
+    await fails(write_tools['svs'].call(ctx, command=f'edit {song} --name high --json'), '画布')
+    await fails(write_tools['svs'].call(ctx, command='compose --json'), '画布')
+    await fails(write_tools['svs'].call(ctx, command=f'lyrics update {song}'), '画布')
 
     # svs_melody writes into the session canvas via subprocess; library is untouched.
     assert 'svs_melody' not in tools and 'svs_canvas' not in tools and 'canvas_edit' not in tools, 'read-only AstrBot instance must not register canvas write tools'
@@ -515,6 +520,7 @@ async def check(folder, port):
     proxy = web.web_rpc.__globals__['web_request']
     try:
         caps = await rpc(web, 'capabilities')
+        assert caps['version'] == version, caps
         assert caps['songEditor'] == {'syllableEdits': True, 'annotations': True, 'languages': True}, caps
         assert caps['writable'] is True, caps
         assert caps['importers'][0]['id'] == 'midi'
@@ -748,6 +754,9 @@ async def main():
         assert required <= names, sorted(required - names)
         meta = archive.read('metadata.yaml').decode('utf-8')
         assert f'name: {PLUGIN_NAME}' in meta and 'astrbot_version:' in meta, meta
+        meta_version = re.search(r'^version:\s*["\']?([^"\'\s#]+)', meta, re.M).group(1)
+        vendored = json.loads(archive.read('vendor/package.json'))
+        assert vendored.get('version') == meta_version, (meta_version, vendored)
         assert 'repo: https://github.com/' in meta and 'category: media' in meta, meta
         assert 'display_name:' in meta and 'short_desc:' in meta, meta
         assert 'logo: https://' in meta and 'logo.png' in names, meta

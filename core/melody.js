@@ -31,15 +31,38 @@ const MAX_SEED = 0xffffffff
 const MIN_RANGE_MIDI = 35
 const MAX_RANGE_MIDI = 94
 
+/** Hanzi the DCsynth lyric preprocessor keeps or approximates (CJK blocks plus 〇). */
+const LYRIC_HANZI = /[\u3007\u3400-\u9fff\uf900-\ufaff]/
+/** Non-Hanzi letters/digits sit outside the melody service's lyric vocabulary. */
+const LYRIC_LETTER_OR_DIGIT = /[\p{L}\p{N}]/u
+
+/**
+ * Characters in one lyric line that DCsynth's melody preprocessor rejects with
+ * E_OOV_CHAR (non-Hanzi letters/digits), first-seen order, de-duplicated.
+ * Punctuation and whitespace are cleaned by the service, so they pass.
+ * @param {string} line
+ * @returns {string[]}
+ */
+function lyricOffenders(line) {
+  const found = []
+  for (const ch of Array.from(line)) {
+    if (LYRIC_HANZI.test(ch) || !LYRIC_LETTER_OR_DIGIT.test(ch)) continue
+    if (!found.includes(ch)) found.push(ch)
+  }
+  return found
+}
+
 /**
  * Validate and normalize one `svs_melody` call into a DCsynth request shape.
  *
  * Only the fields `/v1/melody/generate` accepts are allowed through (its intent
  * schema is strict and rejects extras with 422). Chinese lyric punctuation is
  * left for the server to clean so its `punctuation_removed` warnings stay true.
+ * Letters/digits in `lines` and lyricProxy syllable counts that cannot match
+ * their slots fail here, before a melody call is spent.
  *
- * @param {unknown} args Tool arguments (`title`, `lines?`, `syllableCounts?`, `syllables?`, `intent?`, `seed?`, `melody?`).
- * @returns {{ title: string, lines: string[], lyricProxy: boolean, syllables?: string[], request: { lines: string[], intent?: object, seed?: number, melody?: string } }}
+ * @param {unknown} args Tool arguments (`title`, `lines?`, `syllableCounts?`, `syllables?`, `intent?`, `seed?`).
+ * @returns {{ title: string, lines: string[], lyricProxy: boolean, syllables?: string[], request: { lines: string[], intent?: object, seed?: number } }}
  */
 export function prepareMelodyInput(args) {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) {
@@ -75,6 +98,13 @@ export function prepareMelodyInput(args) {
       }
       return trimmed
     })
+    lines.forEach((line, index) => {
+      const offenders = lyricOffenders(line)
+      if (offenders.length > 0) {
+        const shown = offenders.slice(0, 6).join('、')
+        throw new Error(`lines 第 ${index + 1} 行含旋律服务不支持的字符「${shown}${offenders.length > 6 ? '…' : ''}」：中文歌词行只收汉字，标点/空白会自动清洗，字母、数字会被拒（E_OOV_CHAR）。请改写成同音汉字，或改用 syllableCounts + syllables 驱动生成（落画后再用 canvas_edit 改展示歌词）。本次未调用旋律服务。`)
+      }
+    })
   } else {
     if (!Array.isArray(input.syllableCounts) || input.syllableCounts.length === 0) {
       throw new Error('syllableCounts 必须是非空数组：每行音节槽数（1–64 项，每项 1–127 的整数）。')
@@ -106,6 +136,16 @@ export function prepareMelodyInput(args) {
       }
       return line.trim()
     })
+    if (lyricProxy) {
+      // lyricProxy slot counts are declared up front, so a token-count mistake
+      // is a local error instead of a melody call thrown away afterwards.
+      syllables.forEach((entry, index) => {
+        const tokens = entry.split(/\s+/).filter(Boolean)
+        if (tokens.length !== input.syllableCounts[index]) {
+          throw new Error(`syllables 第 ${index + 1} 行有 ${tokens.length} 个音节，但 syllableCounts 第 ${index + 1} 项为 ${input.syllableCounts[index]}；须逐一对应。本次未调用旋律服务。`)
+        }
+      })
+    }
   }
 
   let intent
@@ -168,12 +208,6 @@ export function prepareMelodyInput(args) {
     seed = randomInt(1, MAX_SEED + 1)
   }
 
-  let melodyId
-  if (input.melody !== undefined && input.melody !== null && input.melody !== '') {
-    if (typeof input.melody !== 'string' || input.melody.trim() === '') throw new Error('melody 必须是非空的旋律服务 ID 字符串。')
-    melodyId = input.melody.trim()
-  }
-
   return {
     title,
     lines,
@@ -183,7 +217,6 @@ export function prepareMelodyInput(args) {
       lines,
       ...(intent !== undefined ? { intent } : {}),
       ...(seed !== undefined ? { seed } : {}),
-      ...(melodyId !== undefined ? { melody: melodyId } : {}),
     },
   }
 }
@@ -321,6 +354,51 @@ export function buildMelodyPart({ title = '', request, result, syllables, lyricP
     lyricProxy,
     syllableLineCounts,
   }
+}
+
+/** @param {{ midi: number }[]} notes @returns {{ low: number, high: number } | null} */
+function pitchBounds(notes) {
+  let low = Infinity
+  let high = -Infinity
+  for (const note of notes) {
+    const midi = Number(note?.midi)
+    if (!Number.isFinite(midi)) continue
+    low = Math.min(low, midi)
+    high = Math.max(high, midi)
+  }
+  return Number.isFinite(low) ? { low, high } : null
+}
+
+/**
+ * Actual pitch span formatted like "G4–E5(67–76)".
+ * @param {{ midi: number }[]} notes
+ * @returns {string}
+ */
+export function describePitchRange(notes) {
+  const bounds = pitchBounds(notes)
+  return bounds === null ? '' : `${pitchName(bounds.low)}–${pitchName(bounds.high)}(${bounds.low}–${bounds.high})`
+}
+
+/**
+ * Notice when a generated melody sits entirely away from the requested
+ * vocalRange: DCsynth maps vocalRange onto statistical pitch bins, so a
+ * section can come back in the wrong register (e.g. a chorus asked at
+ * [67, 79] landing at D4–B4 62–71). Returns undefined when the range centre
+ * lands inside the requested interval or no vocalRange was asked.
+ * @param {unknown} vocalRange requested [lowMidi, highMidi]
+ * @param {{ midi: number }[]} notes
+ * @returns {string | undefined}
+ */
+export function vocalRangeNotice(vocalRange, notes) {
+  if (!Array.isArray(vocalRange) || vocalRange.length !== 2) return undefined
+  const [lo, hi] = vocalRange
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return undefined
+  const bounds = pitchBounds(notes)
+  if (bounds === null) return undefined
+  const center = (bounds.low + bounds.high) / 2
+  if (center >= lo && center <= hi) return undefined
+  const low = center < lo
+  return `实际音域 ${describePitchRange(notes)} 与请求的 vocalRange [${lo}, ${hi}] 偏差较大（整段偏${low ? '低' : '高'}；vocalRange 只是倾向提示），需要${low ? '抬高' : '降低'}时建议换 creativity/seed 重新生成（可先 target:"fragment" 择优）。`
 }
 
 /**

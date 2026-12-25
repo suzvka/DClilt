@@ -17,6 +17,7 @@
 import { assertImporter, assertImported, assertOperation, assertSynth } from './contracts.js'
 import { readMigrationStatus } from './migrations.js'
 import { createRegistry } from './registry.js'
+import { pluginVersion } from './version.js'
 
 export class SvsService {
   constructor() {
@@ -138,6 +139,7 @@ export class SvsService {
       ...(provider.capabilities === undefined ? {} : provider.capabilities()),
     }))
     return {
+      version: pluginVersion(),
       importers: this.importers.list().map((importer) => ({
         id: importer.id,
         label: importer.label,

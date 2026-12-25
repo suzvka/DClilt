@@ -28,7 +28,7 @@ import { buildInlineScore } from './compose.js'
 import { renderTimeline } from './timeline.js'
 import { activeConnection } from './providers.js'
 import { DEFAULT_LANGUAGE, HANZI, isZhLanguage, normalizeLanguage, parseLanguageCode } from './languages.js'
-import { MELODY_MOODS, MELODY_SECTIONS, buildMelodyPart, prepareMelodyInput } from './melody.js'
+import { MELODY_MOODS, MELODY_SECTIONS, buildMelodyPart, describePitchRange, prepareMelodyInput, vocalRangeNotice } from './melody.js'
 import { lineFingerprint, lookupLineSyllables, writeSyllableLines } from './syllables.js'
 import { fragmentSourceText, readFragment, updateFragmentSyllables, writeFragment } from './fragments.js'
 import {
@@ -83,14 +83,13 @@ function cliTool({ service, jobs, mediaUrl }) {
 【唱曲库里的歌（不改词不改音）】直接 svs_sing({ songId })，无需先看谱；首次若提示某行缺演唱音节，按报错为该行传一次 lines 后即会沉淀，之后同曲零参数可直接点唱。
 【获取音频】合成完成唤醒后或用户索要音频时，用 "audio <jobId>"（可选 --mode voice 发语音或 --mode file 发文件）找回或发送已合成音频。
 【创作与一切修改】请走画布环境：写新旋律用 svs_melody（直接写画布、不入库），查看画布源文本用 canvas_read，改音高/时值/休止/词/移调用 canvas_edit，修改已有曲目先用 svs_canvas 的 load 把曲目载入画布再改，最后 svs_canvas save 入库。本工具的 edit / compose / lyrics update 已收敛到画布，调用会被拒绝并指引画布用法。
-【曲库管理】song list、song brief <id>（需要逐行音符/静音细节时排查用）、song rename <id> <新名>、song intro <id> "<简介>"（省略=清空）、song delete <id> --yes、annotations 标注管理、import analyze/learn 学新歌入库；查合成配额用 "usage"；其它语法用 "help" 查全文。
+【曲库管理】song list、song brief <id>（需要逐行音符/静音细节时排查用）、song rename <id> <新名>、song intro <id> "<简介>"（省略=清空）、song delete <id> --yes、annotations 标注管理、import analyze/learn 学新歌入库；查合成配额用 "usage"，查当前版本号用 "version"；其它语法用 "help" 查全文。
 【技能库】guide list 列出内置与用户技能；guide <name> 读正文（如 guide compose 读段落创作与画布指南）。
 【输出】默认文本足够；--json 仅在需要精确解析结构时用。`,
     parameters: {
       type: 'object', additionalProperties: false, required: ['command'],
       properties: {
         command: { type: 'string', description: '如 "song brief sq_1a2b3c"、"audio j_xxx --mode voice"、"guide compose"、"song list"、"usage"、"import analyze ..."。' },
-        input: { type: 'string', description: '部分命令的 stdin 文本（如 import 相关输入）；创作/改词/改音不用此参数，请用画布工具。' },
       },
     },
     output: {
@@ -105,7 +104,7 @@ function cliTool({ service, jobs, mediaUrl }) {
       if (blocked) {
         throw new Error('修改统一在画布上进行（本次命令未执行）：创作新乐段直接用 svs_melody 写进画布；修改已有曲目先用 svs_canvas({ action: "load", songId: "<曲目id或歌名>" }) 载入画布，再用 canvas_read 查看源文本、用 canvas_edit 的 old_string/new_string（或 transpose/shift）修改；满意后用 svs_canvas({ action: "save" }) 另存入库。')
       }
-      return runCli(command, typeof args.input === 'string' ? args.input : undefined, { service, jobs, mediaUrl })
+      return runCli(command, undefined, { service, jobs, mediaUrl })
     },
     render: (value) => value.output,
   }
@@ -649,14 +648,14 @@ function melodyTool({ service }) {
     name: 'svs_melody',
     description: `调用此工具前请确保你已加载过作曲 skill。按照参数生成一段旋律。
 【输入】
-- lines：中文歌词数组，一行一句（1–64 行）；中文按字对齐发声位。
+- lines：中文歌词数组，一行一句（1–64 行）；中文按字对齐发声位。只收汉字，标点/空白由服务端清洗；字母、数字等会被拒（E_OOV_CHAR）——改写同音汉字，或改用 syllableCounts + syllables。
 - syllableCounts：无歌词/只想定节奏时，每行音节槽数数组（1–64 项，每项 1–127），系统用占位字「啦」重复生成对应长度的行驱动 API（返回 lyricProxy: true）。
 - lines 与 syllableCounts 二选一（不可同时传，也不可都省略）。
-- syllables：可选 string[]，与 lines/syllableCounts 等长，每行用空格给出该行各发声位的实际演唱音节（如 ["ni hao"]、["beau ti ful"]）；英文/非中文唱词可用 syllableCounts + syllables，或中文代理行 + syllables 覆盖成英文音节；zh 不要放汉字。不给则首唱时再按报错补。
-- language：可选演唱语言短码（如 zh、en，默认 zh）；用英文 syllables 或英文唱词时传 "en"，落盘到画布/片段后试唱即按该语言发送。
+- syllables：string[]，与 lines/syllableCounts 等长，每行用空格给出该行各发声位的实际演唱音节（数量=该行发声位数：lines 即汉字数，syllableCounts 即槽数），如 ["jian shi wu gai chao zhe tian bian fei"]、["beau ti ful"]；zh 写无声调拼音（不要汉字，多音字按语义定音）。写中文歌词时建议顺手一并给出，落画后直接零参试唱；不给则首唱前还要按提示补一次 lines 拼音。英文/非中文唱词用 syllableCounts + syllables，或中文代理行 + syllables 覆盖成英文音节。
+- language：可选演唱语言短码（如 zh、en，默认 zh）；落盘到画布/片段后试唱即按该语言发送；用英文 syllables 时传 "en"（lines 仍用汉字或 syllableCounts）。
 【target 两种落点】
-- canvas（默认）：直接作用于当前会话画布（省略 range=追加新段；传 range 如 "p1..p4"=替换已存在的这些行，range 不能越界用来追加），返回回执 + 本次写入行的源文本 view（已含小节分界、行拍区间、逐音起始拍与全画布标签音域，无需紧接再调 canvas_read）。每次调用均独立生成（不参考画布已有旋律），追加或替换只改动对应行，画布其它行不动。注意：intent.vocalRange/tempo 只是给服务的倾向/速度标记，实际音域以回执 view 为准；不传 syllables 时中文行没有拼音缓存，首次试唱需按提示补 lines 拼音。
-- fragment：不落画布，存为当前会话片段并返回 fragmentId + 全部原始信息（逐音 notes、breaks、tags、source 源文本、完整元数据）。用法：svs_sing({ fragmentId }) 试唱（中文未传 syllables 时首唱需按报错补一次 lines 拼音）；或 svs_canvas({ action: "apply", fragmentId, range? }) 原文写入画布；或自行改写 source/notes 后配合 canvas_edit 或 svs_sing({ notes, syllables }) 使用。
+- canvas（默认）：直接作用于当前会话画布（省略 range=追加新段；传 range 如 "p1..p4"=替换已存在的这些行，range 不能越界用来追加），返回回执 + 本次写入行的源文本 view（已含小节分界、行拍区间、逐音起始拍与全画布标签音域，无需紧接再调 canvas_read）。每次调用均独立生成（不参考画布已有旋律），追加或替换只改动对应行，画布其它行不动。注意：intent.vocalRange/tempo 只是给服务的倾向/速度标记，实际音域以回执「音域分布」为准（整段偏离请求音区时 warning 会提示）；不传 syllables 时首次试唱需按提示补 lines 拼音。
+- fragment：不落画布，存为当前会话片段并返回 fragmentId + 全部原始信息（pitchRange 实际音域、逐音 notes、breaks、tags、source 源文本、完整元数据）。用法：svs_sing({ fragmentId }) 试唱（中文未传 syllables 时首唱需按报错补一次 lines 拼音）；或 svs_canvas({ action: "apply", fragmentId, range? }) 原文写入画布；或自行改写 source/notes 后配合 canvas_edit 或 svs_sing({ notes, syllables }) 使用。
 【intent 只能含以下 6 个可选字段，多传 422】
 - section：${MELODY_SECTIONS.join(' / ')} 旋律倾向：缺省 verse。需配合音域/情绪才能拉开对比。
 - mood：${MELODY_MOODS.join(' / ')}（缺省 neutral）。
@@ -671,7 +670,7 @@ function melodyTool({ service }) {
         target: { type: 'string', enum: ['canvas', 'fragment'], description: '落点：canvas（默认）直接写入当前会话画布；fragment 存为会话片段并返回完整原始旋律信息供自行使用。' },
         lines: {
           type: 'array', items: { type: 'string' },
-          description: '中文歌词，一行一句；1–64 行，每行去标点后 1–127 字符。与 syllableCounts 二选一。',
+          description: '中文歌词，一行一句；1–64 行，每行去标点后 1–127 字。只收汉字（标点/空白服务端清洗），字母/数字会被拒（E_OOV_CHAR）。与 syllableCounts 二选一。',
         },
         syllableCounts: {
           type: 'array', items: { type: 'integer' },
@@ -679,11 +678,11 @@ function melodyTool({ service }) {
         },
         syllables: {
           type: 'array', items: { type: 'string' },
-          description: '可选：与 lines/syllableCounts 等长，每行空格分隔的演唱音节 token，数量须等于该行去重后的发声位数（syllableIndex 数）；如 en 写 ["beau ti ful"]；zh 写无声调拼音、不要汉字。',
+          description: '建议与 lines 同给：与 lines/syllableCounts 等长，每行空格分隔的演唱音节 token，数量须等于该行发声位数（lines 为汉字数，syllableCounts 为槽数）；如 ["jian shi wu gai"]、["beau ti ful"]；zh 写无声调拼音、多音字按语义定音，不要汉字。',
         },
         language: {
           type: 'string',
-          description: '可选：该旋律/片段的演唱语言短码（如 zh、en），默认 zh；英文唱词或英文 syllables 请传 "en"。',
+          description: '可选：落盘到画布/片段后的演唱语言短码（如 zh、en），默认 zh；用英文 syllables 时传 "en"。',
         },
         intent: {
           type: 'object', additionalProperties: false,
@@ -692,12 +691,11 @@ function melodyTool({ service }) {
             tempo: { type: 'number', description: 'BPM 30–300；仅写入乐谱速度标记，不改变模型节奏生成；缺省 90。' },
             mood: { type: 'string', enum: MELODY_MOODS, description: '缺省 neutral。' },
             section: { type: 'string', enum: MELODY_SECTIONS, description: '旋律倾向：缺省 verse。需配合音域/情绪才能拉开对比。' },
-            vocalRange: { type: 'array', items: { type: 'integer' }, description: '[最低音 MIDI, 最高音 MIDI]（35 ≤ 最低 < 最高 ≤ 94），如 [60, 74]。' },
+            vocalRange: { type: 'array', items: { type: 'integer' }, description: '[最低音 MIDI, 最高音 MIDI]（35 ≤ 最低 < 最高 ≤ 94），如 [60, 74]；只是给服务的倾向，实际音域以回执为准。' },
             creativity: { type: 'number', description: '创意度 0–1；省略用模型默认。' },
           },
         },
         seed: { type: 'integer', description: '随机种子 0–4294967295；省略时自动随机非 0 种子，显式传同一 seed 与相同参数可复现。' },
-        melody: { type: 'string', description: '可选旋律服务 ID；省略用平台默认服务。' },
         range: { type: 'string', description: '仅 target:"canvas" 用：替换画布中已存在的行范围（如 "p1..p4"，1-based），越界报错；追加新段必须省略 range。target:"fragment" 不可传。' },
       },
     },
@@ -721,6 +719,7 @@ function melodyTool({ service }) {
         meter: { type: 'array', items: { type: 'integer' }, description: '仅 fragment：拍号，如 [4,4]。' },
         intent: { type: 'object', description: '仅 fragment：本次请求的 intent 原样。' },
         lyricProxy: { type: 'boolean', description: '是否使用占位歌词（啦啦…）驱动生成；为 true 时请用 syllables 或自行改写唱词。' },
+        pitchRange: { type: 'string', description: '仅 fragment：本次旋律实际音域，如 "G4–E5(67–76)"。' },
         notes: {
           type: 'array',
           description: '仅 fragment：逐音原始信息（首音 start 已归零）。',
@@ -792,7 +791,10 @@ function melodyTool({ service }) {
       const signal = context.signal ?? new AbortController().signal
       const result = await provider.generateMelody(request, signal)
       const part = buildMelodyPart({ title, request, result, syllables, lyricProxy })
-      const warning = part.warnings.length === 0 ? undefined : part.warnings.join(' ')
+      const warningParts = [...part.warnings]
+      const rangeNotice = vocalRangeNotice(request.intent?.vocalRange, part.notes)
+      if (rangeNotice !== undefined) warningParts.push(rangeNotice)
+      const warning = warningParts.length === 0 ? undefined : warningParts.join(' ')
 
       if (target === 'canvas') {
         // Re-read after the network wait so a concurrent edit in the same canvas is kept.
@@ -892,6 +894,7 @@ function melodyTool({ service }) {
         lineCount: frag.tags.length,
         noteCount: frag.notes.length,
         durationSec,
+        pitchRange: describePitchRange(frag.notes),
         notes: frag.notes.map((note) => ({ ...note })),
         breaks: [...frag.breaks],
         tags: [...frag.tags],

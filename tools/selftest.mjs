@@ -2224,8 +2224,17 @@ try {
   })
   await check('svs caps lists the registered surfaces', async () => {
     const output = await run('caps')
+    assert.match(output, /version: \d+\.\d+\.\d+/)
     assert.match(output, /importers: midi/)
     assert.match(output, /operations: transpose/)
+  })
+  await check('svs version reports the running package version', async () => {
+    const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+    assert.equal(await run('version'), `DClilt ${pkg.version}`)
+    assert.equal(await run('--version'), `DClilt ${pkg.version}`)
+    assert.deepEqual(JSON.parse(await run('version --json')), { version: pkg.version })
+    assert.deepEqual(JSON.parse(await run('--version --json')), { version: pkg.version })
+    assert.match(await run('help'), /version \[--json\]/)
   })
   await check('svs song list shows title and intro', async () => {
     await run(`song intro ${song.id} 一首测试曲`)
@@ -2726,10 +2735,16 @@ try {
               { pitch: 69, startTick: 0, durationTicks: 480, sentenceIndex: 0, syllableIndex: 0 },
               { pitch: 71, startTick: 480, durationTicks: 480, sentenceIndex: 0, syllableIndex: 1 },
               { pitch: 74, startTick: 960, durationTicks: 480, sentenceIndex: 0, syllableIndex: 2 },
-              { pitch: 69, startTick: 1920, durationTicks: 960, sentenceIndex: 0, syllableIndex: 3 },
+              { pitch: 69, startTick: 1440, durationTicks: 480, sentenceIndex: 0, syllableIndex: 3 },
+              { pitch: 67, startTick: 1920, durationTicks: 720, sentenceIndex: 0, syllableIndex: 4 },
+              { pitch: 69, startTick: 2640, durationTicks: 480, sentenceIndex: 0, syllableIndex: 5 },
+              { pitch: 71, startTick: 3360, durationTicks: 480, sentenceIndex: 0, syllableIndex: 6 },
               { pitch: 66, startTick: 3840, durationTicks: 960, sentenceIndex: 1, syllableIndex: 0 },
               { pitch: 67, startTick: 4800, durationTicks: 480, sentenceIndex: 1, syllableIndex: 1 },
               { pitch: 69, startTick: 5280, durationTicks: 480, sentenceIndex: 1, syllableIndex: 2 },
+              { pitch: 71, startTick: 5760, durationTicks: 480, sentenceIndex: 1, syllableIndex: 3 },
+              { pitch: 69, startTick: 6240, durationTicks: 480, sentenceIndex: 1, syllableIndex: 4 },
+              { pitch: 66, startTick: 6720, durationTicks: 480, sentenceIndex: 1, syllableIndex: 5 },
             ],
           },
           seed: 21, meta: { key: 'D', sections: [{ lineFrom: 0, lineTo: 1, type: 'Chorus' }] }, warnings: [],
@@ -2755,9 +2770,85 @@ try {
       assert.equal(fetchCalls, before, 'out-of-range replacement fails locally before spending a melody call')
 
       const withPinyin = await byName.svs_melody.execute({
-        title: '雪山测试', lines: ['雪山啊你听我说', '风从你肩头过'], syllables: ['xue shan a ni', 'feng cong ni'], intent: { section: 'verse' },
+        title: '雪山测试', lines: ['雪山啊你听我说', '风从你肩头过'], syllables: ['xue shan a ni ting wo shuo', 'feng cong ni jian tou guo'], intent: { section: 'verse' },
       }, { signal: ctx.signal, agent: { id: 'melody-view-ready-test' } })
       assert.match(withPinyin.hint, /音节已就绪，无需 lines/)
+    } finally {
+      globalThis.fetch = originalFetch
+      library.writeConfig({ providers: prev.providers, synthProvider: prev.synthProvider })
+    }
+  })
+
+  await check('svs_melody rejects non-hanzi lyrics and lyricProxy syllable mismatches locally; reports pitch range and E_OOV advice', async () => {
+    const melodyMod = await import('../core/melody.js')
+    assert.throws(
+      () => melodyMod.prepareMelodyInput({ title: '歼十五T', lines: ['歼十五T 朝着天边飞'], syllables: ['jian shi wu ti chao zhe tian bian fei'] }),
+      (error) => {
+        assert.match(error.message, /第 1 行含旋律服务不支持的字符「T」/)
+        assert.match(error.message, /只收汉字/)
+        assert.match(error.message, /同音汉字/)
+        assert.match(error.message, /syllableCounts \+ syllables/)
+        assert.match(error.message, /本次未调用旋律服务/)
+        return true
+      },
+    )
+    assert.throws(() => melodyMod.prepareMelodyInput({ title: 'T', lines: ['2026 年我们'] }), /不支持的字符「2、0、6」/)
+    assert.doesNotThrow(() => melodyMod.prepareMelodyInput({ title: '标点', lines: ['晚风，轻轻吹！'] }), '标点与空白留给服务端清洗')
+    assert.throws(
+      () => melodyMod.prepareMelodyInput({ title: 'T', syllableCounts: [9], syllables: ['jian shi wu ti'] }),
+      /syllables 第 1 行有 4 个音节，但 syllableCounts 第 1 项为 9.*本次未调用旋律服务/,
+    )
+    assert.doesNotThrow(() => melodyMod.prepareMelodyInput({ title: 'T', syllableCounts: [3], syllables: ['beau ti ful'] }))
+
+    assert.equal(melodyMod.describePitchRange([{ midi: 67 }, { midi: 76 }, { midi: 69 }]), 'G4–E5(67–76)')
+    const lowNotice = melodyMod.vocalRangeNotice([67, 79], [{ midi: 62 }, { midi: 71 }])
+    assert.match(lowNotice, /实际音域 D4–B4\(62–71\) 与请求的 vocalRange \[67, 79\] 偏差较大（整段偏低/)
+    assert.match(lowNotice, /target:"fragment"/)
+    assert.equal(melodyMod.vocalRangeNotice([67, 79], [{ midi: 69 }, { midi: 76 }]), undefined, '音区落在请求区间内不提示')
+
+    const prev = library.readConfig()
+    const originalFetch = globalThis.fetch
+    const melody = {
+      score: {
+        ppq: 480, meter: '4/4', tempo: 96, key: 'G', sentences: ['歼十五改 朝着天边飞'],
+        notes: [
+          { pitch: 62, startTick: 0, durationTicks: 480, sentenceIndex: 0, syllableIndex: 0 },
+          { pitch: 64, startTick: 480, durationTicks: 480, sentenceIndex: 0, syllableIndex: 1 },
+          { pitch: 67, startTick: 960, durationTicks: 480, sentenceIndex: 0, syllableIndex: 2 },
+          { pitch: 69, startTick: 1440, durationTicks: 480, sentenceIndex: 0, syllableIndex: 3 },
+          { pitch: 71, startTick: 1920, durationTicks: 480, sentenceIndex: 0, syllableIndex: 4 },
+          { pitch: 69, startTick: 2400, durationTicks: 480, sentenceIndex: 0, syllableIndex: 5 },
+          { pitch: 67, startTick: 2880, durationTicks: 480, sentenceIndex: 0, syllableIndex: 6 },
+          { pitch: 64, startTick: 3360, durationTicks: 480, sentenceIndex: 0, syllableIndex: 7 },
+          { pitch: 62, startTick: 3840, durationTicks: 960, sentenceIndex: 0, syllableIndex: 8 },
+        ],
+      },
+      seed: 77, meta: { key: 'G', sections: [{ lineFrom: 0, lineTo: 0, type: 'Chorus' }] }, warnings: [],
+    }
+    library.writeConfig({ providers: prev.providers.map((p) => p.id === 'dcsynth' ? { ...p, baseUrl: 'https://melody.example.test', token: 'tok', singer: '' } : p) })
+    try {
+      globalThis.fetch = async () => Response.json({ type: 'result', melody })
+      const frag = await byName.svs_melody.execute({
+        title: '歼十五T副歌A', target: 'fragment', lines: ['歼十五改 朝着天边飞'],
+        syllables: ['jian shi wu gai chao zhe tian bian fei'],
+        intent: { section: 'chorus', vocalRange: [67, 79], creativity: 0.85 }, seed: 77,
+      }, { signal: new AbortController().signal, agent: { id: 'melody-range-notice-test' } })
+      assert.equal(frag.pitchRange, 'D4–B4(62–71)')
+      assert.match(frag.warning, /实际音域 D4–B4\(62–71\) 与请求的 vocalRange \[67, 79\] 偏差较大/)
+
+      // 服务端仍回 E_OOV_CHAR（如本地预校验没拦住的符号）时，报错带上可执行的替代方案。
+      globalThis.fetch = async () => Response.json({
+        type: 'error', problem: { code: 'E_PROJECT_INVALID', message: "E_OOV_CHAR: unsupported character 'T' in line 0", status: 422 },
+      })
+      await assert.rejects(
+        () => byName.svs_melody.execute({ title: '歼十五T', target: 'fragment', lines: ['歼十五改'] }, { signal: new AbortController().signal, agent: { id: 'melody-oov-test' } }),
+        (error) => {
+          assert.match(error.message, /E_OOV_CHAR: unsupported character 'T' in line 0/)
+          assert.match(error.message, /第 1 行含旋律服务不支持的字符 "T"/)
+          assert.match(error.message, /canvas_edit 改展示歌词/)
+          return true
+        },
+      )
     } finally {
       globalThis.fetch = originalFetch
       library.writeConfig({ providers: prev.providers, synthProvider: prev.synthProvider })
@@ -2943,6 +3034,8 @@ try {
       assert.doesNotMatch(pRangeRead.view, /1→ @0/)
 
       // Legacy edit/compose/lyrics-update verbs are refused on the model svs tool.
+      assert.equal(byName.svs.parameters.properties.input, undefined, 'svs.input is dead: no allowed command reads stdin')
+      assert.equal(byName.svs_melody.parameters.properties.melody, undefined, 'svs_melody.melody is undiscoverable; DCsynth always uses its platform default')
       await assert.rejects(() => byName.svs.execute({ command: 'edit sq_x --name a' }, {}), /画布/)
       await assert.rejects(() => byName.svs.execute({ command: 'compose --json' }, {}), /画布/)
       await assert.rejects(() => byName.svs.execute({ command: 'lyrics update sq_x' }, {}), /画布/)
@@ -4026,6 +4119,8 @@ try {
   })
   await check('capabilities route mirrors the service', async () => {
     const { json } = await call(undefined, '/svs/api/capabilities', 'GET')
+    const { pluginVersion } = await import('../core/version.js')
+    assert.equal(json.version, pluginVersion())
     assert.equal(json.importers[0].id, 'midi')
     assert.ok(json.synths.some((synth) => synth.id === 'thirdparty'))
     assert.equal(json.songEditor.syllableEdits, true)
@@ -5448,6 +5543,7 @@ try {
     const proxy = melodyRefactor.prepareMelodyInput({ title: 'T', syllableCounts: [4, 5] })
     assert.deepEqual(proxy.lines, ['啦啦啦啦', '啦啦啦啦啦'])
     assert.equal(proxy.lyricProxy, true)
+    assert.equal(melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'], melody: 'ignored' }).request.melody, undefined, 'melody service ID is no longer accepted')
     assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'], syllables: ['a', 'b'] }), /等长/)
     assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'], syllables: ['  '] }), /第 1 行必须是非空/)
     const failingScore = {
@@ -5865,6 +5961,15 @@ try {
     cli('song', 'delete', '小星星', '--yes', '--json')
     cli('song', 'list')
     assert.deepEqual(JSON.parse(readFileSync(join(freshLibrary, 'library.json'), 'utf8')).songs, [])
+  })
+  await check('bin/svs.mjs version prints the package version without touching a library', () => {
+    const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+    const done = spawnSync(process.execPath, [join(root, 'bin', 'svs.mjs'), '--version'], { encoding: 'utf8', env: { ...process.env, SVS_HOME: join(tempHome, 'version-only') } })
+    assert.equal(done.status, 0, done.stderr || done.stdout)
+    assert.equal(done.stdout.trim(), `DClilt ${pkg.version}`)
+    assert.equal(existsSync(join(tempHome, 'version-only')), false)
+    assert.equal(cli('version').trim(), `DClilt ${pkg.version}`)
+    assert.deepEqual(JSON.parse(cli('--version', '--json')), { version: pkg.version })
   })
 
   console.log(failures === 0 ? '\nall checks passed\n' : `\n${failures} check(s) failed\n`)

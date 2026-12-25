@@ -74,7 +74,7 @@ const STREAMED = Symbol('streamed')
  */
 function isReadOnlyInvocation(argv) {
   const [verb] = argv
-  if (verb === undefined || verb === 'help' || verb === '--help' || verb === '-h') return true
+  if (verb === undefined || verb === 'help' || verb === '--help' || verb === '-h' || verb === 'version' || verb === '--version' || verb === '-v') return true
   if (verb === 'catalog' || verb === 'config') return true
   if (verb === 'tool' || verb === 'sing') return false
   let positional
@@ -146,18 +146,25 @@ async function execute(svs, [verb, ...args]) {
 const argv = process.argv.slice(2)
 let svs
 try {
-  const dir = argv[0] === '--data-dir' ? argv.splice(0, 2)[1] : svsHome()
-  if (!dir) throw Error('Missing data directory')
-  svs = createSvs({ dataDir: resolve(dir), retryQuarantine: !isReadOnlyInvocation(argv) })
-  seedExamples()
-  if (['catalog', 'config', 'tool', 'sing'].includes(argv[0])) {
-    const out = await execute(svs, argv)
-    if (out !== STREAMED) console.log(JSON.stringify(out))
+  const hasDataDir = argv[0] === '--data-dir'
+  const dir = hasDataDir ? argv.splice(0, 2)[1] : undefined
+  if (argv[0] === 'version' || argv[0] === '--version' || argv[0] === '-v') {
+    // Version never needs the library: skip migrations and seeding.
+    console.log((await runArgv(argv)).output)
   } else {
-    const wantsInput = argv[0] === 'compose' || argv.includes('update') || (argv[0] === 'edit' && !argv.includes('--ops'))
-    const input = wantsInput ? await stdin() : undefined
-    console.log((await runArgv(argv, input, { service: svs.service, jobs: svs.jobs })).output)
-    if (!argv.length || argv[0] === 'help') console.log('Local only: [--data-dir DIR] config get/set/unset | sing ID [--language zh] --syllables "wan feng ..." [--wait MS] [--async] | tool NAME --args JSON')
+    const dataDir = hasDataDir ? dir : svsHome()
+    if (!dataDir) throw Error('Missing data directory')
+    svs = createSvs({ dataDir: resolve(dataDir), retryQuarantine: !isReadOnlyInvocation(argv) })
+    seedExamples()
+    if (['catalog', 'config', 'tool', 'sing'].includes(argv[0])) {
+      const out = await execute(svs, argv)
+      if (out !== STREAMED) console.log(JSON.stringify(out))
+    } else {
+      const wantsInput = argv[0] === 'compose' || argv.includes('update') || (argv[0] === 'edit' && !argv.includes('--ops'))
+      const input = wantsInput ? await stdin() : undefined
+      console.log((await runArgv(argv, input, { service: svs.service, jobs: svs.jobs })).output)
+      if (!argv.length || argv[0] === 'help') console.log('Local only: [--data-dir DIR] config get/set/unset | sing ID [--language zh] --syllables "wan feng ..." [--wait MS] [--async] | tool NAME --args JSON')
+    }
   }
 } catch (error) {
   console.error('svs: ' + error.message)

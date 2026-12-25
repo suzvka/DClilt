@@ -1308,7 +1308,7 @@ function identicalMelodyHint(state, lines) {
     }
     return `第 ${parts.join('、')} 行`
   }).join('；')
-  return `提示：${spans}旋律完全相同。如果这是你的本意，可安全忽略，否则考虑微调音符消除此警告。`
+  return `提示：${spans}旋律完全相同。如果这是你的本意，可安全忽略；否则直接用 canvas_edit 微调其中一两行的个别音符即可（同音节数换 seed 重生成往往还是同一旋律）。`
 }
 
 /**

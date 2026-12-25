@@ -74,7 +74,7 @@ UNLOCKED_RPC_OPS = frozenset({
 # parallel reads really run in parallel; everything else is serialized because
 # two `svs` processes rewriting library.json at once would lose one edit.
 READ_COMMANDS = frozenset({
-    ('help', ''), ('caps', ''), ('usage', ''),
+    ('help', ''), ('caps', ''), ('version', ''), ('usage', ''),
     ('song', 'list'), ('song', 'show'), ('song', 'brief'),
     ('lyrics', 'show'), ('notes', 'show'), ('annotations', 'show'),
 })

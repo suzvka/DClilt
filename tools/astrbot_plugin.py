@@ -5,6 +5,7 @@ Shared by `tools/package-astrbot.py` (writes `astrbot_plugin_dclilt.zip`) and
 """
 
 import json
+import re
 import subprocess
 import tempfile
 import zipfile
@@ -36,6 +37,15 @@ def entry(name, data):
     info.create_system = 3
     info.external_attr = 0o644 << 16
     return info, data
+
+
+def release_version():
+    """The version metadata.yaml advertises, also stamped into vendor/package.json."""
+    meta = (PLUGIN / 'metadata.yaml').read_text(encoding='utf-8')
+    match = re.search(r'^version:\s*["\']?([^"\'\s#]+)', meta, re.MULTILINE)
+    if not match:
+        raise SystemExit('adapters/astrbot/metadata.yaml is missing the release version')
+    return match.group(1)
 
 
 def catalog(node='node'):
@@ -94,7 +104,9 @@ def entries(node='node'):
     for path in sorted((ROOT / 'examples').rglob('*')):
         if path.is_file():
             built.append(entry('vendor/' + path.relative_to(ROOT).as_posix(), path.read_bytes()))
-    built.append(entry('vendor/package.json', b'{"type":"module","license":"MIT"}'))
+    built.append(entry('vendor/package.json', json.dumps(
+        {'type': 'module', 'license': 'MIT', 'version': release_version()}, separators=(',', ':')
+    ).encode('utf-8')))
     built.extend(dependency_entries())
     for path in sorted((PLUGIN / 'views').rglob('*')):
         if path.is_file():

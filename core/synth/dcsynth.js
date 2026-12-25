@@ -208,7 +208,7 @@ export function createDcsynthSynth(readConfig) {
      * Melody generation is a platform service and needs no voicebank, so unlike
      * `synthesize` it does not require a selected singer.
      *
-     * @param {{ lines: string[], intent?: object, seed?: number, melody?: string }} request
+     * @param {{ lines: string[], intent?: object, seed?: number }} request
      * @param {AbortSignal} [signal]
      * @returns {Promise<object>} `result.melody` (`score`, `seed`, `meta`, `warnings`, `midiBase64`).
      */
@@ -218,7 +218,6 @@ export function createDcsynthSynth(readConfig) {
         lyrics: { lines: request.lines },
         ...(request.intent === undefined ? {} : { intent: request.intent }),
         ...(request.seed === undefined ? {} : { seed: request.seed }),
-        ...(request.melody === undefined ? {} : { melody: request.melody }),
       }
       return postMelodyRequest(readConfig, '/v1/melody/generate', payload, signal, '旋律生成')
     },
@@ -355,7 +354,7 @@ async function postMelodyRequest(readConfig, endpointPath, payload, signal, erro
   const result = await readResult(response)
   if (result?.type === 'error') {
     const problem = result.problem ?? result
-    const error = new Error(`DCsynth ${errorLabel}失败${problem.code ? ` (${problem.code})` : ''}：${problem.message ?? problem.detail ?? '未知错误'}`)
+    const error = new Error(`DCsynth ${errorLabel}失败${problem.code ? ` (${problem.code})` : ''}：${problem.message ?? problem.detail ?? '未知错误'}${oovAdvice(problem)}`)
     const status = Number(problem.status)
     if (Number.isFinite(status) && status >= 500) throw retryable(error)
     throw error
@@ -389,3 +388,17 @@ async function readResult(response) {
 
 function safeHost(value) { try { return new URL(value || DEFAULT_DCSYNTH_BASE_URL).host } catch { return 'invalid URL' } }
 function round(value) { return Math.round(value * 1e6) / 1e6 }
+
+/**
+ * DCsynth melody lyrics keep only hanzi (punctuation is cleaned); other
+ * characters fail with E_OOV_CHAR. Add what to do about it to the error.
+ * @param {{ code?: unknown, message?: unknown, detail?: unknown }} problem
+ * @returns {string}
+ */
+function oovAdvice(problem) {
+  const text = [problem?.code, problem?.message ?? problem?.detail].filter(Boolean).join(' ')
+  const match = /E_OOV_CHAR:\s*unsupported character '(.+?)'(?:\s*in line (\d+))?/i.exec(text)
+  if (match === null) return ''
+  const where = match[2] === undefined ? '' : `第 ${Number(match[2]) + 1} 行`
+  return `。${where}含旋律服务不支持的字符 ${JSON.stringify(match[1])}：歌词行只收汉字，标点/空白自动清洗；请改同音汉字，或改用 syllableCounts + syllables 生成后用 canvas_edit 改展示歌词。`
+}

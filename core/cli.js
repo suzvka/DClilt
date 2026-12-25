@@ -37,6 +37,7 @@ import { DEFAULT_LANGUAGE, normalizeLanguage, parseLanguageCode } from './langua
 import { listSkills, readSkill, installSkill, removeSkill } from './skills.js'
 import { MIN_REST_BEATS, MAX_RENDERED_REST_SECONDS, breathSlots } from './compile.js'
 import { editSong } from './editing.js'
+import { pluginVersion } from './version.js'
 import {
   ANNOTATION_KINDS, annotationsForLine, annotationCount, annotationKindLabel,
   normalizeAnnotations,
@@ -167,10 +168,13 @@ export async function runCli(command, input, { service, jobs, mediaUrl } = {}) {
 export async function runArgv(tokens, input, { service, jobs, mediaUrl } = {}) {
   const argv = normalizeArgv(tokens)
   if (argv.length === 0) return { output: helpText() }
+  if (argv[0] === '--version' || argv[0] === '-v') return { output: versionCommand(argv.includes('--json')) }
   const { positional, flags } = parseTokens(argv)
   const [group, verb, ...rest] = positional
 
   if (group === 'help' || group === '--help' || group === '-h') return { output: helpText() }
+
+  if (group === 'version' || group === '-v') return { output: versionCommand(jsonWanted(flags)) }
 
   if (group === 'caps') {
     if (service === undefined) throw new Error('caps needs the service')
@@ -511,6 +515,15 @@ async function usageCommand(flags, service) {
   if (service === undefined) throw new Error('usage needs the service')
   const value = await readUsage(service, readConfig)
   return jsonWanted(flags) ? json(value) : renderUsage(value)
+}
+
+/**
+ * The running DClilt version, as text or `--json`.
+ * @param {boolean} asJson
+ * @returns {string}
+ */
+function versionCommand(asJson) {
+  return asJson ? json({ version: pluginVersion() }) : `DClilt ${pluginVersion()}`
 }
 
 /**
@@ -1569,6 +1582,7 @@ function renderCaps(service) {
   const config = readConfig()
   const caps = service.capabilities(config.synthProvider)
   return [
+    `version: ${caps.version}`,
     `importers: ${caps.importers.map((importer) => `${importer.id} (${importer.extensions.join(' ')})`).join(', ')}`,
     `operations: ${caps.operations.map((operation) => operation.kind).join(', ')}`,
     `synths: ${caps.synths.map((synth) => `${synth.id}${synth.selected ? ' ← selected' : ''}`).join(', ') || 'none'}`,
@@ -1612,7 +1626,7 @@ export function helpText() {
     'svs 歌曲库 CLI：svs <组> <动词> …（命令串可省略 "svs" 前缀）',
     '',
     '## 命令（输出类命令支持 --json：单行 JSON 替代表格）',
-    'caps | help',
+    'caps | help | version [--json]（version 查当前 DClilt 版本号；--version / -v 等价）',
     'svs audio <jobId> [--mode voice|file] [--json]（按合成任务 id 找回或发送已缓存音频；voice=语音消息，file=音频文件）',
     'svs guide [list|<name>] [--json]（技能库：内置+用户技能；guide compose=乐段旋律创作/参数指南，写新歌前先读）',
     'svs guide install <目录|SKILL.md|URL> [--name N] [--force] | remove <name>（添加/删除用户技能；URL 须指向原始 SKILL.md 文本）',
