@@ -1922,6 +1922,9 @@ try {
       const reportPath = join(migrationRoot, 'migration-report.json')
       const reportText = readFileSync(reportPath, 'utf8')
       assert.match(reportText, /"backup": "backups\/library\.v7\.json"/)
+      const reportJson = JSON.parse(reportText)
+      assert.deepEqual(reportJson.migrated.map((entry) => entry.id), ['sq_lgkeep'], 'a later start keeps the earlier migration list')
+      assert.deepEqual(reportJson.canvas.migrated, [], 'an empty canvas list stays empty')
       const stuckTextAfterFirst = readFileSync(stuckPath, 'utf8')
       await new Promise((resolve) => setTimeout(resolve, 5))
       const second = migrations.runStartupMigrations()
@@ -1966,7 +1969,7 @@ try {
         song: legacyRecord('sq_lgclash', { score: staleScore, breaks: [8] }),
       }), 'utf8')
       const result = migrations.runStartupMigrations()
-      assert.deepEqual(result.migrated, [])
+      assert.deepEqual(result.migrated.map((entry) => entry.id), ['sq_lgclash'], 'no new migration is recorded; the earlier list stays')
       assert.equal(result.failed.length, 1)
       assert.match(result.failed[0].reason, /冲突/)
       assert.equal(existsSync(qPath), true, 'the quarantined file stays for manual recovery')

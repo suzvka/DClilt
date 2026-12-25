@@ -720,6 +720,16 @@ function runMigrationsUnderLock(root) {
     }
   }
 
+  // A start that migrated nothing keeps the record of what earlier starts
+  // migrated — a concurrent second process that only waited for the lock must
+  // not erase the first one's migration list from the report.
+  if (report.migrated.length === 0 && Array.isArray(existingReport?.migrated)) {
+    report.migrated = existingReport.migrated
+  }
+  if (report.canvas.migrated.length === 0 && Array.isArray(existingReport?.canvas?.migrated)) {
+    report.canvas.migrated = existingReport.canvas.migrated
+  }
+
   if (existingReport !== null && !libraryChanged && sameReport(existingReport, report)) {
     // Nothing changed on disk (e.g. quarantine retries failed again): keep the old report.
     return existingReport
