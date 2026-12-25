@@ -4475,6 +4475,16 @@ try {
     assert.equal(textOps.notes[0].pinyin, '')
     assert.equal(textOps.notes[2].pinyin, '')
     assert.equal(textOps.notes[1].syllable, '-')
+    // Per-note language beats the song default when lyric ops pick how to split the text.
+    const enLineSong = { language: 'zh', notes: melismaNotes, lines: score.buildLines(melismaNotes, []) }
+    assert.throws(
+      () => score.applyOps(published, enLineSong, [{ kind: 'setLyrics', range: 'p1', text: '晚风月' }]),
+      /expected 3 syllable\(s\) for 3 note\(s\), got 1/,
+    )
+    assert.throws(
+      () => score.applyOps(published, enLineSong, [{ kind: 'setText', range: 'p1', text: '晚风' }]),
+      /"text" has 1 token/,
+    )
 
     const beatNotes = documentRefactor.beatNotesOfDoc({
       version: 1, name: 'doc', ticksPerBeat: 480, tempo: 100,
@@ -4551,6 +4561,206 @@ try {
     assert.equal(canvasRefactor.readCanvas(mixSessionId).snapshots.length, 0)
   })
 
+  await check('line language persists with confirmed syllables (sidecar, canvas, fragment)', async () => {
+    useCapture()
+    // Library sidecar: a line confirmed in another language replays zero-arg in that language.
+    const langComposed = JSON.parse(await run('compose --json', JSON.stringify({
+      title: '混唱缓存持久化测试',
+      bpm: 100,
+      lines: [
+        { notes: 'C4:1 D4:1', lyrics: '晚 风' },
+        { notes: 'E4:1 F4:1', lyrics: '月 亮' },
+      ],
+    })))
+    const langId = langComposed.songId
+    createdSongIds.push(langId)
+    synthRequests.length = 0
+    const firstLangSing = await singAndCollect({
+      songId: langId,
+      lines: [
+        { line: 1, syllables: 'wan feng' },
+        { line: 2, syllables: 'mwun leung', language: 'en' },
+      ],
+    })
+    assert.equal(firstLangSing.status, 'ready')
+    assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.language ?? ''), ['', '', 'en', 'en'])
+    const sidecarEntries = JSON.parse(readFileSync(syllablesRefactor.syllableCachePath(langId, undefined), 'utf8')).entries
+    assert.deepEqual(Object.values(sidecarEntries).map((entry) => entry.languages.join(',')).sort(), ['en,en', 'zh,zh'])
+    synthRequests.length = 0
+    const replayLangSing = await singAndCollect({ songId: langId })
+    assert.equal(replayLangSing.status, 'ready')
+    assert.equal(replayLangSing.notes, 4)
+    const replayNotes = singNotesOf(lastCapture())
+    assert.deepEqual(replayNotes.map((note) => note.syllable), ['wan', 'feng', 'mwun', 'leung'])
+    assert.deepEqual(replayNotes.map((note) => note.language ?? ''), ['', '', 'en', 'en'], 'the confirmed line language replays without lines[].language')
+    assert.equal(lastCapture().language, 'zh')
+
+    // Canvas: svs_sing lines with a language override persist it on the line's notes.
+    const langCanvasId = 'refactor-canvas-language'
+    const langCanvas = { signal: new AbortController().signal, agent: { id: langCanvasId } }
+    writeCanvasState(langCanvasId, {
+      title: '画布语言持久化', bpm: 100, language: 'zh',
+      notes: [
+        makeBeatNote(60, 0, '晚', 1, { pinyin: 'wan' }), makeBeatNote(62, 1, '风', 1, { pinyin: 'feng' }),
+        makeBeatNote(64, 2, '月'), makeBeatNote(65, 3, '亮'),
+      ],
+      breaks: [2],
+      tags: ['主歌', '主歌'],
+    })
+    synthRequests.length = 0
+    const canvasLineSing = await singAndCollect({
+      canvas: true,
+      language: 'zh',
+      lines: [{ line: 2, syllables: 'mwun leung', language: 'en' }],
+    }, langCanvas)
+    assert.equal(canvasLineSing.status, 'ready')
+    assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.language ?? ''), ['en', 'en'])
+    assert.deepEqual(canvasRefactor.readCanvas(langCanvasId).notes.map((note) => note.language ?? ''), ['', '', 'en', 'en'])
+    synthRequests.length = 0
+    const canvasReplay = await singAndCollect({ canvas: true }, langCanvas)
+    assert.equal(canvasReplay.status, 'ready')
+    assert.equal(canvasReplay.notes, 4)
+    assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.syllable), ['wan', 'feng', 'mwun', 'leung'])
+    assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.language ?? ''), ['', '', 'en', 'en'])
+
+    // canvas_edit syllables: a language equal to the canvas default drops the stored override;
+    // a different language persists on the line's notes.
+    const cleared = await byName.canvas_edit.execute({ syllables: [{ line: 2, syllables: 'yue liang', language: 'zh' }] }, langCanvas)
+    assert.match(cleared.view, /2→ /)
+    assert.deepEqual(canvasRefactor.readCanvas(langCanvasId).notes.map((note) => note.language ?? ''), ['', '', '', ''])
+    synthRequests.length = 0
+    const canvasAfterClear = await singAndCollect({ canvas: true }, langCanvas)
+    assert.equal(canvasAfterClear.status, 'ready')
+    assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.syllable), ['wan', 'feng', 'yue', 'liang'])
+    assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.language ?? ''), ['', '', '', ''])
+    await byName.canvas_edit.execute({ syllables: [{ line: 2, syllables: 'moon leung', language: 'en' }] }, langCanvas)
+    assert.deepEqual(canvasRefactor.readCanvas(langCanvasId).notes.map((note) => note.language ?? ''), ['', '', 'en', 'en'])
+    synthRequests.length = 0
+    const canvasEditSing = await singAndCollect({ canvas: true }, langCanvas)
+    assert.equal(canvasEditSing.status, 'ready')
+    assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.syllable), ['wan', 'feng', 'moon', 'leung'])
+    assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.language ?? ''), ['', '', 'en', 'en'])
+
+    // Fragment: a line language override persists on the fragment notes and replays zero-arg.
+    const fragLangSessionId = 'refactor-fragment-language'
+    const fragLangSession = { signal: new AbortController().signal, agent: { id: fragLangSessionId } }
+    const storedLangFragment = fragmentsRefactor.writeFragment({
+      session: fragLangSessionId,
+      title: '片段语言持久化',
+      bpm: 100,
+      language: 'zh',
+      notes: [makeBeatNote(60, 0, '晚', 1, { pinyin: 'wan' }), makeBeatNote(62, 1, '月'), makeBeatNote(64, 2, '亮')],
+      breaks: [1],
+      tags: ['主歌', '主歌'],
+    })
+    synthRequests.length = 0
+    const fragLangSing = await singAndCollect({
+      fragmentId: storedLangFragment.id,
+      lines: [{ line: 2, syllables: 'mwun leung', language: 'en' }],
+    }, fragLangSession)
+    assert.equal(fragLangSing.status, 'ready')
+    assert.deepEqual(fragmentsRefactor.readFragment(storedLangFragment.id, fragLangSessionId).notes.map((note) => note.language ?? ''), ['', 'en', 'en'])
+    synthRequests.length = 0
+    const fragLangReplay = await singAndCollect({ fragmentId: storedLangFragment.id }, fragLangSession)
+    assert.equal(fragLangReplay.status, 'ready')
+    assert.equal(fragLangReplay.notes, 3)
+    const fragReplayNotes = singNotesOf(lastCapture())
+    assert.deepEqual(fragReplayNotes.map((note) => note.syllable), ['wan', 'mwun', 'leung'])
+    assert.deepEqual(fragReplayNotes.map((note) => note.language ?? ''), ['', 'en', 'en'])
+  })
+
+  await check('svs_melody language: melodies land in their language on canvas and fragments', async () => {
+    const prevConfig = library.readConfig()
+    const originalFetch = globalThis.fetch
+    const melodyFixture = {
+      score: {
+        ppq: 480, meter: '4/4', tempo: 90, key: 'C', sentences: ['啦啦啦'],
+        notes: [
+          { pitch: 60, startTick: 0, durationTicks: 480, sentenceIndex: 0, syllableIndex: 0 },
+          { pitch: 62, startTick: 480, durationTicks: 480, sentenceIndex: 0, syllableIndex: 1 },
+          { pitch: 64, startTick: 960, durationTicks: 480, sentenceIndex: 0, syllableIndex: 2 },
+        ],
+      },
+      seed: 31,
+      meta: { key: 'C', tempo: 90, mood: 'neutral', sections: [{ lineFrom: 0, lineTo: 0, type: 'Verse' }] },
+      warnings: [],
+    }
+    const continueFixture = {
+      score: {
+        ppq: 480, meter: '4/4', tempo: 90, key: 'C', sentences: ['啦啦啦', '啦啦啦'],
+        notes: [
+          { pitch: 60, startTick: 0, durationTicks: 480, sentenceIndex: 0, syllableIndex: 0 },
+          { pitch: 62, startTick: 480, durationTicks: 480, sentenceIndex: 0, syllableIndex: 1 },
+          { pitch: 64, startTick: 960, durationTicks: 480, sentenceIndex: 0, syllableIndex: 2 },
+          { pitch: 65, startTick: 1920, durationTicks: 480, sentenceIndex: 1, syllableIndex: 0 },
+          { pitch: 67, startTick: 2400, durationTicks: 480, sentenceIndex: 1, syllableIndex: 1 },
+          { pitch: 69, startTick: 2880, durationTicks: 480, sentenceIndex: 1, syllableIndex: 2 },
+        ],
+      },
+      seed: 32,
+      meta: { key: 'C', tempo: 90, mood: 'neutral', sections: [{ lineFrom: 1, lineTo: 1, type: 'Verse' }] },
+      warnings: [],
+    }
+    library.writeConfig({ providers: [{ ...prevConfig.providers[0], baseUrl: 'https://melody.example.test/', token: 'melody-token', singer: '' }] })
+    globalThis.fetch = async (url) => Response.json({
+      type: 'result',
+      melody: String(url).endsWith('/v1/melody/continue') ? continueFixture : melodyFixture,
+    })
+    try {
+      const enFragSessionId = 'refactor-melody-language-fragment'
+      const enFragSession = { signal: new AbortController().signal, agent: { id: enFragSessionId } }
+      await assert.rejects(
+        () => byName.svs_melody.execute({ title: '英文语种', target: 'fragment', syllableCounts: [3], language: 'bad code' }, enFragSession),
+        /svs_melody language/,
+      )
+      useCapture()
+      const fragment = await byName.svs_melody.execute({
+        title: '英文片段', target: 'fragment', syllableCounts: [3], syllables: ['beau ti ful'], language: 'en', seed: 31,
+      }, enFragSession)
+      assert.equal(fragment.notes.length, 3)
+      assert.equal(fragmentsRefactor.readFragment(fragment.fragmentId, enFragSessionId).language, 'en')
+      synthRequests.length = 0
+      const fragmentSing = await singAndCollect({ fragmentId: fragment.fragmentId }, enFragSession)
+      assert.equal(fragmentSing.status, 'ready')
+      assert.equal(lastCapture().language, 'en')
+      assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.syllable), ['beau', 'ti', 'ful'])
+
+      const enCanvasSessionId = 'refactor-melody-language-canvas'
+      const enCanvasSession = { signal: new AbortController().signal, agent: { id: enCanvasSessionId } }
+      const created = await byName.svs_melody.execute({
+        title: '英文画布', syllableCounts: [3], syllables: ['beau ti ful'], language: 'en', seed: 31,
+      }, enCanvasSession)
+      assert.equal(created.writtenRange, 'p1')
+      assert.equal(canvasRefactor.readCanvas(enCanvasSessionId).language, 'en')
+      synthRequests.length = 0
+      const canvasSing = await singAndCollect({ canvas: true }, enCanvasSession)
+      assert.equal(canvasSing.status, 'ready')
+      assert.equal(lastCapture().language, 'en')
+      assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.syllable), ['beau', 'ti', 'ful'])
+
+      // Appending an English section onto a zh canvas tags its notes so zero-arg singing keeps the language.
+      const zhCanvasSessionId = 'refactor-melody-language-zhcanvas'
+      const zhCanvasSession = { signal: new AbortController().signal, agent: { id: zhCanvasSessionId } }
+      writeCanvasState(zhCanvasSessionId, {
+        title: '中文画布接英文段', bpm: 90, language: 'zh',
+        notes: [makeBeatNote(60, 0, '晚', 1, { pinyin: 'wan' })],
+      })
+      const appendedEn = await byName.svs_melody.execute({
+        title: '中文画布接英文段', syllableCounts: [3], syllables: ['beau ti ful'], language: 'en', seed: 31,
+      }, zhCanvasSession)
+      assert.equal(appendedEn.writtenRange, 'p2')
+      assert.deepEqual(canvasRefactor.readCanvas(zhCanvasSessionId).notes.map((note) => note.language ?? ''), ['', 'en', 'en', 'en'])
+      synthRequests.length = 0
+      const mixedCanvasSing = await singAndCollect({ canvas: true }, zhCanvasSession)
+      assert.equal(mixedCanvasSing.status, 'ready')
+      assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.syllable), ['wan', 'beau', 'ti', 'ful'])
+      assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.language ?? ''), ['', 'en', 'en', 'en'])
+    } finally {
+      globalThis.fetch = originalFetch
+      library.writeConfig({ providers: prevConfig.providers, synthProvider: prevConfig.synthProvider })
+    }
+  })
+
   await check('svs_sing notes mode: direct notes and syllables, strict errors, no canvas writes', async () => {
     const recorded = composeRefactor.buildInlineScore({
       notes: 'C4:1 D4:0.5 R:0.5 E4:1\nG4:1',
@@ -4576,6 +4786,8 @@ try {
     assert.throws(() => composeRefactor.buildInlineScore({ notes: 'C4:1 D4:1', syllables: '- re' }), /第一个 token 不能是拖音/)
     assert.throws(() => composeRefactor.buildInlineScore({ notes: 'R:1', syllables: 'do' }), /没有音符/)
     assert.throws(() => composeRefactor.buildInlineScore({ notes: 'C4:1', syllables: 'do', bpm: 20 }), /bpm/)
+    assert.equal(composeRefactor.buildInlineScore({ notes: 'C4:1', syllables: 'do', language: '' }).song.language, 'zh')
+    assert.equal(composeRefactor.buildInlineScore({ notes: 'C4:1', syllables: 'do', language: ' en ' }).song.language, 'en')
 
     const previous = library.readConfig().synthProvider
     library.writeConfig({ synthProvider: 'mock' })
@@ -4594,6 +4806,8 @@ try {
       assert.equal(value.notes, 3)
       assert.equal(value.rests, 1)
       assert.equal(value.seconds, 2.1)
+      const blankLang = await singAndCollect({ notes: 'C4:1', syllables: 'do', language: '' }, inlineSession)
+      assert.equal(blankLang.status, 'ready')
       assert.equal(readFileSync(inlinePath, 'utf8'), beforeContent, 'notes mode must not touch the canvas file')
       assert.equal(statRefactorFile(inlinePath).mtimeMs, beforeMtime)
       await assert.rejects(

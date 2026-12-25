@@ -28,7 +28,7 @@ import { activeConnection } from './providers.js'
 import { DEFAULT_LANGUAGE, HANZI, isZhLanguage, normalizeLanguage, parseLanguageCode } from './languages.js'
 import { MELODY_MOODS, MELODY_SECTIONS, buildContinuePrefix, buildMelodyPart, prepareMelodyInput } from './melody.js'
 import { lineFingerprint, lookupLineSyllables, writeSyllableLines } from './syllables.js'
-import { fragmentSourceText, readFragment, updateFragmentPinyin, writeFragment } from './fragments.js'
+import { fragmentSourceText, readFragment, updateFragmentSyllables, writeFragment } from './fragments.js'
 import {
   applyCanvasTextEdits, applySyllableCache, canvasLines, canvasToSongRecord,
   createCanvas, loadSongIntoCanvas, normalizeSession, placeNotesOnCanvas, pushSnapshot,
@@ -142,7 +142,7 @@ breatheAfter 可选（音符号，1-based；省略=不额外插换气，句间�
             properties: {
               line: { type: 'integer', description: '1-based 行号（曲库/画布按当前歌/画布行号，片段按片段内行号）。' },
               syllables: { type: 'string', description: '空格分隔；按该行有效 language 书写：zh 为无声调拼音（汉字被拒），en 为英文音节；可只写该行发声位（非 "-" 槽位，系统按该行「词」原位补 "-"），或写满每音一个含 "-"；SP 休止，AP 气口。' },
-              language: { type: 'string', description: '可选。该行歌词语言短码（如 zh、en），覆盖请求级 language；用于一句一语言的混唱。' },
+              language: { type: 'string', description: '可选。该行歌词语言短码（如 zh、en），覆盖请求级 language；用于一句一语言的混唱，会随音节一并保存，后续零参复唱沿用。' },
             },
           },
         },
@@ -274,9 +274,9 @@ breatheAfter 可选（音符号，1-based；省略=不额外插换气，句间�
       if (inline !== null) {
         resolvedForSing = inline.resolved
       } else {
-        const lookupLine = (_lineNo, lineNotes, lineLanguage) => {
+        const lookupLine = (_lineNo, lineNotes) => {
           if (songId !== null) {
-            const stored = lookupLineSyllables(songId, variantId, lineNotes, lineLanguage)
+            const stored = lookupLineSyllables(songId, variantId, lineNotes)
             if (stored !== null) return stored
           }
           return pinyinCacheTokens(lineNotes)
@@ -313,7 +313,7 @@ breatheAfter 可选（音符号，1-based；省略=不额外插换气，句间�
         writeCanvas(canvasState)
       }
       if (fragment !== null && resolvedRange !== null && resolvedRange.explicitNoteUpdates.size > 0) {
-        updateFragmentPinyin(fragmentId, session, resolvedRange.explicitNoteUpdates)
+        updateFragmentSyllables(fragmentId, session, resolvedRange.explicitNoteUpdates)
       }
       const libraryUpdates = songId !== null && resolvedRange !== null ? resolvedRange.explicitUpdates : []
 
@@ -429,7 +429,7 @@ function lexicalTokens(lineNotes, lineLanguage) {
 /**
  * Confirmed syllables cached on notes' internal `pinyin` field.
  * @param {object[]} lineNotes
- * @returns {string[] | null}
+ * @returns {{ syllables: string[], languages: string[] } | null}
  */
 function pinyinCacheTokens(lineNotes) {
   const tokens = []
@@ -438,7 +438,7 @@ function pinyinCacheTokens(lineNotes) {
     if (token === '') return null
     tokens.push(token)
   }
-  return tokens
+  return { syllables: tokens, languages: [] }
 }
 
 /**
@@ -448,13 +448,13 @@ function pinyinCacheTokens(lineNotes) {
  * @param {{
  *   notes: object[], lines: object[], range?: string,
  *   givenLines?: object[], requestLanguage: string,
- *   lookupLine?: (lineNo: number, lineNotes: object[], lineLanguage: string) => string[] | null,
+ *   lookupLine?: (lineNo: number, lineNotes: object[]) => { syllables: string[], languages: string[] } | null,
  * }} input
  * @returns {{
  *   range: { first: number, last: number, from: number, to: number },
  *   syllables: string[], languages: string[],
- *   explicitUpdates: { fingerprint: string, syllables: string[] }[],
- *   explicitNoteUpdates: Map<number, string>,
+ *   explicitUpdates: { fingerprint: string, syllables: string[], languages: string[] }[],
+ *   explicitNoteUpdates: Map<number, { syllable: string, language: string }>,
  * }}
  */
 function resolveRangeSyllables({ notes, lines, range, givenLines, requestLanguage, lookupLine }) {
@@ -507,6 +507,7 @@ function resolveRangeSyllables({ notes, lines, range, givenLines, requestLanguag
       : entry.syllables.trim()
     let tokens = null
     let source = ''
+    let storedLanguages = []
     if (raw !== '') {
       const split = raw.split(/\s+/).filter(Boolean)
       const expanded = expandSyllables(split, templates)
@@ -521,9 +522,14 @@ function resolveRangeSyllables({ notes, lines, range, givenLines, requestLanguag
       tokens = expanded
       source = 'explicit'
     } else {
-      const stored = typeof lookupLine === 'function' ? lookupLine(lineNo, lineNotes, lineLanguage) : null
-      if (Array.isArray(stored) && stored.length === lineNotes.length && stored.every((token) => typeof token === 'string' && token.trim() !== '')) {
-        tokens = stored.map((token) => token.trim())
+      const stored = typeof lookupLine === 'function' ? lookupLine(lineNo, lineNotes) : null
+      if (stored !== null && typeof stored === 'object' && Array.isArray(stored.syllables)
+        && stored.syllables.length === lineNotes.length
+        && stored.syllables.every((token) => typeof token === 'string' && token.trim() !== '')) {
+        tokens = stored.syllables.map((token) => token.trim())
+        storedLanguages = Array.isArray(stored.languages) && stored.languages.length === lineNotes.length
+          ? stored.languages.map((language) => normalizeLanguage(language))
+          : []
         source = 'cached'
       } else {
         const lexical = lexicalTokens(lineNotes, lineLanguage)
@@ -537,22 +543,26 @@ function resolveRangeSyllables({ notes, lines, range, givenLines, requestLanguag
       missing.push({ lineNo, count: lineNotes.length, slots: templates.filter((syllable) => syllable !== '-').length })
       continue
     }
+    const lineLanguages = []
     for (const [index, rawToken] of tokens.entries()) {
       const token = rawToken.trim()
       if (token === '') throw new Error(`第 ${lineNo} 行第 ${index + 1} 个音符的音节为空；每个音符都要有一个显式演唱音节。`)
       if (index === 0 && token === '-') {
         throw new Error(`第 ${lineNo} 行第 1 个音符的音节不能是 "-"（拖音只能接在前一个音后）。`)
       }
-      const language = lineOverride || normalizeLanguage(lineNotes[index]?.language) || requestLanguage
+      const language = lineOverride || storedLanguages[index] || normalizeLanguage(lineNotes[index]?.language) || lineLanguage
       if (isZhLanguage(language) && HANZI.test(token)) {
         throw new Error(`第 ${lineNo} 行第 ${index + 1} 个音符的音节是汉字 ${JSON.stringify(token)}；zh 须写无声调拼音（例如 "hang"），其它语言写对应演唱音节。系统不会自动猜读音。`)
       }
       flatSyllables.push(token)
       flatLanguages.push(language)
+      lineLanguages.push(language)
     }
     if (source === 'explicit') {
-      for (const [index, token] of tokens.entries()) explicitNoteUpdates.set(line.first + index, token)
-      explicitUpdates.push({ fingerprint: lineFingerprint(lineNotes, lineLanguage), syllables: tokens })
+      for (const [index, token] of tokens.entries()) {
+        explicitNoteUpdates.set(line.first + index, { syllable: token, language: lineOverride })
+      }
+      explicitUpdates.push({ fingerprint: lineFingerprint(lineNotes), syllables: tokens, languages: lineLanguages })
     }
   }
 
@@ -663,6 +673,7 @@ function melodyTool({ service }) {
 - syllableCounts：无歌词/只想定节奏时，每行音节槽数数组（1–64 项，每项 1–127），系统用占位字「啦」重复生成对应长度的行驱动 API（返回 lyricProxy: true）。
 - lines 与 syllableCounts 二选一（不可同时传，也不可都省略）。
 - syllables：可选 string[]，与 lines/syllableCounts 等长，每行用空格给出该行各发声位的实际演唱音节（如 ["ni hao"]、["beau ti ful"]）；英文/非中文唱词可用 syllableCounts + syllables，或中文代理行 + syllables 覆盖成英文音节；zh 不要放汉字。不给则首唱时再按报错补。
+- language：可选演唱语言短码（如 zh、en，默认 zh）；用英文 syllables 或英文唱词时传 "en"，落盘到画布/片段后试唱即按该语言发送。
 【target 两种落点】
 - canvas（默认）：直接作用于当前会话画布（省略 range=追加；传 range 如 "p5..p8"=替换这些行），返回紧凑回执（不含谱面 view）。画布已有内容时自动把可用的完整中文行（最多 16 行）作为前缀调 /v1/melody/continue 参考续写，只把新增段落写入画布，原前缀音符不改动；前缀含非汉字音节、音高超出 35–94 或拍号非 4/4 时自动回退独立生成，并在 warning 说明。
 - fragment：不落画布，存为当前会话片段并返回 fragmentId + 全部原始信息（逐音 notes、breaks、tags、source 源文本、完整元数据）。用法：直接 svs_sing({ fragmentId }) 试唱；或 svs_canvas({ action: "apply", fragmentId, range? }) 原文写入画布；或自行改写 source/notes 后配合 canvas_edit 或 svs_sing({ notes, syllables }) 使用。
@@ -689,6 +700,10 @@ function melodyTool({ service }) {
         syllables: {
           type: 'array', items: { type: 'string' },
           description: '可选：与 lines/syllableCounts 等长，每行空格分隔的演唱音节 token，数量须等于该行去重后的发声位数（syllableIndex 数）；如 en 写 ["beau ti ful"]；zh 写无声调拼音、不要汉字。',
+        },
+        language: {
+          type: 'string',
+          description: '可选：该旋律/片段的演唱语言短码（如 zh、en），默认 zh；英文唱词或英文 syllables 请传 "en"。',
         },
         intent: {
           type: 'object', additionalProperties: false,
@@ -756,6 +771,7 @@ function melodyTool({ service }) {
         throw new Error(`svs_melody 的 target 只能是 "canvas" 或 "fragment"（收到 ${JSON.stringify(args.target)}）。`)
       }
       const rangeArg = optionalText(args.range)
+      const melodyLanguage = parseLanguageCode(optionalText(args.language) ?? DEFAULT_LANGUAGE, { where: 'svs_melody language' })
       if (target === 'fragment' && rangeArg !== undefined) {
         throw new Error('svs_melody 的 range 仅用于 target: "canvas"（替换画布行范围）；target: "fragment" 不落画布，请勿传 range。')
       }
@@ -847,7 +863,7 @@ function melodyTool({ service }) {
           session,
           title,
           bpm: part.tempo,
-          language: 'zh',
+          language: melodyLanguage,
           notes: part.notes,
           breaks: part.breaks,
           tags: part.tags,
@@ -859,7 +875,7 @@ function melodyTool({ service }) {
           session,
           title,
           bpm: part.tempo,
-          language: 'zh',
+          language: melodyLanguage,
           key: part.info.key,
           section: part.info.section,
           mood: part.info.mood,
@@ -897,7 +913,7 @@ function melodyTool({ service }) {
         session,
         title,
         bpm: part.tempo,
-        language: 'zh',
+        language: melodyLanguage,
         key: part.info.key,
         section: part.info.section,
         mood: part.info.mood,

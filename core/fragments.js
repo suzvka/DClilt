@@ -180,21 +180,33 @@ export function readFragment(id, session) {
 }
 
 /**
- * Write confirmed per-note syllables back into a stored fragment.
+ * Write confirmed per-note syllables back into a stored fragment. When the
+ * caller declared the line's language, persist it on the notes too (or drop it
+ * when it matches the fragment's default language), so a later zero-arg
+ * `svs_sing({ fragmentId })` replays the line in the confirmed language.
  * @param {string} id
  * @param {unknown} session
- * @param {Map<number, string>} updates note index -> syllable token
+ * @param {Map<number, { syllable: string, language: string }>} updates note index -> confirmed syllable and line language
  * @returns {object}
  */
-export function updateFragmentPinyin(id, session, updates) {
+export function updateFragmentSyllables(id, session, updates) {
   const frag = readFragment(id, session)
   if (!(updates instanceof Map) || updates.size === 0) return frag
   const notes = frag.notes.map((note) => ({ ...note }))
+  const baseLanguage = normalizeLanguage(frag.language) || DEFAULT_LANGUAGE
   let changed = false
-  for (const [index, token] of updates.entries()) {
+  for (const [index, update] of updates.entries()) {
     if (!Number.isInteger(index) || index < 0 || index >= notes.length) continue
-    if (typeof token !== 'string' || token.trim() === '') continue
-    notes[index] = { ...notes[index], pinyin: token }
+    if (update === null || typeof update !== 'object') continue
+    const token = typeof update.syllable === 'string' ? update.syllable.trim() : ''
+    if (token === '') continue
+    const note = { ...notes[index], pinyin: token }
+    const language = normalizeLanguage(update.language)
+    if (language !== '') {
+      if (language !== baseLanguage) note.language = language
+      else delete note.language
+    }
+    notes[index] = note
     changed = true
   }
   if (!changed) return frag

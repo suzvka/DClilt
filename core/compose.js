@@ -28,7 +28,7 @@ import { MAX_INTRO, MAX_TITLE, getSong, putSong, readConfig } from './library.js
 import { pitchName, pitchNumber } from './midi.js'
 import { MAX_ANNOTATION_TEXT, normalizeAnnotations } from './annotations.js'
 import { PIPELINE_VERSION } from './score.js'
-import { DEFAULT_LANGUAGE, HANZI, defaultLyricFor, isZhLanguage, parseLanguageCode, splitSyllables } from './languages.js'
+import { DEFAULT_LANGUAGE, HANZI, defaultLyricFor, isZhLanguage, normalizeLanguage, parseLanguageCode, splitSyllables } from './languages.js'
 import { buildLines } from './lines.js'
 import { MIN_REST_BEATS } from './compile.js'
 
@@ -162,9 +162,9 @@ export function buildComposedSong(payload) {
   }
   const meter = parseMeter(input.meter)
   let songLanguage = DEFAULT_LANGUAGE
-  if (input.language !== undefined && input.language !== null && input.language !== '') {
+  if (input.language !== undefined && input.language !== null) {
     if (typeof input.language !== 'string') throw new Error('language must be a language code such as "zh" or "en"')
-    songLanguage = parseLanguageCode(input.language, { where: 'language' })
+    if (input.language.trim() !== '') songLanguage = parseLanguageCode(input.language, { where: 'language' })
   }
   let languageGiven = songLanguage !== DEFAULT_LANGUAGE
 
@@ -405,7 +405,7 @@ export function buildInlineScore({ notes: text, syllables: syllableText, bpm = 9
     throw new Error(`bpm must be a number between 30 and 300 (got ${JSON.stringify(bpm)})`)
   }
   const parsedMeter = parseMeter(meter)
-  const lang = parseLanguageCode(language ?? DEFAULT_LANGUAGE, { where: 'language' })
+  const lang = parseLanguageCode(normalizeLanguage(language) || DEFAULT_LANGUAGE, { where: 'language' })
   if (typeof text !== 'string' || text.trim() === '') {
     throw new Error('notes 需要非空的 "pitch:beats" 音符串，例如 "C4:1 D4:0.5 R:0.5 E4:1"，可换行分句')
   }

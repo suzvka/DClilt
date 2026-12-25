@@ -192,25 +192,6 @@ export function canvasLines(state) {
   return buildLines(state.notes, state.breaks)
 }
 
-/** Convert a built melody record's ScoreDoc notes to canvas beat notes (keeping groups and melisma). */
-function melodyBeatNotes(record) {
-  const ppq = record.score.ticksPerBeat || DOC_TICKS_PER_BEAT
-  return record.score.notes.map((docNote) => {
-    const out = {
-      midi: docNote.midi,
-      pitch: pitchName(docNote.midi),
-      start: round3(docNote.start / ppq),
-      dur: round3(docNote.length / ppq),
-      syllable: docNote.lyric || '呐',
-      pinyin: '',
-      groupId: docNote.groupId || '',
-    }
-    const language = normalizeLanguage(docNote.language)
-    if (language !== '') out.language = language
-    return out
-  })
-}
-
 /** End beat of a run of notes (max onset + duration). */
 function runEndBeats(notes) {
   return notes.reduce((max, note) => Math.max(max, note.start + note.dur), 0)
@@ -276,9 +257,19 @@ export function placeNotesOnCanvas(state, { session, title, bpm, language, notes
   }
 
   const baseBeatsPerBar = state.meter?.[0] ?? 4
+  // A section placed on a canvas whose default language differs names that
+  // language on its notes (unless a note already declares one), so later
+  // zero-arg singing reads each line's pronunciation in the right language.
+  const partLanguage = normalizeLanguage(language)
+  const canvasBaseLanguage = normalizeLanguage(state.language) || 'zh'
+  const tagPartLanguage = partLanguage !== '' && partLanguage !== canvasBaseLanguage
   // Shift part so its first note sits at local beat 0 before anchoring on the canvas.
   const partShift0 = partInput[0].start
-  const zeroPart = partInput.map((note) => ({ ...note, start: round3(Math.max(0, note.start - partShift0)) }))
+  const zeroPart = partInput.map((note) => ({
+    ...note,
+    ...(tagPartLanguage && normalizeLanguage(note.language) === '' ? { language: partLanguage } : {}),
+    start: round3(Math.max(0, note.start - partShift0)),
+  }))
   const existingLines = buildLines(state.notes, state.breaks)
   const existingCounts = existingLines.map((line) => line.last - line.first + 1)
   const existingTags = alignLineTags(state.tags, existingLines.length)
@@ -333,28 +324,6 @@ export function placeNotesOnCanvas(state, { session, title, bpm, language, notes
   state.tags = nextTags
   const writtenTo = writtenFrom + partCounts.length - 1
   return { state, writtenFrom, writtenTo }
-}
-
-/**
- * Place a generated melody record onto a canvas (append by default, or replace
- * `range`). Thin wrapper over `placeNotesOnCanvas` kept for existing callers.
- */
-export function placeMelodyOnCanvas(state, { session, title, record, section, range }) {
-  const partNotes = melodyBeatNotes(record)
-  const partBreaks = Array.isArray(record.breaks) ? record.breaks : []
-  const tag = sectionLabel(section)
-  const partLineCount = buildLines(partNotes, partBreaks).length
-  const tags = Array.from({ length: partLineCount }, () => tag)
-  return placeNotesOnCanvas(state, {
-    session,
-    title,
-    bpm: record.score?.tempo,
-    language: record.language || 'zh',
-    notes: partNotes,
-    breaks: partBreaks,
-    tags,
-    range,
-  })
 }
 
 /**
@@ -710,7 +679,8 @@ export function applyCanvasTextEdits(state, { edits = [], replaceAll = false, sy
           : `每音一个（含 "-"）共 ${count} 个`
         throw new Error(`syllables 第 ${lineNo} 行有 ${count} 个音符，但给了 ${tokens.length} 个音节；须一音符一个（${choices}）。本次编辑未写入。`)
       }
-      const lineLanguage = normalizeLanguage(entry.language)
+      const overrideLanguage = normalizeLanguage(entry.language)
+      const lineLanguage = overrideLanguage
         || lineNotes.map((note) => normalizeLanguage(note.language)).find(Boolean)
         || normalizeLanguage(state.language)
         || 'zh'
@@ -719,6 +689,20 @@ export function applyCanvasTextEdits(state, { edits = [], replaceAll = false, sy
           throw new Error(`syllables 第 ${lineNo} 行第 ${k + 1} 个音节是汉字 ${JSON.stringify(token)}；zh 须写无声调拼音（例如 "hang"），其它语言写对应演唱音节。本次编辑未写入。`)
         }
         notes[sel.first + k] = { ...notes[sel.first + k], pinyin: token }
+      }
+      // An explicitly named line language persists on the line's notes (and a
+      // language equal to the canvas default drops any stored override), so a
+      // later zero-arg canvas sing replays this line in the confirmed language.
+      if (overrideLanguage !== '') {
+        const baseLanguage = normalizeLanguage(state.language) || 'zh'
+        for (let k = 0; k < lineNotes.length; k++) {
+          const noteIndex = sel.first + k
+          if (overrideLanguage !== baseLanguage) notes[noteIndex] = { ...notes[noteIndex], language: overrideLanguage }
+          else {
+            const { language: _dropped, ...rest } = notes[noteIndex]
+            notes[noteIndex] = rest
+          }
+        }
       }
     }
     nextNotes = notes
@@ -780,102 +764,26 @@ export function applyCanvasTextEdits(state, { edits = [], replaceAll = false, sy
   return { changedLines }
 }
 
-/** Cached-pinyin syllable tokens for one line (or null when any note lacks cached pinyin). */
-function cachedLineSyllables(notes, line) {
-  const tokens = []
-  for (let i = line.first; i <= line.last; i++) {
-    const token = typeof notes[i].pinyin === 'string' ? notes[i].pinyin.trim() : ''
-    if (token === '') return null
-    tokens.push(token)
-  }
-  return tokens
-}
-
 /**
- * A line whose written `syllable` tokens are themselves explicit singing
- * syllables (no hanzi for a zh line, e.g. an English line imported with
- * syllable words) needs no separate cache entry.
+ * Write verified syllables back onto canvas notes' `pinyin` cache. When the
+ * caller declared the line's language, persist it on the line's notes too (or
+ * drop it when it matches the canvas default), so a later zero-arg sing replays
+ * the line in the confirmed language. Never touches `syllable` lyrics.
+ * @param {object} state
+ * @param {Map<number, { syllable: string, language: string }>} updates
  */
-function lexicalLineSyllables(notes, line, songLanguage) {
-  const slice = notes.slice(line.first, line.last + 1)
-  const effectiveLanguage = slice.map((note) => normalizeLanguage(note.language)).find(Boolean)
-    || normalizeLanguage(songLanguage)
-    || 'zh'
-  const tokens = []
-  for (const [index, note] of slice.entries()) {
-    const token = typeof note.syllable === 'string' ? note.syllable.trim() : ''
-    if (token === '') return null
-    if (index === 0 && token === '-') return null
-    if (token !== '-' && isZhLanguage(effectiveLanguage) && HANZI.test(token)) return null
-    tokens.push(token)
-  }
-  return tokens
-}
-
-/**
- * Resolve per-line syllables for canvas singing, reusing cached confirmed
- * syllables for lines omitted from `lyrics` (or whose syllables are blank),
- * then falling back to non-hanzi written syllables.
- * Returns `{ lines, updates: Map<noteIndex, string>, missing: number[] }`.
- * No G2P: every returned syllable is either `'-'` or an explicit token.
- */
-export function canvasSyllables(state, rangeOpt, lyrics) {
-  const lines = canvasLines(state)
-  const sel = resolveRange(rangeOpt, lines)
-  const given = new Map()
-  for (const entry of Array.isArray(lyrics) ? lyrics : []) {
-    const number = Number(entry?.line)
-    if (!Number.isInteger(number) || number < sel.from || number > sel.to) {
-      throw new Error(`lines 行号 ${JSON.stringify(entry?.line)} 不在本次演唱范围（第 ${sel.from}–${sel.to} 行）内。`)
-    }
-    if (given.has(number)) throw new Error(`lines 里第 ${number} 行重复了，每行最多给一项。`)
-    given.set(number, entry)
-  }
-  const missing = []
-  const updates = new Map()
-  const outLines = []
-  for (let lineNo = sel.from; lineNo <= sel.to; lineNo++) {
-    const line = lines[lineNo - 1]
-    const count = line.last - line.first + 1
-    const entry = given.get(lineNo)
-    const raw = entry && typeof entry.syllables === 'string' ? entry.syllables.trim() : ''
-    if (raw !== '') {
-      const tokens = raw.split(/\s+/).filter(Boolean)
-      const template = state.notes.slice(line.first, line.last + 1).map((note) => note.syllable ?? '')
-      const expanded = expandSyllables(tokens, template)
-      if (expanded === null) {
-        const slots = template.filter((syllable) => syllable !== '-').length
-        const choices = slots < count && slots > 0
-          ? `须一音符一个（含 "-"），或只写 ${slots} 个发声位（系统按「词」行自动原位补 "-"）`
-          : '须一音符一个'
-        throw new Error(`第 ${lineNo} 行有 ${count} 个音符，但 syllables 有 ${tokens.length} 个音节；${choices}。`)
-      }
-      outLines.push({ line: lineNo, syllables: expanded.join(' '), ...(entry?.language !== undefined ? { language: entry.language } : {}) })
-      for (let i = 0; i < count; i++) updates.set(line.first + i, expanded[i])
-      continue
-    }
-    const cached = cachedLineSyllables(state.notes, line)
-    if (cached !== null) {
-      outLines.push({ line: lineNo, syllables: cached.join(' ') })
-      continue
-    }
-    const lexical = lexicalLineSyllables(state.notes, line, state.language)
-    if (lexical !== null) {
-      outLines.push({ line: lineNo, syllables: lexical.join(' ') })
-    } else {
-      missing.push(lineNo)
-    }
-  }
-  if (missing.length > 0) {
-    throw new Error(`第 ${missing.join('、')} 行还没有已确认的演唱音节（或改过音符/歌词后需要重填）。请为这些行传 lines: [{ line, syllables }]，显式给出每个音符的演唱音节（zh 写无声调拼音，en 写英文音节；可只写非 "-" 发声位由系统原位补 "-"，也可写满每音一个含 "-"；SP=休止，AP=气口）。校验通过后会缓存在画布上，之后改词/改音只需重填对应行。`)
-  }
-  return { lines: outLines, updates, range: `p${sel.from}..p${sel.to}`, first: sel.first, last: sel.last }
-}
-
-/** Write verified pinyin syllables back onto canvas notes' `pinyin` cache (never touches `syllable` lyrics). */
 export function applySyllableCache(state, updates) {
-  for (const [index, token] of updates.entries()) {
-    if (index >= 0 && index < state.notes.length) state.notes[index] = { ...state.notes[index], pinyin: token }
+  const baseLanguage = normalizeLanguage(state.language) || 'zh'
+  for (const [index, update] of updates.entries()) {
+    if (index < 0 || index >= state.notes.length) continue
+    if (update === null || typeof update !== 'object') continue
+    const note = { ...state.notes[index], pinyin: update.syllable }
+    const language = normalizeLanguage(update.language)
+    if (language !== '') {
+      if (language !== baseLanguage) note.language = language
+      else delete note.language
+    }
+    state.notes[index] = note
   }
 }
 

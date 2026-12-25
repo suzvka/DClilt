@@ -85,8 +85,8 @@ export const builtinOperations = [
     apply({ notes, range, op, language }) {
       const text = String(op.text ?? '')
       if (text.trim() === '') throw new Error('setLyrics: "text" must not be empty')
-      const effectiveLanguage = normalizeLanguage(language)
-        || normalizeLanguage(notes[range.first]?.language)
+      const effectiveLanguage = normalizeLanguage(notes[range.first]?.language)
+        || normalizeLanguage(language)
         || 'zh'
       const syllables = splitSyllables(text, effectiveLanguage)
       const count = range.last - range.first + 1
@@ -186,8 +186,8 @@ export const builtinOperations = [
       const text = typeof op.text === 'string' ? op.text.trim() : ''
       if (text === '') throw new Error('setText: "text" must be a non-empty string of characters/tokens (without "-")')
       if (text.includes('-')) throw new Error('setText: write only the characters/tokens without "-" — melisma positions are filled automatically')
-      const effectiveLanguage = normalizeLanguage(language)
-        || normalizeLanguage(notes[range.first]?.language)
+      const effectiveLanguage = normalizeLanguage(notes[range.first]?.language)
+        || normalizeLanguage(language)
         || 'zh'
       const chars = splitSyllables(text, effectiveLanguage)
       const first = range.first

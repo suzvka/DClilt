@@ -3,10 +3,13 @@
  *
  * A library song stores written lyrics in its ScoreDoc; the phonetic tokens
  * used to sing a line are explicit inputs (never guessed by G2P). Once a line
- * has been sung successfully, its tokens are stored here keyed by a fingerprint
- * of that line's notes (pitch, timing, written syllable, language), so a plain
+ * has been sung successfully, its tokens and the per-token languages they were
+ * confirmed in are stored here keyed by a fingerprint of that line's notes
+ * (pitch, timing, written syllable, per-note language), so a plain
  * `svs_sing({ songId })` can replay them without asking the model for them
- * again. Changing any note of the line invalidates just that line's entry.
+ * again. Languages stay out of the key so replay finds the entry whatever the
+ * request default is. Changing any note of the line invalidates just that
+ * line's entry.
  *
  * The cache lives beside the library instead of inside `library.json`: singing
  * runs in detached background jobs and must not race with library edits or be
@@ -23,6 +26,9 @@ import { normalizeLanguage } from './languages.js'
 
 /** Most cached lines kept per song/variant before evicting the oldest entries. */
 export const MAX_SYLLABLE_ENTRIES = 300
+
+/** Sidecar layout version; older files are ignored and rewritten on the next save. */
+const CACHE_VERSION = 2
 
 /** @param {number} value @returns {number} */
 function round3(value) {
@@ -49,14 +55,16 @@ export function syllableCachePath(songId, variantId) {
 }
 
 /**
- * Stable fingerprint of one line's notes and its effective language.
+ * Stable fingerprint of one line's notes (pitch, timing, written syllable and
+ * stored per-note language). The confirmed languages live in the entry beside
+ * the tokens instead of in the key, so a replay without `lines[].language`
+ * still finds the entry and reads the tokens in the language they were
+ * confirmed in.
  * @param {object[]} lineNotes
- * @param {string} [effectiveLanguage]
  * @returns {string}
  */
-export function lineFingerprint(lineNotes, effectiveLanguage = '') {
+export function lineFingerprint(lineNotes) {
   const payload = {
-    lang: normalizeLanguage(effectiveLanguage),
     notes: lineNotes.map((note) => [
       note.midi,
       round3(note.start),
@@ -71,15 +79,16 @@ export function lineFingerprint(lineNotes, effectiveLanguage = '') {
 /**
  * @param {string} songId
  * @param {string | undefined} variantId
- * @returns {{ version: number, songId: string, variantId: string | null, entries: Record<string, { syllables: string[], updatedAt: string }> }}
+ * @returns {{ version: number, songId: string, variantId: string | null, entries: Record<string, { syllables: string[], languages?: string[], updatedAt: string }> }}
  */
 export function readSyllableCache(songId, variantId) {
-  const empty = { version: 1, songId, variantId: variantId ?? null, entries: {} }
+  const empty = { version: CACHE_VERSION, songId, variantId: variantId ?? null, entries: {} }
   const path = syllableCachePath(songId, variantId)
   if (!existsSync(path)) return empty
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf8'))
-    if (parsed === null || typeof parsed !== 'object' || parsed.entries === null || typeof parsed.entries !== 'object') return empty
+    if (parsed === null || typeof parsed !== 'object' || parsed.version !== CACHE_VERSION) return empty
+    if (parsed.entries === null || typeof parsed.entries !== 'object') return empty
     return { ...empty, entries: { ...parsed.entries } }
   } catch {
     return empty
@@ -91,23 +100,27 @@ export function readSyllableCache(songId, variantId) {
  * @param {string} songId
  * @param {string | undefined} variantId
  * @param {object[]} lineNotes
- * @param {string} [effectiveLanguage]
- * @returns {string[] | null}
+ * @returns {{ syllables: string[], languages: string[] } | null} `languages`
+ *   holds the confirmed language per token, or `[]` when the entry carried none.
  */
-export function lookupLineSyllables(songId, variantId, lineNotes, effectiveLanguage = '') {
+export function lookupLineSyllables(songId, variantId, lineNotes) {
   const cache = readSyllableCache(songId, variantId)
-  const entry = cache.entries[lineFingerprint(lineNotes, effectiveLanguage)]
+  const entry = cache.entries[lineFingerprint(lineNotes)]
   if (entry === null || typeof entry !== 'object' || !Array.isArray(entry.syllables)) return null
   if (entry.syllables.length !== lineNotes.length) return null
   if (entry.syllables.some((token) => typeof token !== 'string' || token.trim() === '')) return null
-  return [...entry.syllables]
+  const languages = Array.isArray(entry.languages) && entry.languages.length === entry.syllables.length
+    ? entry.languages.map((language) => normalizeLanguage(language))
+    : []
+  return { syllables: [...entry.syllables], languages }
 }
 
 /**
- * Merge confirmed line syllables into the sidecar file atomically.
+ * Merge confirmed line syllables (and the per-token languages they were
+ * confirmed in) into the sidecar file atomically.
  * @param {string} songId
  * @param {string | undefined} variantId
- * @param {{ fingerprint: string, syllables: string[] }[]} updates
+ * @param {{ fingerprint: string, syllables: string[], languages?: string[] }[]} updates
  * @returns {boolean} Whether anything was written.
  */
 export function writeSyllableLines(songId, variantId, updates) {
@@ -120,7 +133,14 @@ export function writeSyllableLines(songId, variantId, updates) {
     if (typeof update.fingerprint !== 'string' || update.fingerprint === '') continue
     if (!Array.isArray(update.syllables) || update.syllables.length === 0) continue
     if (update.syllables.some((token) => typeof token !== 'string' || token.trim() === '')) continue
-    cache.entries[update.fingerprint] = { syllables: [...update.syllables], updatedAt: now }
+    const languages = Array.isArray(update.languages) && update.languages.length === update.syllables.length
+      ? update.languages.map((language) => normalizeLanguage(language))
+      : null
+    cache.entries[update.fingerprint] = {
+      syllables: [...update.syllables],
+      ...(languages === null ? {} : { languages }),
+      updatedAt: now,
+    }
     changed = true
   }
   if (!changed) return false
