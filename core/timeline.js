@@ -30,6 +30,7 @@
  */
 
 import { MIN_REST_BEATS, PHRASE_LEAD_SECONDS, REST } from './compile.js'
+import { isRetryableError } from './errors.js'
 import { phraseSignature } from './phrase-cache.js'
 import { decodeWav, encodeWav } from './wav.js'
 
@@ -44,8 +45,8 @@ export const PHRASE_TAIL_SECONDS = 0.3
 /** Sample rate of a render that turned out to be nothing but silence. */
 const SILENT_SAMPLE_RATE = 44_100
 
-/** First wait before retrying a phrase, in milliseconds. */
-const RETRY_BASE_MS = 500
+/** First wait before retrying a phrase, in milliseconds (5xx/GPU sidecar recovery takes seconds, not 500 ms). */
+const RETRY_BASE_MS = 2000
 
 /** No retry waits longer than this, unless the service says so itself. */
 const RETRY_CAP_MS = 8_000
@@ -350,7 +351,9 @@ function phraseFailure(index, count, body, cause, retries) {
   const reason = cause instanceof Error ? cause.message : String(cause)
   const tries = Number(/** @type {{ attempts?: unknown }} */ (cause)?.attempts) || retries + 1
   const after = tries === 1 ? '' : `, after ${tries} attempts`
-  return new Error(`phrase ${index + 1} of ${count} (notes ${body[0].note}-${body[body.length - 1].note}) could not be rendered${after}: ${reason}`, { cause })
+  const wrapped = new Error(`phrase ${index + 1} of ${count} (notes ${body[0].note}-${body[body.length - 1].note}) could not be rendered${after}: ${reason}`, { cause })
+  if (isRetryableError(cause)) wrapped.retryable = true
+  return wrapped
 }
 
 /** @param {number} value */

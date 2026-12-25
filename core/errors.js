@@ -34,3 +34,18 @@ export function svsError(code, message, details = {}) {
   error.code = code
   return Object.assign(error, details)
 }
+
+/**
+ * Whether an error (or one of its wrapped `cause`s) was marked as a transient,
+ * worth-retrying failure by its provider.
+ * @param {unknown} error
+ * @returns {boolean}
+ */
+export function isRetryableError(error) {
+  let current = error
+  for (let depth = 0; depth < 5 && current !== undefined && current !== null; depth++) {
+    if (current.retryable === true) return true
+    current = current.cause
+  }
+  return false
+}

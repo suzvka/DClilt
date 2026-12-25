@@ -18,7 +18,9 @@
  */
 
 import { createHash } from 'node:crypto'
+import { join } from 'node:path'
 import { normalizeArgv, parseTokens, readyOf, runCli, tokenize } from './cli.js'
+import { isRetryableError } from './errors.js'
 import * as store from './library.js'
 import { createPhraseCache } from './phrase-cache.js'
 import { applyOps, buildLines, expandSyllables, resolveRange, singPayload } from './score.js'
@@ -26,13 +28,13 @@ import { buildInlineScore } from './compose.js'
 import { renderTimeline } from './timeline.js'
 import { activeConnection } from './providers.js'
 import { DEFAULT_LANGUAGE, HANZI, isZhLanguage, normalizeLanguage, parseLanguageCode } from './languages.js'
-import { MELODY_MOODS, MELODY_SECTIONS, buildContinuePrefix, buildMelodyPart, prepareMelodyInput } from './melody.js'
+import { MELODY_MOODS, MELODY_SECTIONS, buildMelodyPart, prepareMelodyInput } from './melody.js'
 import { lineFingerprint, lookupLineSyllables, writeSyllableLines } from './syllables.js'
 import { fragmentSourceText, readFragment, updateFragmentSyllables, writeFragment } from './fragments.js'
 import {
   applyCanvasTextEdits, applySyllableCache, canvasLines, canvasToSongRecord,
   createCanvas, loadSongIntoCanvas, normalizeSession, placeNotesOnCanvas, pushSnapshot,
-  readCanvas, renderCanvasView, requireCanvas, sectionLabel, sessionKey, undoCanvas, writeCanvas,
+  readCanvas, renderCanvasView, requireCanvas, resolveCanvasRange, sectionLabel, sessionKey, undoCanvas, writeCanvas,
 } from './canvas.js'
 
 export { MAX_TITLE } from './library.js'
@@ -40,11 +42,12 @@ export { MAX_TITLE } from './library.js'
 /**
  * Build the catalog.
  * @param {{ service: import('./service.js').SvsService, jobs: ReturnType<typeof import('./jobs.js').createJobs>, mediaUrl?: (name: string) => string, phrases?: ReturnType<typeof createPhraseCache> }} options
- *   `phrases` lets a retry reuse phrases that already rendered; one per tool
- *   set, so it lives as long as the host keeps this catalog.
+ *   `phrases` lets a retry reuse phrases that already rendered; by default it
+ *   is persisted under `<svsHome>/phrase-cache`, so retries that spawn a fresh
+ *   process (like AstrBot's per-job CLI bridge) still reuse finished phrases.
  * @returns {object[]} Tools, in a stable order.
  */
-export function createTools({ service, jobs, mediaUrl, phrases = createPhraseCache() }) {
+export function createTools({ service, jobs, mediaUrl, phrases = createPhraseCache({ dir: join(store.svsHome(), 'phrase-cache') }) }) {
   return [
     cliTool({ service, jobs, mediaUrl }),
     singTool({ service, jobs, mediaUrl, phrases }),
@@ -192,6 +195,7 @@ breatheAfter 可选（音符号，1-based；省略=不额外插换气，句间�
             jobId: { type: 'string', description: '任务 id。' },
             title: { type: 'string', description: '歌曲标题。' },
             error: { type: 'string', description: '失败原因。' },
+            retryable: { type: 'boolean', description: '是否为服务端/网络类可重试错误（true 时原参数重试即可，不必改谱）。' },
           },
         },
       ],
@@ -357,7 +361,7 @@ breatheAfter 可选（音符号，1-based；省略=不额外插换气，句间�
         void job.wait().then(() => {
           if (job.status === 'ready') notify(readyOf(job.value, job.id))
           else if (job.status === 'failed') {
-            notify({ status: 'failed', jobId: job.id, title: meta.title, error: job.error?.message ?? 'render failed' })
+            notify({ status: 'failed', jobId: job.id, title: meta.title, error: job.error?.message ?? 'render failed', retryable: isRetryableError(job.error) })
           }
         }).catch(() => {})
       }
@@ -659,8 +663,8 @@ function melodyTool({ service }) {
 - syllables：可选 string[]，与 lines/syllableCounts 等长，每行用空格给出该行各发声位的实际演唱音节（如 ["ni hao"]、["beau ti ful"]）；英文/非中文唱词可用 syllableCounts + syllables，或中文代理行 + syllables 覆盖成英文音节；zh 不要放汉字。不给则首唱时再按报错补。
 - language：可选演唱语言短码（如 zh、en，默认 zh）；用英文 syllables 或英文唱词时传 "en"，落盘到画布/片段后试唱即按该语言发送。
 【target 两种落点】
-- canvas（默认）：直接作用于当前会话画布（省略 range=追加；传 range 如 "p5..p8"=替换这些行），返回紧凑回执（不含谱面 view）。画布已有内容时自动把可用的完整中文行（最多 16 行）作为前缀调 /v1/melody/continue 参考续写，只把新增段落写入画布，原前缀音符不改动；前缀含非汉字音节、音高超出 35–94 或拍号非 4/4 时自动回退独立生成，并在 warning 说明。
-- fragment：不落画布，存为当前会话片段并返回 fragmentId + 全部原始信息（逐音 notes、breaks、tags、source 源文本、完整元数据）。用法：直接 svs_sing({ fragmentId }) 试唱；或 svs_canvas({ action: "apply", fragmentId, range? }) 原文写入画布；或自行改写 source/notes 后配合 canvas_edit 或 svs_sing({ notes, syllables }) 使用。
+- canvas（默认）：直接作用于当前会话画布（省略 range=追加新段；传 range 如 "p1..p4"=替换已存在的这些行，range 不能越界用来追加），返回回执 + 本次写入行的源文本 view（已含小节分界、行拍区间、逐音起始拍与全画布标签音域，无需紧接再调 canvas_read）。每次调用均独立生成（不参考画布已有旋律），追加或替换只改动对应行，画布其它行不动。注意：intent.vocalRange/tempo 只是给服务的倾向/速度标记，实际音域以回执 view 为准；不传 syllables 时中文行没有拼音缓存，首次试唱需按提示补 lines 拼音。
+- fragment：不落画布，存为当前会话片段并返回 fragmentId + 全部原始信息（逐音 notes、breaks、tags、source 源文本、完整元数据）。用法：svs_sing({ fragmentId }) 试唱（中文未传 syllables 时首唱需按报错补一次 lines 拼音）；或 svs_canvas({ action: "apply", fragmentId, range? }) 原文写入画布；或自行改写 source/notes 后配合 canvas_edit 或 svs_sing({ notes, syllables }) 使用。
 【intent 只能含以下 6 个可选字段，多传 422】
 - section：${MELODY_SECTIONS.join(' / ')} 旋律倾向：缺省 verse。需配合音域/情绪才能拉开对比。
 - mood：${MELODY_MOODS.join(' / ')}（缺省 neutral）。
@@ -702,7 +706,7 @@ function melodyTool({ service }) {
         },
         seed: { type: 'integer', description: '随机种子 0–4294967295；省略时自动随机非 0 种子，显式传同一 seed 与相同参数可复现。' },
         melody: { type: 'string', description: '可选旋律服务 ID；省略用平台默认服务。' },
-        range: { type: 'string', description: '仅 target:"canvas" 用：替换画布行范围（如 "p5..p8"，1-based）；省略=追加/续写到画布末尾。target:"fragment" 不可传。' },
+        range: { type: 'string', description: '仅 target:"canvas" 用：替换画布中已存在的行范围（如 "p1..p4"，1-based），越界报错；追加新段必须省略 range。target:"fragment" 不可传。' },
       },
     },
     output: {
@@ -721,6 +725,7 @@ function melodyTool({ service }) {
         noteCount: { type: 'integer', description: 'canvas：画布当前总音符数；fragment：本片段音符数。' },
         durationSec: { type: 'number', description: 'canvas：画布总时长（秒）；fragment：本片段时长（秒）。' },
         writtenRange: { type: 'string', description: '仅 canvas：本次写入画布的行范围，如 "p1..p4"。' },
+        view: { type: 'string', description: '仅 canvas：本次写入行的画布源文本视图（含小节分界、行拍区间、逐音起始拍与全画布标签音域）。' },
         meter: { type: 'array', items: { type: 'integer' }, description: '仅 fragment：拍号，如 [4,4]。' },
         intent: { type: 'object', description: '仅 fragment：本次请求的 intent 原样。' },
         lyricProxy: { type: 'boolean', description: '是否使用占位歌词（啦啦…）驱动生成；为 true 时请用 syllables 或自行改写唱词。' },
@@ -745,7 +750,7 @@ function melodyTool({ service }) {
         breaks: { type: 'array', items: { type: 'integer' }, description: '仅 fragment：每行起始音符下标（第一个新行起）。' },
         tags: { type: 'array', items: { type: 'string' }, description: '仅 fragment：每行段标签。' },
         source: { type: 'string', description: '仅 fragment：无行号画布源文本（可直接粘作 canvas_edit 的 old_string）。' },
-        warning: { type: 'string', description: '非致命提示（如标点清洗、未参考画布前缀回退原因），有才返回。' },
+        warning: { type: 'string', description: '非致命提示（如服务端清洗标点、生僻字近似提示），有才返回。' },
         hint: { type: 'string', description: '下一步提示。' },
       },
     },
@@ -759,7 +764,7 @@ function melodyTool({ service }) {
       if (target === 'fragment' && rangeArg !== undefined) {
         throw new Error('svs_melody 的 range 仅用于 target: "canvas"（替换画布行范围）；target: "fragment" 不落画布，请勿传 range。')
       }
-      const { title, lines: requestLines, lyricProxy, syllables, request } = prepareMelodyInput(args)
+      const { title, lyricProxy, syllables, request } = prepareMelodyInput(args)
       const session = normalizeSession(context.session)
       const prior = target === 'canvas' ? readCanvas(session) : null
 
@@ -767,11 +772,18 @@ function melodyTool({ service }) {
       // be range-replaced, and appending under a new song title onto yesterday's
       // leftover draft would silently mix two songs.
       if (target === 'canvas') {
-        if (rangeArg !== undefined && prior === null) {
-          throw new Error(`画布当前为空，无法替换范围 ${rangeArg}；请先不带 range 生成第一段写入画布。`)
+        if (rangeArg !== undefined && (prior === null || prior.notes.length === 0)) {
+          throw new Error(`画布当前为空，无法替换范围 ${rangeArg}；追加第一段请省略 range 生成写入画布。`)
+        }
+        if (rangeArg !== undefined && prior !== null) {
+          try {
+            resolveCanvasRange(rangeArg, canvasLines(prior))
+          } catch {
+            throw new Error(`svs_melody 的 range ${JSON.stringify(rangeArg)} 超出当前画布（现有 ${canvasLines(prior).length} 行）；range 只能替换已存在的行，追加新乐段请省略 range。本次未调用旋律服务。`)
+          }
         }
         if (rangeArg === undefined && prior !== null && prior.notes.length > 0 && prior.title && prior.title !== title) {
-          throw new Error(`画布上已有《${prior.title}》的草稿（${canvasLines(prior).length} 行，未入库），与本次 title《${title}》不同；为避免新歌追加到旧草稿，本次未生成。写新歌请先 svs_canvas({ action: "clear", title: "${title}" })；若确实要续写旧草稿，把 title 写成 "${prior.title}" 或传 range 替换指定行。`)
+          throw new Error(`画布上已有《${prior.title}》的草稿（${canvasLines(prior).length} 行，未入库），与本次 title《${title}》不同；为避免新歌追加到旧草稿，本次未生成。写新歌请先 svs_canvas({ action: "clear", title: "${title}" })；若确实要在旧草稿上追加，把 title 写成 "${prior.title}" 或传 range 替换指定行。`)
         }
       }
 
@@ -785,60 +797,9 @@ function melodyTool({ service }) {
         throw new Error(`合成服务 ${provider.id} 不支持旋律生成；svs_melody 需要 DCsynth 服务商。`)
       }
 
-      // Canvas continuation: reference the complete Chinese prefix lines that
-      // stay untouched (all lines when appending, lines before the replaced
-      // range otherwise). Local limitations fall back to /generate + warning;
-      // a service error from /continue is surfaced directly.
-      const MAX_PREFIX_LINES = 16
-      let prefix = null
-      let fallbackReason = ''
-      if (target === 'canvas' && prior !== null && prior.notes.length > 0) {
-        const priorLines = canvasLines(prior)
-        let candidateLines = priorLines
-        if (rangeArg !== undefined) {
-          const sel = resolveRange(rangeArg, priorLines)
-          candidateLines = priorLines.slice(0, sel.from - 1)
-        }
-        const budget = Math.max(0, 64 - requestLines.length)
-        const maxPrefix = Math.min(MAX_PREFIX_LINES, budget)
-        if (candidateLines.length === 0) {
-          fallbackReason = rangeArg !== undefined
-            ? `替换范围 ${rangeArg} 之前没有可参考的完整行`
-            : '画布没有可参考的完整行'
-        } else if (maxPrefix === 0) {
-          fallbackReason = '续写行数已占满 64 行上限，无法再带前缀'
-        } else if (typeof provider.generateMelodyContinue !== 'function') {
-          fallbackReason = `合成服务 ${provider.id} 不支持旋律续写接口`
-        } else if (!(Array.isArray(prior.meter) && prior.meter[0] === 4 && prior.meter[1] === 4)) {
-          fallbackReason = `画布拍号 ${prior.meter?.[0] ?? 4}/${prior.meter?.[1] ?? 4} 不是 4/4，续写接口仅支持 4/4`
-        } else {
-          const slices = candidateLines.slice(-maxPrefix).map((line) => prior.notes.slice(line.first, line.last + 1))
-          const built = buildContinuePrefix(slices)
-          if (built.ok) prefix = built
-          else fallbackReason = built.reason
-        }
-      }
-
       const signal = context.signal ?? new AbortController().signal
-      let result
-      let part
-      let usedContinue = false
-      if (prefix !== null) {
-        result = await provider.generateMelodyContinue({
-          ...request,
-          prefixNotes: prefix.notes,
-          prefixPpq: prefix.ppq,
-          prefixLineCount: prefix.lineCount,
-        }, signal)
-        part = buildMelodyPart({ title, request, result, syllables, fromSentence: prefix.lineCount, lyricProxy })
-        usedContinue = true
-      } else {
-        result = await provider.generateMelody(request, signal)
-        part = buildMelodyPart({ title, request, result, syllables, lyricProxy })
-        if (fallbackReason !== '') {
-          part = { ...part, warnings: [`未参考画布前缀旋律（${fallbackReason}），已改为独立生成后拼接。`, ...part.warnings] }
-        }
-      }
+      const result = await provider.generateMelody(request, signal)
+      const part = buildMelodyPart({ title, request, result, syllables, lyricProxy })
       const warning = part.warnings.length === 0 ? undefined : part.warnings.join(' ')
 
       if (target === 'canvas') {
@@ -870,10 +831,22 @@ function melodyTool({ service }) {
           breaks: part.breaks,
           tags: part.tags,
         })
-        const totalLines = canvasLines(state).length
+        const writtenLines = canvasLines(state)
+        const totalLines = writtenLines.length
         const lastNote = state.notes[state.notes.length - 1]
         const lastEnd = lastNote === undefined ? 0 : lastNote.start + lastNote.dur
         const durationSec = Math.round(((lastEnd * 60) / Math.max(1, state.bpm)) * 100) / 100
+        const view = renderCanvasView(state, { range: writtenRange, maxLines: 32 }).text
+        const missingPinyin = writtenLines.slice(writtenFrom - 1, writtenTo).some((line) => {
+          const slice = state.notes.slice(line.first, line.last + 1)
+          return pinyinCacheTokens(slice) === null && lexicalTokens(slice, melodyLanguage) === null
+        })
+        const singTip = missingPinyin
+          ? `首次试唱 svs_sing({ canvas: true, range: "${writtenRange}", lines: [...] })：中文行尚未缓存全部拼音，先按工具提示为这些行补一次拼音 lines（或下次 svs_melody 直接传 syllables 免补）。`
+          : `试唱 svs_sing({ canvas: true, range: "${writtenRange}" })（音节已就绪，无需 lines）。`
+        const proxyTip = part.lyricProxy
+          ? (missingPinyin ? ' 画布歌词为占位字「啦」，请先改词或补 syllables 后再正式演唱。' : ' 画布歌词仍是占位字「啦」（演唱用你给的 syllables；展示或入库前如需可读歌词请再改词）。')
+          : ''
         return {
           target: 'canvas',
           fragmentId: frag.id,
@@ -884,12 +857,13 @@ function melodyTool({ service }) {
           mood: part.info.mood,
           seed: part.info.seed,
           writtenRange,
+          view,
           lineCount: totalLines,
           noteCount: state.notes.length,
           durationSec,
           lyricProxy: part.lyricProxy,
           ...(warning === undefined ? {} : { warning }),
-          hint: `本次已写入画布第 ${writtenFrom}-${writtenTo} 行（${usedContinue ? '参考画布前缀续写' : '独立生成'}，未入库）；试唱 svs_sing({ canvas: true, range: "${writtenRange}" })，查看源文本用 canvas_read，改音/词/读音用 canvas_edit。显式传回 seed ${part.info.seed} 可复现此段。同一段已存为片段 ${frag.id}。`,
+          hint: `已写入画布第 ${writtenFrom}-${writtenTo} 行（未入库），片段 ${frag.id}，seed ${part.info.seed}（同参数传 seed 可复现）。上文 view 已是写入行源文本与拍位/小节分界/音域，无需紧接 canvas_read；重音对齐核验看「小节分界」与「音起始拍」，改音/词用 canvas_edit。${singTip}${proxyTip}`,
         }
       }
 
@@ -937,8 +911,7 @@ function melodyTool({ service }) {
     render(value) {
       if (value.target === 'fragment') return JSON.stringify(value, null, 2)
       const warning = value.warning === undefined ? '' : `\n注意：${value.warning}`
-      const proxy = value.lyricProxy === true ? '\n注意：歌词为占位字「啦」；请用 syllables 生成实际音节或用 canvas_edit 改写唱词后再正式试唱。' : ''
-      return `已写入画布《${value.title}》第 ${value.writtenRange} 行（当前 ${value.lineCount} 行 / ${value.noteCount} 音 / ${value.durationSec}s，${value.bpm} BPM）· seed ${value.seed} · 片段 ${value.fragmentId}${warning}${proxy}\n${value.hint}`
+      return `${value.view}${warning}\n${value.hint}`
     },
   }
 }
@@ -1111,6 +1084,7 @@ function canvasReadTool() {
     name: 'canvas_read',
     description: `查看当前会话画布草稿的源文本（只读，可传 range 看局部）。每行一句旋律，形如 "3→ @10 [主歌] | 音: C4:0.5 D4:0.5 R:0.25 E4:1 | 词: 站 台 - 风"：
 - @起拍 = 该行第一个音的起始拍；R:拍数 = 音之间的休止（不占词位）；「词」每个 token 与「音」去掉 R 后的音符一一对应，拖音位写 "-"。
+- 末尾「小节分界」给出按拍号推导的全部小节线拍位，「行拍区间」给出每行起拍–末音尾拍、后静音拍及行首是否在小节线上（偏离时标 ±拍数），「音起始拍」给出逐音绝对起始拍，「音域分布」给出各标签实际音高范围：核对重音对齐小节线、小节网格、气口与主副歌音域直接看它，不用自己累加时值。
 - 行首 "3→ " 只是行号，复制做 canvas_edit 的 old_string 时可带可不带。
 - 改音高/时值/休止/词、移调、平移用 canvas_edit；生成新段用 svs_melody。
 - 试唱 svs_sing({ canvas: true }) 默认用画布已缓存的已确认音节与非汉字原词，无需先读本工具；只想改某行读音可用 canvas_edit 的 syllables。`,
@@ -1174,8 +1148,8 @@ function canvasEditTool() {
   }
   return {
     name: 'canvas_edit',
-    description: `编辑当前会话画布草稿（未入库），四种改法（改完只回显变更行的源文本）：
-1) 字符串替换（首选）：传 old_string + new_string，或用 edits: [{old_string, new_string, replace_all?}] 一次批量多处。old_string 默认须在源文本中唯一：重复的旋律片段请多带相邻音符/词上下文；要一次改所有相同片段传 replace_all: true。改一行内的音高/时值/R 不影响其它行的 @起拍；可跨行替换整行来增删/移动乐句（删行让 new_string 为空）；改完各行间不得重叠（第 i 行末音结束拍 ≤ 第 i+1 行 @起拍），否则报错且整批不写入。改词时「词」token 数须等于该行非 R 音符数；未改字的拼音缓存自动保留。
+    description: `编辑当前会话画布草稿（未入库），四种改法（改完回显变更行的源文本，最多 64 行，并附小节分界、行拍区间、音起始拍与音域）：
+1) 字符串替换（首选）：传 old_string + new_string，或用 edits: [{old_string, new_string, replace_all?}] 一次批量多处。old_string 默认须在源文本中唯一：重复的旋律片段请多带相邻音符/词上下文；要一次改所有相同片段传 replace_all: true。改一行内的音高/时值/R 不影响其它行的 @起拍；可跨行替换整行来增删/移动乐句（删行让 new_string 为空）；改完各行间不得重叠（第 i 行末音结束拍 ≤ 第 i+1 行 @起拍），否则报错且整批不写入。改词时「词」token 数须等于该行非 R 音符数；同一行内未改的词（含删除/插入拖音 "-" 后位置移动的未改字）自动保留拼音缓存，新增词需试唱时补 lines 拼音或用 syllables 写入。
 2) 区间数值变换（不传 old_string/edits 时）：range（如 "5..8"、"p5..p8"，省略=全曲）+ transpose（±24 半音整数）和/或 shift（±64 拍）——只动 range 内行，不顺移其它行、不重新切句。
 3) 只改某行读音（syllables）：syllables: [{line, syllables, language?}]，按行给已确认的演唱音节（zh 无声调拼音、en 英文音节），不看谱也能改发音；不改原词、不改音符位置；与字符串/数值改法互斥，可与 bpm/title 同用。
 4) 可选 bpm（30–300）、title 改元数据。
@@ -1251,8 +1225,8 @@ function canvasEditTool() {
       })
       writeCanvas(state)
       const view = changedLines.length > 0
-        ? renderCanvasView(state, { onlyLines: changedLines, maxLines: 8 })
-        : renderCanvasView(state, { maxLines: 8 })
+        ? renderCanvasView(state, { onlyLines: changedLines, maxLines: 64 })
+        : renderCanvasView(state, { maxLines: 16 })
       return {
         title: state.title, lines: view.totalLines, notes: view.totalNotes, durationSec: view.durationSec,
         view: view.text,
@@ -1337,5 +1311,8 @@ function renderSing(value) {
     return `已提交${title}合成任务（jobId: ${value.jobId}${eta}）；后台完成后会主动通知并提供缓存索引，请勿轮询。`
   }
   const id = value.jobId === undefined ? '' : ` (jobId: ${value.jobId})`
-  return `Rendering failed${id}: ${value.error}`
+  const advice = value.retryable === true
+    ? '（服务端/网络类瞬时错误，通常与谱面无关：可原参数稍后重试，已成功乐句会复用缓存；不要为规避 5xx 改旋律。连续失败再如实告知用户。）'
+    : '（请按报错定位参数/音节/权限问题，不要盲改旋律；如实告知用户原因。）'
+  return `Rendering failed${id}: ${value.error}${advice}`
 }

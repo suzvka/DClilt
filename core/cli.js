@@ -24,6 +24,7 @@
 
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename } from 'node:path'
+import { isRetryableError } from './errors.js'
 import { findMedia, readConfig, readSource } from './library.js'
 import {
   addVariant, copySong, findVariant, listSongs, removeSong, requireSong, updateSong, MAX_INTRO, MAX_TITLE,
@@ -289,7 +290,7 @@ export function lookupAudio({ jobId, mode, jobs, mediaUrl }) {
       return { status: 'pending', jobId: job.id, hint: '仍在后台合成中，完成后会主动通知，请勿轮询。' }
     }
     if (job.status === 'failed') {
-      return { status: 'failed', jobId: job.id, error: job.error?.message ?? 'render failed' }
+      return { status: 'failed', jobId: job.id, error: job.error?.message ?? 'render failed', ...(isRetryableError(job.error) ? { retryable: true } : {}) }
     }
     if (job.status === 'ready') {
       const ready = readyOf(job.value, job.id)

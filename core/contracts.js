@@ -142,10 +142,6 @@
  * @property {(request: { lines: string[], intent?: object, seed?: number, melody?: string }, signal?: AbortSignal) => Promise<object>} [generateMelody]
  *   Generate one section's melody from Chinese lyric lines and intent; returns
  *   `{ score, seed, meta, warnings }`. Absent means this service cannot compose melody.
- * @property {(request: { lines: string[], intent?: object, seed?: number, melody?: string, prefixNotes: object[], prefixPpq?: number, prefixLineCount: number }, signal?: AbortSignal) => Promise<object>} [generateMelodyContinue]
- *   Continue a lyric-aligned Chinese prefix melody (`POST /v1/melody/continue`);
- *   returns the full score (prefix + continuation), `seed`, `meta`, `warnings`.
- *   Absent means callers fall back to `generateMelody`.
  * @property {boolean} [configured] Whether it can serve requests now; defaults to true.
  */
 

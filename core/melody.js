@@ -1,6 +1,5 @@
 /**
- * Section melody creation through DCsynth (`POST /v1/melody/generate` and
- * `POST /v1/melody/continue`).
+ * Section melody creation through DCsynth (`POST /v1/melody/generate`).
  *
  * The model writes one continuous 4/4 section from Chinese lyric lines (or
  * syllable-count placeholder lines for wordless melodies) plus a section intent
@@ -31,10 +30,6 @@ const MAX_LINE_SYLLABLES = 127
 const MAX_SEED = 0xffffffff
 const MIN_RANGE_MIDI = 35
 const MAX_RANGE_MIDI = 94
-const CONTINUATION_PPQ = 1000
-const CONTINUATION_LOW_MIDI = 35
-const CONTINUATION_HIGH_MIDI = 94
-const SINGLE_HANZI_RE = /^[\u3400-\u9fff\uf900-\ufaff]$/
 
 /**
  * Validate and normalize one `svs_melody` call into a DCsynth request shape.
@@ -195,7 +190,7 @@ export function prepareMelodyInput(args) {
 
 /**
  * Convert a DCsynth melody result into beat notes for the canvas/fragment
- * layer, keeping only sentences from `fromSentence` (new continuation lines).
+ * layer.
  *
  * Mapping follows the canonical score's own indices:
  * - notes are ordered by `startTick`; each `sentenceIndex` run is one DClilt
@@ -212,34 +207,32 @@ export function prepareMelodyInput(args) {
  *   `svs_sing({ canvas: true })` / `svs_sing({ fragmentId })` can sing the
  *   explicit pronunciation without asking for it again.
  *
- * @param {{ title?: string, request: object, result: object, syllables?: string[], fromSentence?: number, lyricProxy?: boolean }} input
+ * @param {{ title?: string, request: object, result: object, syllables?: string[], lyricProxy?: boolean }} input
  * @returns {{
  *   notes: object[], breaks: number[], tags: string[], warnings: string[],
  *   info: { key: string, section: string, mood: string, seed: number },
  *   tempo: number, lyricProxy: boolean, syllableLineCounts: number[],
  * }}
  */
-export function buildMelodyPart({ title = '', request, result, syllables, fromSentence = 0, lyricProxy = false }) {
+export function buildMelodyPart({ title = '', request, result, syllables, lyricProxy = false }) {
   const score = result?.score
   if (score === null || typeof score !== 'object' || !Array.isArray(score.notes)) {
     throw new Error('DCsynth 旋律结果缺少 score.notes。')
   }
   const ppq = Number(score.ppq) > 0 ? Number(score.ppq) : 480
   const sentenceChars = (Array.isArray(score.sentences) ? score.sentences : []).map((line) => Array.from(String(line ?? '')))
-  const startIndex = Math.max(0, Math.trunc(Number(fromSentence) || 0))
 
   const ordered = score.notes
     .map((note, index) => ({ note, index }))
     .filter(({ note }) => note !== null && typeof note === 'object'
       && Number.isFinite(note.pitch) && Number.isFinite(note.startTick)
-      && Number.isFinite(note.durationTicks) && note.durationTicks > 0
-      && Math.max(0, Math.trunc(Number(note.sentenceIndex) || 0)) >= startIndex)
+      && Number.isFinite(note.durationTicks) && note.durationTicks > 0)
     .sort((a, b) => a.note.startTick - b.note.startTick || a.index - b.index)
   if (ordered.length === 0) {
-    throw new Error(startIndex > 0 ? '旋律服务未生成新的续写乐句。' : 'DCsynth 返回的旋律谱面没有有效音符。')
+    throw new Error('DCsynth 返回的旋律谱面没有有效音符。')
   }
 
-  // New sentences in service order; each run of notes sharing sentenceIndex is one line.
+  // Sentences in service order; each run of notes sharing sentenceIndex is one line.
   /** @type {Map<number, object[]>} */
   const bySentence = new Map()
   for (const { note } of ordered) {
@@ -262,7 +255,7 @@ export function buildMelodyPart({ title = '', request, result, syllables, fromSe
   let groupSerial = 0
 
   for (const [sentenceIndex, rawNotes] of [...bySentence.entries()].sort((a, b) => a[0] - b[0])) {
-    const lineIndex = sentenceIndex - startIndex
+    const lineIndex = sentenceIndex
     const lineNotes = rawNotes.map((note) => ({
       midi: Math.min(127, Math.max(0, Math.round(note.pitch))),
       start: round3(Math.max(0, Number(note.startTick)) / ppq),
@@ -385,65 +378,6 @@ export function buildMelodySong({ title, request, result }) {
     variants: [],
   })
   return { record, warnings, info }
-}
-
-/**
- * Convert complete canvas lines into the `prefix` payload for
- * `POST /v1/melody/continue` (Chinese lyric lines only, ppq 1000 integer ticks).
- *
- * The suffix rules are DCsynth's: `'-'` becomes `'*'`, and every line's last
- * note carries a trailing `'.'` so the service sees one complete sentence per
- * line (`'*.'` when the line ends on a melisma note). Returns `{ ok: false,
- * reason }` instead of throwing so the caller can fall back to `/generate`.
- *
- * @param {object[][]} lineSlices Notes per complete line (canvas beat notes).
- * @returns {{ ok: true, notes: { pitch: number, startTick: number, durationTicks: number, lyric: string }[], ppq: number, lineCount: number } | { ok: false, reason: string }}
- */
-export function buildContinuePrefix(lineSlices) {
-  if (!Array.isArray(lineSlices) || lineSlices.length === 0) return { ok: false, reason: '没有可用的完整前缀行' }
-  let baseStart = null
-  const prefixNotes = []
-  for (const [lineIndex, slice] of lineSlices.entries()) {
-    if (!Array.isArray(slice) || slice.length === 0) {
-      return { ok: false, reason: `第 ${lineIndex + 1} 个前缀行没有音符` }
-    }
-    for (const [noteIndex, note] of slice.entries()) {
-      const where = `第 ${lineIndex + 1} 个前缀行第 ${noteIndex + 1} 个音符`
-      if (note === null || typeof note !== 'object') return { ok: false, reason: `${where}不合法` }
-      const start = Number(note.start)
-      const dur = Number(note.dur)
-      const midi = Math.round(Number(note.midi))
-      if (!Number.isFinite(start) || !Number.isFinite(dur) || dur <= 0) {
-        return { ok: false, reason: `${where}的拍位或时值不合法` }
-      }
-      if (!Number.isFinite(midi) || midi < CONTINUATION_LOW_MIDI || midi > CONTINUATION_HIGH_MIDI) {
-        return { ok: false, reason: `${where}音高 MIDI ${Number.isFinite(midi) ? midi : note.midi} 超出续写支持范围 ${CONTINUATION_LOW_MIDI}–${CONTINUATION_HIGH_MIDI}` }
-      }
-      const syllable = typeof note.syllable === 'string' ? note.syllable.trim() : ''
-      if (noteIndex === 0 && syllable === '-') {
-        return { ok: false, reason: `${where}是拖音 "-"，行首不能是拖音` }
-      }
-      if (syllable !== '-' && !SINGLE_HANZI_RE.test(syllable)) {
-        return { ok: false, reason: `${where}音节 ${JSON.stringify(note.syllable ?? '')} 不是单个汉字（续写接口只接受中文歌词前缀）` }
-      }
-      if (baseStart === null) baseStart = start
-      const isLast = noteIndex === slice.length - 1
-      const lyricBase = syllable === '-' ? '*' : syllable
-      prefixNotes.push({
-        pitch: midi,
-        startTick: Math.max(0, Math.round((start - baseStart) * CONTINUATION_PPQ)),
-        durationTicks: Math.max(1, Math.round(dur * CONTINUATION_PPQ)),
-        lyric: isLast ? `${lyricBase}.` : lyricBase,
-      })
-    }
-    if (!slice.some((note) => {
-      const syllable = typeof note?.syllable === 'string' ? note.syllable.trim() : ''
-      return SINGLE_HANZI_RE.test(syllable)
-    })) {
-      return { ok: false, reason: `第 ${lineIndex + 1} 个前缀行没有中文歌词（续写接口只接受中文歌词前缀）` }
-    }
-  }
-  return { ok: true, notes: prefixNotes, ppq: CONTINUATION_PPQ, lineCount: lineSlices.length }
 }
 
 /** @param {object} request @param {object} result */

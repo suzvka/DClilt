@@ -46,6 +46,11 @@ try:  # AstrBot >= 4.30 programmatic agent wakeup
 except ImportError:  # 4.29
     wake_main_agent = None
 
+try:  # Optional on builds that predate exported AgentSessionRef; never disable wakeup with it.
+    from astrbot.api.agents import AgentSessionRef
+except ImportError:
+    AgentSessionRef = None
+
 try:  # AstrBot >= 4.30 background task tracking & stop signal
     from astrbot.core.utils.active_event_registry import active_event_registry
 except ImportError:  # 4.29
@@ -271,6 +276,22 @@ def _session_of(agent):
     event = getattr(agent, 'event', None) if agent is not None else None
     umo = getattr(event, 'unified_msg_origin', None) if event is not None else None
     return str(umo) if umo else None
+
+
+def _wake_session(agent):
+    """Main runtime conversation to wake after a background job.
+
+    A subagent's agent_session is its own native conversation, which the main
+    runtime refuses to open; wake the owning main conversation instead.
+    """
+    session = getattr(agent, 'agent_session', None)
+    if session is None or not getattr(agent, 'is_subagent', False):
+        return session
+    scope = getattr(agent, 'subagent_scope', None)
+    conversation_id = getattr(scope, 'conversation_id', None)
+    if not conversation_id or AgentSessionRef is None:
+        return None
+    return AgentSessionRef(session.runtime, conversation_id)
 
 
 @dataclass
@@ -840,10 +861,15 @@ class SingingPlugin(Star):
         title = data.get('title') or fallback_title or '这首歌'
         if data.get('status') != 'ready':
             err = str(data.get('error') or '未知错误')[:300]
-            return (
-                f'[SVS] 《{title}》合成失败（jobId: {job_id}）：{err}。'
-                '请告知用户失败原因，或调整参数后重试。'
-            )
+            if data.get('retryable') is True:
+                advice = (
+                    '这是服务端/网络类瞬时错误（5xx、超时或 GPU sidecar 未就绪），与谱面参数无关；'
+                    '可直接原参数重试（已成功乐句命中缓存不会重算），不要为规避 5xx 修改旋律。'
+                    '若再次失败再如实告知用户，不要打包票说“谱子肯定没问题”。'
+                )
+            else:
+                advice = '请如实告知用户失败原因；只有报错明确指向谱面、音节或参数时才调整参数重试，不要盲目改旋律。'
+            return f'[SVS] 《{title}》合成失败（jobId: {job_id}）：{err}。{advice}'
         detail = _sung_receipt(data, lines)
         tail = f'，{detail}' if detail else ''
         warning = data.get('warning')
@@ -927,7 +953,7 @@ class SingingPlugin(Star):
         event = getattr(agent, 'event', None)
         umo = getattr(event, 'unified_msg_origin', None) if event is not None else None
         if wake_main_agent is not None and umo:
-            agent_session = getattr(agent, 'agent_session', None)
+            agent_session = _wake_session(agent)
             role = getattr(event, 'role', None) or 'member'
             stop_signal = (
                 active_event_registry.get_background_stop_signal(event)

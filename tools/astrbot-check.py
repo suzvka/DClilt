@@ -121,6 +121,7 @@ def load(folder, legacy=False, wakeups=None, data_dir=None):
     modules['pydantic.dataclasses'].dataclass = dataclass
     if not legacy:
         modules['astrbot.api.agents'].AstrAgentContext = SimpleNamespace
+        modules['astrbot.api.agents'].AgentSessionRef = lambda runtime, session_id: SimpleNamespace(runtime=runtime, session_id=session_id)
         modules['astrbot.api.agents'].ContextWrapper = Tool
         modules['astrbot.api.agents'].TextPart = TextPart
         modules['astrbot.api.web'].request = WebRequest()
@@ -385,6 +386,8 @@ async def check(folder, port):
     assert len(wakeups) == 1
     assert '合成失败' in wakeups[0][1]['user_prompt'] and 'timed out' in wakeups[0][1]['user_prompt'], wakeups[0][1]
     await fails(svs_cli.call(ctx, command=f'audio {timed_id}'), '合成失败')
+    retry_prompt = bot._settled_prompt({'status': 'failed', 'error': 'HTTP 502 GPU sidecar', 'retryable': True}, 'j_retry_1', '雪山', None)
+    assert '原参数重试' in retry_prompt and '不要为规避 5xx' in retry_prompt, retry_prompt
     assert not bot.active
     await bot.terminate()
 
@@ -438,10 +441,10 @@ async def check(folder, port):
         raw_melody = await melody_tool.call(
             ctx, title='桥接旋律段', lines=['晚风轻轻吹', '月亮慢慢睡'],
             intent={'section': 'verse', 'mood': 'positive', 'tempo': 92, 'key': 'C'}, seed=11)
-        melody_receipt = json.loads(raw_melody)
-        assert melody_receipt['target'] == 'canvas' and melody_receipt['writtenRange'] == 'p1..p2', melody_receipt
-        assert melody_receipt['lineCount'] == 2 and melody_receipt['noteCount'] == 7, melody_receipt
-        assert melody_receipt['fragmentId'].startswith('fr_'), melody_receipt
+        # svs_melody canvas now returns its written-line view directly (no extra canvas_read turn needed).
+        assert isinstance(raw_melody, str) and '画布《桥接旋律段》' in raw_melody, raw_melody
+        assert '词: 晚 - 风 轻' in raw_melody and '行拍区间' in raw_melody, raw_melody
+        assert '片段 fr_' in raw_melody and 'seed ' in raw_melody, raw_melody
         # canvas_read reads the same session's draft (not the anonymous empty session).
         read_view = await write_tools['canvas_read'].call(ctx)
         assert '画布当前为空' not in read_view and '词: 晚 - 风 轻' in read_view, read_view

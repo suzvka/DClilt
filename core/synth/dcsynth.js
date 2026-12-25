@@ -223,30 +223,6 @@ export function createDcsynthSynth(readConfig) {
       return postMelodyRequest(readConfig, '/v1/melody/generate', payload, signal, '旋律生成')
     },
     /**
-     * Continue a melody from complete Chinese prefix lines
-     * (`POST /v1/melody/continue`, same bearer token as singing).
-     *
-     * The continuation intent schema has no `section` field (it is a strict
-     * object), so a requested section becomes a `sections` span covering only
-     * the newly generated lines — the prefix lines keep their own attributes.
-     *
-     * @param {{ lines: string[], intent?: object, seed?: number, melody?: string, prefixNotes: object[], prefixPpq?: number, prefixLineCount: number }} request
-     * @param {AbortSignal} [signal]
-     * @returns {Promise<object>} `result.melody` (`score` with prefix + continuation, `seed`, `meta`, `warnings`).
-     */
-    async generateMelodyContinue(request, signal) {
-      const intent = mapContinueIntent(request)
-      const payload = {
-        version: 1,
-        lyrics: { lines: request.lines },
-        ...(intent === undefined ? {} : { intent }),
-        ...(request.seed === undefined ? {} : { seed: request.seed }),
-        ...(request.melody === undefined ? {} : { melody: request.melody }),
-        prefix: { notes: request.prefixNotes, ppq: request.prefixPpq ?? 1000 },
-      }
-      return postMelodyRequest(readConfig, '/v1/melody/continue', payload, signal, '旋律续写')
-    },
-    /**
      * Report the account's quota and usage (`GET /v1/usage`, same bearer token).
      *
      * The service answers the payload the web console shows: the active plan's
@@ -389,23 +365,6 @@ async function postMelodyRequest(readConfig, endpointPath, payload, signal, erro
     throw new Error('DCsynth 响应缺少有效的 result.melody.score 旋律谱面。')
   }
   return melody
-}
-
-/**
- * `/v1/melody/continue` takes `melodyIntentSchema` (6 fields, no `section`).
- * Turn a requested `section` into a `sections` span over the new lines only.
- */
-function mapContinueIntent(request) {
-  if (request.intent === undefined) return undefined
-  const intent = { ...request.intent }
-  const section = intent.section
-  delete intent.section
-  if (typeof section === 'string' && section !== '') {
-    const from = Number(request.prefixLineCount) || 0
-    const count = Array.isArray(request.lines) ? request.lines.length : 0
-    intent.sections = [{ lineFrom: from, lineTo: from + count - 1, type: section }]
-  }
-  return intent
 }
 
 /** Read one JSON result or NDJSON events, retaining only the terminal result. */

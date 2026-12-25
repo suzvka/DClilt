@@ -711,20 +711,60 @@ function canonicalSourceFromParsed(parsed) {
   return `${header} | 音: ${tokens.join(' ')} | 词: ${parsed.syllables.join(' ')}`
 }
 
+/**
+ * Map unchanged non-melisma lyric tokens to old positions via LCS, so deleting
+ * or inserting a `'-'` continuation note does not shift every later syllable's
+ * cached pinyin off its character. Matching stays inside the same old line:
+ * never borrow pronunciations across lines (polyphonic characters are
+ * context-dependent and this layer never guesses G2P).
+ */
+function lcsPinyinSources(syllables, hint) {
+  const newSlots = []
+  const oldSlots = []
+  syllables.forEach((token, index) => { if (token !== '-') newSlots.push(index) })
+  hint.forEach((note, index) => { if ((note?.syllable ?? '') !== '-') oldSlots.push(index) })
+  const n = newSlots.length
+  const m = oldSlots.length
+  const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1))
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = syllables[newSlots[i]] === hint[oldSlots[j]].syllable
+        ? dp[i + 1][j + 1] + 1
+        : Math.max(dp[i + 1][j], dp[i][j + 1])
+    }
+  }
+  const matched = new Map()
+  let i = 0
+  let j = 0
+  while (i < n && j < m) {
+    if (syllables[newSlots[i]] === hint[oldSlots[j]].syllable) {
+      matched.set(newSlots[i], hint[oldSlots[j]])
+      i += 1
+      j += 1
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) i += 1
+    else j += 1
+  }
+  return matched
+}
+
 /** Build canvas notes for one parsed line, reusing pinyin/language hints from an old line. */
 function notesFromParsedLine(parsed, hintNotes, groupPrefix) {
   const hint = Array.isArray(hintNotes) ? hintNotes : []
   const hintLanguage = hint.map((note) => normalizeLanguage(note?.language)).find(Boolean) ?? ''
+  const pinyinSources = lcsPinyinSources(parsed.syllables, hint)
   const notes = []
   let groupSerial = 0
   parsed.bareNotes.forEach((bare, index) => {
     const syllable = parsed.syllables[index]
     const old = hint[index]
     const language = normalizeLanguage(old?.language)
-    const sameLanguage = language === '' || language === hintLanguage
-    const pinyin = old !== undefined && old.syllable === syllable && sameLanguage && typeof old.pinyin === 'string'
-      ? old.pinyin
+    const source = pinyinSources.get(index)
+    const sourceLanguage = normalizeLanguage(source?.language)
+    const cached = source !== undefined && typeof source.pinyin === 'string' && source.pinyin.trim() !== ''
+      && (sourceLanguage === '' || sourceLanguage === hintLanguage || hintLanguage === '')
+      ? source.pinyin
       : ''
+    const pinyin = syllable === '-' ? '-' : cached
     let groupId
     if (syllable === '-' && index > 0) {
       groupId = notes[index - 1].groupId
@@ -1107,7 +1147,12 @@ export function renderCanvasView(state, { range, maxLines, onlyLines } = {}) {
       ? `（另有 ${omitted} 个改动行未显示；用 canvas_read 传 range 分段查看）`
       : `（其余 ${omitted} 行省略；用 range "p${lastShown + 1}..p${sel.to}" 分段查看）`)
   }
+  const beatsPerBar = beatsPerBarOf(state)
   tail.push(globalBreathe)
+  tail.push(barlineSummary(state, lines, beatsPerBar))
+  tail.push(...lineBeatSummaries(state, lines, selectedLineNumbers, beatsPerBar))
+  tail.push(...lineNoteOnsets(state, lines, selectedLineNumbers))
+  tail.push(groupRangeSummary(state, lines))
   const melodyHint = identicalMelodyHint(state, lines)
   if (melodyHint !== '') tail.push(melodyHint)
   return {
@@ -1119,6 +1164,115 @@ export function renderCanvasView(state, { range, maxLines, onlyLines } = {}) {
     shownTo: selectedLineNumbers[selectedLineNumbers.length - 1],
     breathe,
   }
+}
+
+/** Compact 1-based line numbers like "p1–p4,p9". */
+function formatLineNumberRanges(nums) {
+  const parts = []
+  let start = nums[0]
+  let prev = nums[0]
+  for (let i = 1; i <= nums.length; i++) {
+    const n = nums[i]
+    if (n === prev + 1) { prev = n; continue }
+    parts.push(start === prev ? `p${start}` : `p${start}–p${prev}`)
+    start = n
+    prev = n
+  }
+  return parts.join(',')
+}
+
+function beatsPerBarOf(state) {
+  const beats = Number(state?.meter?.[0])
+  return Number.isFinite(beats) && beats > 0 ? beats : 4
+}
+
+/**
+ * Explicit bar-line grid (in beats) outside the copyable source rows, so the
+ * model can check whether line starts / accents land on barlines without
+ * summing durations in its head.
+ */
+function barlineSummary(state, lines, beatsPerBar) {
+  if (lines.length === 0) return ''
+  const meter = Array.isArray(state.meter) && state.meter.length === 2 ? state.meter : [4, 4]
+  const lastEnd = round3(runEndBeats(state.notes))
+  const barCount = Math.max(1, Math.ceil(lastEnd / beatsPerBar - 1e-9))
+  const marks = []
+  for (let i = 0; i <= barCount; i++) marks.push(round3(i * beatsPerBar))
+  return `小节分界(${meter[0]}/${meter[1]}，每${beatsPerBar}拍一条): ${marks.join(', ')}`
+}
+
+/**
+ * Derived timing footer kept outside the copyable source rows: exact end beat,
+ * silence before the next phrase and whether the line starts on a barline,
+ * so the model never has to sum decimals (and mis-sum them) to check bar
+ * alignment and breath room.
+ */
+function lineBeatSummaries(state, lines, lineNumbers, beatsPerBar) {
+  if (lineNumbers.length === 0) return []
+  const items = lineNumbers.map((lineNo) => {
+    const line = lines[lineNo - 1]
+    const start = round3(state.notes[line.first].start)
+    const end = round3(runEndBeats(state.notes.slice(line.first, line.last + 1)))
+    const nextStart = lineNo < lines.length ? round3(state.notes[lines[lineNo].first].start) : null
+    const gap = nextStart === null ? '末' : round3(Math.max(0, nextStart - end))
+    const offset = round3(start - Math.round(start / beatsPerBar) * beatsPerBar)
+    const align = Math.abs(offset) < 1e-6 ? '小节线' : `偏离小节线${offset > 0 ? '+' : ''}${offset}拍`
+    return `p${lineNo} ${start}–${end}/${gap}(${align})`
+  })
+  const linesOut = []
+  for (let i = 0; i < items.length; i += 6) {
+    linesOut.push(`${i === 0 ? '行拍区间(起拍–末音尾/后静音拍，末=无下一行): ' : '  '}${items.slice(i, i + 6).join('  ')}`)
+  }
+  return linesOut
+}
+
+/**
+ * Per-note absolute onset beats for the shown lines (rests omitted) so accents
+ * and barline crossings can be checked against 小节分界 without mental math.
+ */
+function lineNoteOnsets(state, lines, lineNumbers) {
+  if (lineNumbers.length === 0) return []
+  const items = lineNumbers.map((lineNo) => {
+    const line = lines[lineNo - 1]
+    const onsets = []
+    for (let i = line.first; i <= line.last; i++) onsets.push(round3(state.notes[i].start))
+    return `p${lineNo}: ${onsets.join(' ')}`
+  })
+  const rows = []
+  for (let i = 0; i < items.length; i += 4) {
+    rows.push(`${i === 0 ? '音起始拍(逐音绝对拍，对照小节分界): ' : '  '}${items.slice(i, i + 4).join('  ')}`)
+  }
+  return rows
+}
+
+/** Per-tag pitch span across the whole canvas (labels compressed to line ranges). */
+function groupRangeSummary(state, lines) {
+  if (lines.length === 0) return ''
+  let totalLow = Infinity
+  let totalHigh = -Infinity
+  for (const note of state.notes) {
+    totalLow = Math.min(totalLow, note.midi)
+    totalHigh = Math.max(totalHigh, note.midi)
+  }
+  const groups = new Map()
+  lines.forEach((line, index) => {
+    const tag = String(state.tags[index] ?? '').trim() || '未分段'
+    if (!groups.has(tag)) groups.set(tag, { nums: [], notes: [] })
+    const group = groups.get(tag)
+    group.nums.push(index + 1)
+    for (let i = line.first; i <= line.last; i++) group.notes.push(state.notes[i])
+  })
+  const parts = []
+  for (const [tag, group] of groups.entries()) {
+    let low = Infinity
+    let high = -Infinity
+    for (const note of group.notes) {
+      low = Math.min(low, note.midi)
+      high = Math.max(high, note.midi)
+    }
+    parts.push(`${tag}[${formatLineNumberRanges(group.nums)}] ${pitchName(low)}–${pitchName(high)}(${low}–${high})`)
+  }
+  return `音域分布(按标签统计全画布): 总 ${pitchName(totalLow)}–${pitchName(totalHigh)}(${totalLow}–${totalHigh}) · ${parts.join(' · ')}`
 }
 
 /**
