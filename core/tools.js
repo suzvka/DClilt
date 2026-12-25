@@ -116,15 +116,7 @@ function cliTool({ service, jobs, mediaUrl }) {
 function singTool({ service, jobs, mediaUrl, phrases }) {
   return {
     name: 'svs_sing',
-    description: `异步提交演唱任务。通常返回 pending + jobId，命中缓存时直接返回 ready；合成完成或失败时宿主会主动唤醒通知，请勿轮询。
-四种来源严格四选一（不可同时传）：
-1) 曲库：传 songId（+可选 variantId、range）。默认无需 lines、无需先看谱：使用已确认并沉淀的演唱音节直接唱；若报错提示某行缺音节，按提示为该行传一次 lines（显式音节，校验通过并唱成功后自动保存，之后同曲零参数可直接点唱）。
-2) 当前会话画布：传 canvas: true（+可选 range）。默认复用画布已缓存的已确认音节；改过词/音的无缓存行按报错传一次 lines；只改某行读音可用 canvas_edit 的 syllables 参数。
-3) 直接音符开唱：传 notes + syllables（+可选 bpm、meter、language）。notes 如 "C4:1 D4:0.5 R:0.5 E4:1"，可换行分句；syllables 空格分隔，严格每个非 R 音符一个 token（含拖音 "-"，SP 休止，AP 气口）。纯内存临时谱，不读写画布。
-4) 旋律片段：传 fragmentId（来自 svs_melody 的 target:"fragment"），lines 行号按片段内 1-based 行号。
-lines 格式：[{ line, syllables, language? }]；syllables 按该行有效语言书写：zh 写无声调拼音（汉字被拒，多音字由调用方显式判断），en 写英文音节（多音节词按音符拆成音节 token）；拖音续音符 "-" 可只写该行发声位（系统按「词」原位补 "-"），也可写满每音一个（含 "-"）；SP 休止、AP 气口。系统绝不自动 G2P 猜读音。
-breatheAfter 可选（音符号，1-based；省略=不额外插换气，句间静音由编译器自动留白）。
-音频通过 svs 的 "audio <jobId>"（可选 --mode voice|file）获取或发送。`,
+    description: `调用此工具前请确保你已加载过作曲 skill。异步提交演唱任务。`,
     parameters: {
       type: 'object', additionalProperties: false, required: [],
       properties: {
@@ -655,7 +647,7 @@ function requestFingerprint(request) {
 function melodyTool({ service }) {
   return {
     name: 'svs_melody',
-    description: `按照参数生成一段旋律（DCsynth 中文歌词旋律服务）。请确保你已加载过作曲 skill。
+    description: `调用此工具前请确保你已加载过作曲 skill。按照参数生成一段旋律。
 【输入】
 - lines：中文歌词数组，一行一句（1–64 行）；中文按字对齐发声位。
 - syllableCounts：无歌词/只想定节奏时，每行音节槽数数组（1–64 项，每项 1–127），系统用占位字「啦」重复生成对应长度的行驱动 API（返回 lyricProxy: true）。
@@ -921,7 +913,7 @@ function melodyTool({ service }) {
 function canvasTool({ service }) {
   return {
     name: 'svs_canvas',
-    description: `当前会话画布草稿的生命周期管理（查看草稿用 canvas_read，改音/时值/词/读音/移调用 canvas_edit）。
+    description: `调用此工具前请确保你已加载过作曲 skill。当前会话画布草稿的生命周期管理。
 【action 取值】
 - load：把曲库已有曲目替换画布当前内容，可 undo。可选 range：只载入库曲的部分行、title。
 - apply：把当前会话的旋律片段（来自 svs_melody 的 fragmentId）按片段原文写入画布（省略 range=追加，传 range 如 "p2..p4"=替换这些行），可 undo。可选 range、title。
@@ -1082,12 +1074,7 @@ function canvasTool({ service }) {
 function canvasReadTool() {
   return {
     name: 'canvas_read',
-    description: `查看当前会话画布草稿的源文本（只读，可传 range 看局部）。每行一句旋律，形如 "3→ @10 [主歌] | 音: C4:0.5 D4:0.5 R:0.25 E4:1 | 词: 站 台 - 风"：
-- @起拍 = 该行第一个音的起始拍；R:拍数 = 音之间的休止（不占词位）；「词」每个 token 与「音」去掉 R 后的音符一一对应，拖音位写 "-"。
-- 末尾「小节分界」给出按拍号推导的全部小节线拍位，「行拍区间」给出每行起拍–末音尾拍、后静音拍及行首是否在小节线上（偏离时标 ±拍数），「音起始拍」给出逐音绝对起始拍，「音域分布」给出各标签实际音高范围：核对重音对齐小节线、小节网格、气口与主副歌音域直接看它，不用自己累加时值。
-- 行首 "3→ " 只是行号，复制做 canvas_edit 的 old_string 时可带可不带。
-- 改音高/时值/休止/词、移调、平移用 canvas_edit；生成新段用 svs_melody。
-- 试唱 svs_sing({ canvas: true }) 默认用画布已缓存的已确认音节与非汉字原词，无需先读本工具；只想改某行读音可用 canvas_edit 的 syllables。`,
+    description: `调用此工具前请确保你已加载过作曲 skill。查看当前会话画布草稿。`,
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -1148,7 +1135,7 @@ function canvasEditTool() {
   }
   return {
     name: 'canvas_edit',
-    description: `编辑当前会话画布草稿（未入库），四种改法（改完回显变更行的源文本，最多 64 行，并附小节分界、行拍区间、音起始拍与音域）：
+    description: `编辑当前会话画布草稿，四种改法（改完回显变更行的源文本，最多 64 行，并附小节分界、行拍区间、音起始拍与音域）：
 1) 字符串替换（首选）：传 old_string + new_string，或用 edits: [{old_string, new_string, replace_all?}] 一次批量多处。old_string 默认须在源文本中唯一：重复的旋律片段请多带相邻音符/词上下文；要一次改所有相同片段传 replace_all: true。改一行内的音高/时值/R 不影响其它行的 @起拍；可跨行替换整行来增删/移动乐句（删行让 new_string 为空）；改完各行间不得重叠（第 i 行末音结束拍 ≤ 第 i+1 行 @起拍），否则报错且整批不写入。改词时「词」token 数须等于该行非 R 音符数；同一行内未改的词（含删除/插入拖音 "-" 后位置移动的未改字）自动保留拼音缓存，新增词需试唱时补 lines 拼音或用 syllables 写入。
 2) 区间数值变换（不传 old_string/edits 时）：range（如 "5..8"、"p5..p8"，省略=全曲）+ transpose（±24 半音整数）和/或 shift（±64 拍）——只动 range 内行，不顺移其它行、不重新切句。
 3) 只改某行读音（syllables）：syllables: [{line, syllables, language?}]，按行给已确认的演唱音节（zh 无声调拼音、en 英文音节），不看谱也能改发音；不改原词、不改音符位置；与字符串/数值改法互斥，可与 bpm/title 同用。
