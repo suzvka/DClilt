@@ -32,12 +32,17 @@ panel.transport = {
   getConfig: async () => config,
   saveConfig: async (patch) => config,
   listVoicebanks: async () => ({ voicebanks }),
+  providerUsage: async (providerId) => usage,
+  mediaUsage: async () => ({ count, bytes }),
+  clearMediaCache: async () => ({ removed, freedBytes }),
 }
 ```
 
 Every method may reject with an `Error`; its `message` is shown to the user.
 `exportSong(id)` resolves to the song's Standard MIDI File bytes (a
 `Uint8Array`); when a transport omits it the library hides the 导出 MIDI action.
+Omitting `providerUsage` hides the quota meter; omitting `mediaUsage` or
+`clearMediaCache` hides the cache usage summary or the 清理缓存 button.
 Tokens never round-trip: `getConfig`/`saveConfig` return
 `dcsynthTokenConfigured`, not the credential.
 

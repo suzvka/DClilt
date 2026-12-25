@@ -1,7 +1,7 @@
 /**
  * The three contracts this plugin is built around.
  *
- * dclilt itself is deliberately small: a store, four model-facing tools and
+ * dclilt itself is deliberately small: a store, six model-facing tools and
  * (in the dsh adapter) a panel. Everything that touches an external format or
  * service sits behind one of three seams, and each seam is a single object with
  * a name, a capability description, and one behavioural method:

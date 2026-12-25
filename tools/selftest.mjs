@@ -1462,6 +1462,14 @@ try {
     assert.equal(sampleRate, 8000)
     assert.deepEqual([...samples].map((value) => Math.round(value * 100) / 100), [-1, -0.5, 0, 0.5, 1])
     assert.throws(() => decodeWav(new Uint8Array(44)), /not a RIFF\/WAVE file/)
+    const source = encodeWav([0.25], 8000)
+    const reordered = new Uint8Array(source.length)
+    reordered.set(source.slice(0, 12), 0)
+    reordered.set(source.slice(36), 12)
+    reordered.set(source.slice(12, 36), 12 + (source.length - 36))
+    const shuffled = decodeWav(reordered)
+    assert.equal(shuffled.sampleRate, 8000)
+    assert.equal(Math.round(shuffled.samples[0] * 100) / 100, 0.25, 'data may precede fmt')
   })
 
   console.log('\nlibrary')
@@ -2108,12 +2116,16 @@ try {
     assert.equal(value.breaths, 1)
     assert.equal(value.seconds, 7.6)
   })
-  await check('svs_sing takes a title and infers the range from its lines', async () => {
+  await check('svs_sing only narrows the range when range is explicit', async () => {
     const named = library.copySong(song.id, { title: '标题测试曲' })
     try {
-      // No range: the one named line says which part of the song is wanted,
-      // instead of being refused for not covering every line of it.
-      const value = await singAndCollect({ songId: '标题测试曲', lines: [{ line: 2, syllables: syllablesOf(4) }], language: 'zh' })
+      // No range: naming one line must not shrink the song to that line, so the
+      // other line is still reported as missing its confirmed syllables.
+      await assert.rejects(
+        () => byName.svs_sing.execute({ songId: '标题测试曲', lines: [{ line: 2, syllables: syllablesOf(4) }], language: 'zh' }, { signal: new AbortController().signal }),
+        /缺少已确认的演唱音节.*第 1 行/,
+      )
+      const value = await singAndCollect({ songId: '标题测试曲', range: 'p2', lines: [{ line: 2, syllables: syllablesOf(4) }], language: 'zh' })
       assert.equal(value.status, 'ready')
       assert.equal(value.notes, 4)
       assert.equal(value.title, '标题测试曲')
@@ -2509,6 +2521,8 @@ try {
       })
       library.addVariant(savedSongId, { id: 'v_keep_p1', name: 'keep', ops: [{ kind: 'transpose', range: 'p1', semitones: 1 }] })
       library.addVariant(savedSongId, { id: 'v_need_p4', name: 'need-p4', ops: [{ kind: 'transpose', range: 'p4', semitones: 1 }] })
+      await run(`annotations add ${savedSongId} --line 1 --kind sing "覆盖保留标注"`)
+      await run(`annotations add ${savedSongId} --line 4 --kind general "后段标注"`)
       const beforeLoad = library.getSong(savedSongId)
       const loaded = await byName.svs_canvas.execute({ action: 'load', songId: savedSongId, range: 'p1' }, s2)
       assert.equal(loaded.range, 'p1..p1', 'partial load reports original line numbers')
@@ -2527,6 +2541,11 @@ try {
       assert.equal(library.readLibrary().songs.length, countBeforeOverwrite, 'overwrite must not add a new song')
       assert.equal(library.getSong(savedSongId).notes[0].midi, beforeLoad.notes[0].midi + 2, 'overwrite updates original song pitches')
       assert.equal(library.getSong(savedSongId).intro, '', 'overwrite keeps an intentionally empty intro')
+      assert.deepEqual(
+        library.getSong(savedSongId).annotations.map((annotation) => `${annotation.line}:${annotation.text}`),
+        ['1:覆盖保留标注'],
+        'overwrite keeps annotations whose line anchor stayed and drops the rest',
+      )
       assert.equal(library.getSong(savedSongId).manual.tempo, true, 'overwrite keeps manual flags')
       assert.equal(library.getSong(savedSongId).manual.lines, true)
       assert.deepEqual(library.getSong(savedSongId).variants.map((v) => v.id), ['v_keep_p1', 'v_need_p4'])
@@ -2544,6 +2563,50 @@ try {
       globalThis.fetch = originalFetch
       library.writeConfig({ providers: prev.providers, synthProvider: prev.synthProvider })
       if (savedSongId) library.removeSong(savedSongId)
+    }
+  })
+  await check('canvas partial load remaps source-song annotations by their original notes', async () => {
+    const canvasMod = await import('../core/canvas.js')
+    const sessionId = 'canvas-partial-annotation'
+    const sPart = { signal: new AbortController().signal, agent: { id: sessionId } }
+    const copy = library.copySong(song.id, { title: 'Partial Annotation Source' })
+    try {
+      // Shared fixture has 12 notes: cut it into 4 lines of 3 notes each (1-based note numbers).
+      await run(`song breaks ${copy.id} 4,7,10`)
+      await run(`annotations add ${copy.id} --line 1 --kind sing "第一行"`)
+      await run(`annotations add ${copy.id} --line 2 --kind sing "第二行"`)
+      await run(`annotations add ${copy.id} --line 3 --kind sing "第三行"`)
+      await run(`annotations add ${copy.id} --line 4 --kind sing "第四行"`)
+      assert.equal(library.getSong(copy.id).lines.length, 4)
+      const loaded = await byName.svs_canvas.execute({ action: 'load', songId: copy.id, range: 'p2..p3' }, sPart)
+      assert.equal(loaded.range, 'p2..p3')
+      assert.equal(loaded.lines, 2)
+      assert.equal(canvasMod.readCanvas(sessionId).sourceNoteOffset, 3, 'partial load records the slice start note in the source song')
+      // Loading over that canvas snapshots the offset; undo restores it.
+      await byName.svs_canvas.execute({ action: 'load', songId: copy.id, range: 'p1' }, sPart)
+      assert.equal(canvasMod.readCanvas(sessionId).sourceNoteOffset, 0)
+      await byName.svs_canvas.execute({ action: 'undo' }, sPart)
+      const restored = canvasMod.readCanvas(sessionId)
+      assert.equal(restored.sourceNoteOffset, 3, 'undo restores the partial-load offset')
+      assert.equal(restored.notes.length, 6)
+      const overwritten = await byName.svs_canvas.execute({ action: 'save', songId: copy.id }, sPart)
+      assert.equal(overwritten.savedSongId, copy.id)
+      assert.deepEqual(
+        library.getSong(copy.id).annotations.map((annotation) => `${annotation.line}:${annotation.text}`),
+        ['1:第二行', '2:第三行'],
+        'loaded lines keep their annotations; unloaded lines have no anchor and are dropped',
+      )
+      assert.equal(canvasMod.readCanvas(sessionId).sourceNoteOffset, 0, 'save folds the loaded slice into the record and drops the offset')
+      // A later plain save tracks the same annotations on the record's own note numbering.
+      await byName.canvas_edit.execute({ range: 'p1', transpose: 1 }, sPart)
+      await byName.svs_canvas.execute({ action: 'save' }, sPart)
+      assert.deepEqual(
+        library.getSong(copy.id).annotations.map((annotation) => `${annotation.line}:${annotation.text}`),
+        ['1:第二行', '2:第三行'],
+        'annotations survive a follow-up save after the partial overwrite',
+      )
+    } finally {
+      library.removeSong(copy.id)
     }
   })
   await check('multi-range canvas edit echoes every touched line; stale drafts are guarded', async () => {
@@ -3487,10 +3550,14 @@ try {
       const second = library.putMedia(new Uint8Array(600).fill(2), 'wav')
       assert.equal(existsSync(first.file), false, 'the older file is pruned past the cap')
       assert.equal(existsSync(second.file), true, 'the file just stored is kept')
-      assert.deepEqual(library.mediaUsage(), { count: 1, bytes: 600 })
+      const hidden = join(library.svsHome(), 'media', '.upload-tmp')
+      writeFileSync(hidden, 'x')
+      assert.deepEqual(library.mediaUsage(), { count: 1, bytes: 600 }, 'hidden entries are not counted')
       const cleared = library.clearMedia()
-      assert.deepEqual(cleared, { removed: 1, freedBytes: 600 })
+      assert.deepEqual(cleared, { removed: 1, freedBytes: 600 }, 'hidden entries are not cleared')
+      assert.equal(existsSync(hidden), true)
       assert.deepEqual(library.mediaUsage(), { count: 0, bytes: 0 })
+      rmSync(hidden, { force: true })
     } finally {
       library.writeConfig({ mediaCacheLimitMB: previous })
       library.clearMedia()
@@ -4116,6 +4183,25 @@ try {
     const edit = runTool('canvas_edit', { old_string: 'x', new_string: 'y' })
     assert.notEqual(edit.status, 0)
     assert.match(edit.stderr + edit.stdout, /Read-only library/)
+    const show = spawnSync(
+      process.execPath,
+      [join(root, 'bin', 'svs.mjs'), '--data-dir', library.svsHome(), 'tool', 'svs', '--read-only', '--args', JSON.stringify({ command: `song show ${song.id}` })],
+      { encoding: 'utf8' },
+    )
+    assert.equal(show.status, 0, show.stderr || show.stdout)
+    assert.match(show.stdout, new RegExp(song.id))
+  })
+  await check('bin/svs.mjs config get reads one public key', () => {
+    const cliDir = join(tempHome, 'config-get-cli')
+    const runConfig = (...args) => spawnSync(process.execPath, [join(root, 'bin', 'svs.mjs'), '--data-dir', cliDir, 'config', ...args], { encoding: 'utf8' })
+    const all = JSON.parse(runConfig('get').stdout)
+    assert.equal(typeof all.synthProvider, 'string')
+    assert.equal(JSON.parse(runConfig('get', 'synthProvider').stdout), all.synthProvider)
+    assert.equal(JSON.parse(runConfig('get', 'dcsynthTokenConfigured').stdout), all.dcsynthTokenConfigured,
+      'public derived fields are readable one by one')
+    const secret = runConfig('get', 'dcsynthToken')
+    assert.notEqual(secret.status, 0, 'tokens are never readable through config get')
+    assert.match(secret.stderr + secret.stdout, /not public/)
   })
 
   console.log('\nrefactor: singing sources, melody continuation, fragments and schemas')
@@ -4174,6 +4260,25 @@ try {
     for (const value of Object.values(node)) collectSchemaNodes(value, visit)
   }
 
+  await check('reading an expired fragment deletes its file', () => {
+    const sessionId = 'refactor-fragment-expiry'
+    const frag = fragmentsRefactor.writeFragment({
+      session: sessionId,
+      title: '过期片段',
+      bpm: 90,
+      language: 'zh',
+      notes: [makeBeatNote(60, 0, '晚')],
+      breaks: [],
+      tags: ['主歌'],
+    })
+    const path = fragmentsRefactor.fragmentPath(frag.id)
+    const stored = JSON.parse(readFileSync(path, 'utf8'))
+    stored.updatedAt = new Date(Date.now() - fragmentsRefactor.FRAGMENT_TTL_MS - 1000).toISOString()
+    writeFileSync(path, JSON.stringify(stored))
+    assert.throws(() => fragmentsRefactor.readFragment(frag.id, sessionId), /已过期/)
+    assert.equal(existsSync(path), false, 'expired fragment is removed on read')
+  })
+
   await check('library singing: sidecar syllable cache, variant isolation, invalidation and read-only', async () => {
     useCapture()
     const composed = JSON.parse(await run('compose --json', JSON.stringify({
@@ -4201,6 +4306,7 @@ try {
     synthRequests.length = 0
     const first = await singAndCollect({
       songId: id,
+      range: 'p1..p2',
       language: 'zh',
       lines: [
         { line: 1, syllables: 'wan feng qing' },
@@ -4261,6 +4367,7 @@ try {
     const variantP1 = await singAndCollect({
       songId: id,
       variantId: 'v1',
+      range: 'p1',
       language: 'zh',
       lines: [{ line: 1, syllables: 'la la la' }],
     })
@@ -4287,7 +4394,7 @@ try {
     )
     const updatedLine = await singAndCollect({ songId: id, language: 'zh', lines: [{ line: 1, syllables: 'xin ge ci' }] })
     assert.equal(updatedLine.status, 'ready')
-    assert.equal(updatedLine.notes, 3)
+    assert.equal(updatedLine.notes, 5, 'no range: the whole song renders with line 2 reused from cache')
     const afterLyricsUpdate = await singAndCollect({ songId: id, language: 'zh' })
     assert.equal(afterLyricsUpdate.status, 'ready')
     assert.equal(afterLyricsUpdate.notes, 5)
@@ -4304,7 +4411,7 @@ try {
     )
     const updatedLine2 = await singAndCollect({ songId: id, language: 'zh', lines: [{ line: 2, syllables: 'yue liang' }] })
     assert.equal(updatedLine2.status, 'ready')
-    assert.equal(updatedLine2.notes, 2)
+    assert.equal(updatedLine2.notes, 5, 'no range: the whole song renders with line 1 reused from cache')
     const afterNoteUpdate = await singAndCollect({ songId: id, language: 'zh' })
     assert.equal(afterNoteUpdate.status, 'ready')
     assert.equal(afterNoteUpdate.notes, 5)
@@ -4365,6 +4472,7 @@ try {
     synthRequests.length = 0
     const mixedSing = await singAndCollect({
       songId: mixedId,
+      range: 'p1..p2',
       language: 'zh',
       lines: [
         { line: 1, syllables: 'wan feng' },
@@ -4577,6 +4685,7 @@ try {
     synthRequests.length = 0
     const firstLangSing = await singAndCollect({
       songId: langId,
+      range: 'p1..p2',
       lines: [
         { line: 1, syllables: 'wan feng' },
         { line: 2, syllables: 'mwun leung', language: 'en' },
@@ -4610,6 +4719,7 @@ try {
     synthRequests.length = 0
     const canvasLineSing = await singAndCollect({
       canvas: true,
+      range: 'p2',
       language: 'zh',
       lines: [{ line: 2, syllables: 'mwun leung', language: 'en' }],
     }, langCanvas)
@@ -4656,6 +4766,7 @@ try {
     synthRequests.length = 0
     const fragLangSing = await singAndCollect({
       fragmentId: storedLangFragment.id,
+      range: 'p2',
       lines: [{ line: 2, syllables: 'mwun leung', language: 'en' }],
     }, fragLangSession)
     assert.equal(fragLangSing.status, 'ready')
@@ -4971,6 +5082,7 @@ try {
       synthRequests.length = 0
       const firstFragmentSing = await singAndCollect({
         fragmentId: fragment.fragmentId,
+        range: 'p1..p2',
         language: 'zh',
         lines: [
           { line: 1, syllables: 'yun kai feng' },

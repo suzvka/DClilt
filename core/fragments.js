@@ -170,6 +170,7 @@ export function readFragment(id, session) {
   }
   const updated = Date.parse(frag.updatedAt ?? frag.createdAt ?? '')
   if (Number.isFinite(updated) && Date.now() - updated > FRAGMENT_TTL_MS) {
+    rmSync(path, { force: true })
     throw new Error(`旋律片段 ${fragId} 已过期（超过 ${Math.round(FRAGMENT_TTL_MS / 3_600_000)} 小时未使用）；请重新生成`)
   }
   const breaks = normalizeBreaks(frag.breaks, frag.notes.length)

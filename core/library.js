@@ -428,6 +428,7 @@ export function clearMedia() {
   let removed = 0
   let freedBytes = 0
   for (const name of readdirSync(dir)) {
+    if (name.startsWith('.')) continue
     const path = join(dir, name)
     const stat = statSync(path, { throwIfNoEntry: false })
     if (stat?.isFile() !== true) continue

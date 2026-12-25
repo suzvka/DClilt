@@ -28,6 +28,7 @@ import { MAX_RENDERED_REST_SECONDS, breathSlots } from './compile.js'
 import { DOC_TICKS_PER_BEAT, hydrateSong, scoreDurationSeconds } from './document.js'
 import { normalizeLanguage, HANZI, isZhLanguage } from './languages.js'
 import { pitchName } from './midi.js'
+import { remapAnnotations } from './annotations.js'
 
 export const DEFAULT_SESSION = 'default'
 const MAX_SESSION_LEN = 200
@@ -100,6 +101,7 @@ export function createCanvas({ session, title = '未命名画布', bpm = 90, lan
     tags: [],
     snapshots: [],
     savedSongId: null,
+    sourceNoteOffset: 0,
     updatedAt: new Date().toISOString(),
   }
 }
@@ -116,6 +118,7 @@ export function readCanvas(session) {
     if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.notes)) return null
     parsed.breaks = Array.isArray(parsed.breaks) ? parsed.breaks : []
     parsed.snapshots = Array.isArray(parsed.snapshots) ? parsed.snapshots : []
+    parsed.sourceNoteOffset = Number.isInteger(parsed.sourceNoteOffset) && parsed.sourceNoteOffset > 0 ? parsed.sourceNoteOffset : 0
     const lineCount = buildLines(parsed.notes, parsed.breaks).length
     if (!Array.isArray(parsed.tags) || parsed.tags.length !== lineCount) {
       parsed.tags = buildLines(parsed.notes, parsed.breaks).map(() => '')
@@ -161,6 +164,7 @@ export function pushSnapshot(state, label) {
     language: state.language || 'zh',
     meter: Array.isArray(state.meter) ? [...state.meter] : [4, 4],
     savedSongId: state.savedSongId || null,
+    sourceNoteOffset: Number.isInteger(state.sourceNoteOffset) && state.sourceNoteOffset > 0 ? state.sourceNoteOffset : 0,
     notes: state.notes.map((note) => ({ ...note })),
     breaks: [...state.breaks],
     tags: [...state.tags],
@@ -181,6 +185,7 @@ export function undoCanvas(state) {
     ? [...snap.meter]
     : (Array.isArray(state.meter) ? [...state.meter] : [4, 4])
   state.savedSongId = snap.savedSongId ?? null
+  state.sourceNoteOffset = Number.isInteger(snap.sourceNoteOffset) && snap.sourceNoteOffset > 0 ? snap.sourceNoteOffset : 0
   state.notes = snap.notes.map((note) => ({ ...note }))
   state.breaks = [...snap.breaks]
   state.tags = [...snap.tags]
@@ -366,6 +371,9 @@ export function loadSongIntoCanvas(state, song, range, session, title) {
   fresh.notes = slice
   fresh.breaks = breaksFromLineCounts(counts)
   fresh.tags = counts.map(() => '库曲')
+  // The slice is re-indexed from note 0; remember where it starts in the source
+  // song so overwriting that song can anchor its annotations back to this music.
+  fresh.sourceNoteOffset = sel.first
   return { state: fresh, loadedFrom: sel.from, loadedTo: sel.to }
 }
 
@@ -896,8 +904,12 @@ function identicalMelodyHint(state, lines) {
 /**
  * Convert a canvas into a library song record (not yet stored; pass to `putSong`).
  * `base` is an existing library record to overwrite (explicit save target or
- * this canvas's previously saved song); its id, intro, createdAt and variants
- * are kept so overwriting never destroys unrelated song metadata.
+ * this canvas's previously saved song); its id, intro, createdAt, variants and
+ * annotations (remapped to the new lines by their line's first note) are kept
+ * so overwriting never destroys unrelated song metadata. A partial load
+ * re-indexes its slice from note 0, so the new lines are shifted back by
+ * `sourceNoteOffset` into `base`'s note numbering before remapping. Annotations
+ * on lines outside a partial load have no anchor left on this canvas and are dropped.
  */
 export function canvasToSongRecord(state, base = null) {
   const ppq = DOC_TICKS_PER_BEAT
@@ -914,6 +926,14 @@ export function canvasToSongRecord(state, base = null) {
   const scoreDoc = { version: 1, name: state.title, tempo: state.bpm, ticksPerBeat: ppq, notes: docNotes }
   const now = new Date().toISOString()
   const id = base?.id || state.savedSongId || freshSongId()
+  const lines = buildLines(state.notes, state.breaks)
+  const offset = Number.isInteger(state.sourceNoteOffset) && state.sourceNoteOffset > 0 ? state.sourceNoteOffset : 0
+  const anchoredLines = offset === 0
+    ? lines
+    : lines.map((line) => ({ first: line.first + offset, last: line.last + offset }))
+  const annotations = base === null
+    ? []
+    : remapAnnotations(base.annotations ?? [], base.lines ?? [], anchoredLines)
   return hydrateSong({
     id,
     title: state.title,
@@ -925,7 +945,7 @@ export function canvasToSongRecord(state, base = null) {
     meter: state.meter,
     durationSec: scoreDurationSeconds(scoreDoc),
     breaks: [...state.breaks],
-    annotations: [],
+    annotations,
     segmentation: { mode: 'composed', gapBeats: 1.5, at: now },
     ingest: { pipelineVersion: 2, phraseGapBeats: 1.5, createdAt: base?.createdAt || now },
     createdAt: base?.createdAt || now,

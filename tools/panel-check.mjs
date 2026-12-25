@@ -539,6 +539,44 @@ try {
   assert.deepEqual(createdBody.languageEdits, [0, 1, 2, 3].map((index) => ({ index, language: 'zh' })))
   await waitFor(() => root.querySelector('.editor') === null, 'editor closes after create')
 
+  // Optional transport methods: omitting them hides the matching controls.
+  const mountSettings = async (methods) => {
+    const element = document.createElement('svs-panel')
+    document.body.append(element)
+    element.transport = methods
+    const shadow = element.shadowRoot
+    await waitFor(() => shadow.querySelector('.track'), 'optional-method panel loads library')
+    const settingsButton = [...shadow.querySelectorAll('nav button')].find((node) => node.textContent === '设置')
+    settingsButton.click()
+    await waitFor(() => shadow.querySelector('.preferences'), 'optional-method panel opens settings')
+    return { element, shadow }
+  }
+  const minimalMethods = {
+    capabilities: transport.capabilities,
+    listSongs: transport.listSongs,
+    listVoicebanks: transport.listVoicebanks,
+    getConfig: transport.getConfig,
+  }
+  const bare = await mountSettings(minimalMethods)
+  try {
+    const bareMeters = [...bare.shadow.querySelectorAll('.pref-meter')]
+    assert.equal(bareMeters.length, 2)
+    assert.ok(bareMeters.every((meter) => meter.hidden), 'quota meters stay hidden without providerUsage')
+    assert.equal(bare.shadow.textContent.includes('正在读取占用'), false, 'no cache usage summary without mediaUsage')
+    assert.equal([...bare.shadow.querySelectorAll('button')].some((node) => node.textContent === '清理缓存'), false,
+      'clear button is hidden without clearMediaCache')
+  } finally {
+    bare.element.remove()
+  }
+  const readOnlyCache = await mountSettings({ ...minimalMethods, mediaUsage: transport.mediaUsage })
+  try {
+    await waitFor(() => readOnlyCache.shadow.textContent.includes('当前 '), 'cache usage summary renders with mediaUsage')
+    assert.equal([...readOnlyCache.shadow.querySelectorAll('button')].some((node) => node.textContent === '清理缓存'), false,
+      'clear button stays hidden without clearMediaCache')
+  } finally {
+    readOnlyCache.element.remove()
+  }
+
   console.log('panel ok: mount, annotate, toolbar, fill, split, merge, undo, shift, bpm, language, save, reopen, config, delete and default one-line import')
 } finally {
   panel.remove()

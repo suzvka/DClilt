@@ -44,8 +44,14 @@ async function stdin() {
 }
 
 function config([verb, key, value, ...extra]) {
-  if (verb === 'get' && !key) return publicConfig()
-  if (!Object.hasOwn(DEFAULT_CONFIG, key) || extra.length) throw Error('Expected config get | set KEY VALUE | unset KEY')
+  if (verb === 'get') {
+    if (value !== undefined || extra.length) throw Error('Expected config get [KEY]')
+    const current = publicConfig()
+    if (!key) return current
+    if (!Object.hasOwn(current, key)) throw Error(`config ${key} is not public; omit the key to list config`)
+    return current[key]
+  }
+  if (!Object.hasOwn(DEFAULT_CONFIG, key) || extra.length) throw Error('Expected config set KEY VALUE | unset KEY')
   if (verb === 'unset' && value === undefined) return saveSettings(key === 'dcsynthToken' ? { clearDcsynthToken: true } : { [key]: DEFAULT_CONFIG[key] })
   if (verb !== 'set') throw Error('Invalid config command')
   if (key === 'dcsynthToken') {
@@ -82,7 +88,7 @@ async function execute(svs, [verb, ...args]) {
     const [group, action] = parseTokens(normalizeArgv(tokenize(String(input.command ?? '')))).positional
     const readable = group === 'help' || group === 'caps' || group === 'audio' || group === 'usage' ||
       (group === 'guide' && action !== 'install' && action !== 'remove') ||
-      (group === 'song' && (action === 'list' || action === 'brief')) ||
+      (group === 'song' && (action === 'list' || action === 'show' || action === 'brief')) ||
       (group === 'lyrics' && action === 'show') ||
       (group === 'notes' && action === 'show') ||
       (group === 'annotations' && action === 'show')

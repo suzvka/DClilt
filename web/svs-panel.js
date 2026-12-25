@@ -1828,6 +1828,8 @@ export class SvsPanel extends HTMLElement {
 
   _renderMediaCacheCard(edit, locked, updateStatus, field) {
     const state = this._state
+    const canReadUsage = typeof this._transportUsed?.mediaUsage === 'function'
+    const canClear = typeof this._transportUsed?.clearMediaCache === 'function'
     const usage = state.mediaUsage
     const summary = state.mediaError !== ''
       ? `读取失败：${state.mediaError}`
@@ -1835,14 +1837,14 @@ export class SvsPanel extends HTMLElement {
     return h('section', { class: 'pref-card pref-stack' },
       h('div', { class: 'pref-row' },
         h('strong', null, '音频缓存'),
-        h('span', { class: state.mediaError !== '' ? 'pref-status pref-status-warn' : 'pref-status' }, summary),
-        h('button', {
-          type: 'button', disabled: locked || usage === null || usage.count === 0,
+        canReadUsage ? h('span', { class: state.mediaError !== '' ? 'pref-status pref-status-warn' : 'pref-status' }, summary) : null,
+        canClear ? h('button', {
+          type: 'button', disabled: locked || (canReadUsage && (usage === null || usage.count === 0)),
           onclick: async () => {
             if (!(await this._confirm('清空本地全部已缓存的音频？已发送的音频不受影响，但旧的播放链接会失效。', { confirmLabel: '清理', danger: true }))) return
             void this._clearMedia()
           },
-        }, state.busy === 'cache' ? '清理中…' : '清理缓存')),
+        }, state.busy === 'cache' ? '清理中…' : '清理缓存') : null),
       h('div', { class: 'pref-grid' },
         field('自动清理阈值（MB）', h('input', {
           type: 'number', min: 1, required: true, disabled: locked, value: edit.mediaCacheLimitMB,

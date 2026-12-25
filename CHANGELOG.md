@@ -2,22 +2,23 @@
 
 ### 新增
 
-- 曲库直唱：`svs_sing({ songId })` 直接使用已沉淀的已确认音节；首次缺音节按行号补一次 `lines` 即写入曲库旁路缓存（按行指纹失效、变体隔离、不修改 `library.json`）。
-- 画布免看谱试唱与改读音：`canvas_edit` 新增 `syllables` 参数只改某行读音；画布试唱默认复用已确认音节与非汉字原词。
-- 直接音符开唱：`svs_sing({ notes, syllables, bpm?, meter?, language? })` 纯内存临时谱，不读写画布。
-- 旋律片段：`svs_melody` 支持 `target: "fragment"` 返回完整逐音信息与 `fragmentId`，可片段试唱或 `svs_canvas({ action: "apply" })` 原文落画并回退。
-- 旋律续写与占位生成：画布已有中文完整行时自动调用 DCsynth `/v1/melody/continue` 参考前缀续写；支持 `syllableCounts` 占位歌词与 `syllables` 显式音节。
+- 曲库直唱：直接用已有的数据演唱。
+- 直接开唱：纯内存临时谱，不读写画布。
 
 ### 变更
 
-- `svs_sing` 收敛为 songId / canvas / notes / fragmentId 四来源严格互斥，不再依赖先 `song brief` 看谱。
-- `svs_melody` 画布落点返回紧凑回执（含 `writtenRange`、`fragmentId`、`lyricProxy`，不含谱面 `view`）；续写本地条件不满足时回退 `/generate` 并在 `warning` 说明。
 - AstrBot 直接使用 core 工具描述，只读模式仅追加提示；同步更新 compose 技能与 README。
 
 ### 修复
 
-- 修复多语言混唱时行级语言在送唱请求中被压平丢失的问题，以及改词后旧 `pinyin` 缓存未清理的问题。
-- 修复旋律续写接口 intent 含 `section` 导致 422 的问题（自动转换为 `sections`）。
+- 修复多语言混唱时行级语言在送唱请求中被压平丢失的问题，以及改词后旧缓存未清理的问题。
+- 修复旋律续写接口 422 的问题。
+- 修复画布覆盖保存指定已有曲目时会静默清空原曲标注的问题，现按行首音符重映射保留（含部分载入起始行 > 1 的情形）。
+- 修复只读模式不可用的问题。
+- 修复 web 面板显示卡住的缓存占用与清理按钮的问题。
+- 修复 DSH 面板路由请求体超过限制误报 400 的问题，现返回 413。
+- 修复清理媒体缓存未跳过隐藏临时文件、读取过期旋律片段后仍残留文件的问题。
+- 修复 WAV 解码在 `data` chunk 位于 `fmt ` 之前时失败的问题。
 
 ## [0.2.3] - 2026-12-24
 

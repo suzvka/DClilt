@@ -30,6 +30,7 @@ import { clearMedia, getSong, listSongs, mediaPath, mediaUsage, readConfig, remo
 import { toDshParameters, toDshSchema } from './dsh-schema.js'
 import { connectionOf } from './core/providers.js'
 import { probeConnectionUsage } from './core/usage.js'
+import { ERROR_CODES, svsError } from './core/errors.js'
 
 /** Stable Loader identity. */
 export const name = 'dsh-dclilt'
@@ -412,7 +413,7 @@ async function readBody(req, limit) {
   let total = 0
   for await (const chunk of req) {
     total += chunk.length
-    if (total > limit) throw new Error(`upload is larger than the configured ${limit} byte limit`)
+    if (total > limit) throw svsError(ERROR_CODES.TOO_LARGE, `upload is larger than the configured ${limit} byte limit`)
     chunks.push(chunk)
   }
   if (total === 0) throw new Error('the request body is empty')

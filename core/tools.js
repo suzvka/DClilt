@@ -133,7 +133,7 @@ breatheAfter 可选（音符号，1-based；省略=不额外插换气，句间�
         syllables: { type: 'string', description: '仅 notes 模式用：空格分隔的演唱音节，严格每个非 R 音符一个 token（含拖音 "-"，SP 静音，AP 气口）；zh 写无声调拼音，en 写英文音节。' },
         bpm: { type: 'number', description: '仅 notes 模式用：速度 30–300，默认 90。' },
         meter: { type: 'array', items: { type: 'integer' }, description: '仅 notes 模式用：拍号两项整数，如 [4,4]，默认 [4,4]。' },
-        range: { type: 'string', description: '"all"|"p4"|"p4..p7"，1-based；省略=唱全部（曲库/画布/片段）。' },
+        range: { type: 'string', description: '"all"|"p4"|"p4..p7"，1-based；省略=唱全部（曲库/画布/片段），只给部分行的 lines 不会缩窄范围。' },
         lines: {
           type: 'array',
           description: '仅曲库/画布/片段模式用：本次显式指定（或更新）音节的行，[{ line, syllables, language? }]。可只给缺少已确认音节的行或想改读音的行，其余行自动复用已保存音节/非汉字原词；只改某行读音也可用 canvas_edit 的 syllables。',
@@ -268,7 +268,11 @@ breatheAfter 可选（音符号，1-based；省略=不额外插换气，句间�
         language = parseLanguageCode(song.language ?? DEFAULT_LANGUAGE, { where: 'song language' })
       }
 
-      const effectiveRange = inline !== null ? undefined : spokenRange(args.range, args.lines)
+      // Only an explicit range narrows the song; `lines` never implies a range.
+      const rawRange = args.range
+      const effectiveRange = inline !== null
+        ? undefined
+        : typeof rawRange === 'string' && rawRange.trim() !== '' ? rawRange.trim() : rawRange
       let resolvedForSing
       let resolvedRange = null
       if (inline !== null) {
@@ -370,26 +374,6 @@ breatheAfter 可选（音符号，1-based；省略=不额外插换气，句间�
     },
     render: renderSing,
   }
-}
-
-/**
- * The line range a call asks for: what it said, else the span its `lines` cover.
- *
- * @param {unknown} range The caller's `range`, if it gave one.
- * @param {unknown} lines The per-line syllable entries, if it gave any.
- * @returns {string | undefined} A `p3..p7` range, or undefined for the whole song.
- */
-function spokenRange(range, lines) {
-  if (typeof range === 'string' && range.trim() !== '') return range.trim()
-  if (range !== undefined && range !== null && range !== '') return range
-  if (!Array.isArray(lines)) return range
-  const numbers = lines
-    .map((entry) => Number(/** @type {any} */ (entry)?.line))
-    .filter((number) => Number.isInteger(number) && number >= 1)
-  if (numbers.length === 0) return range
-  const first = Math.min(...numbers)
-  const last = Math.max(...numbers)
-  return first === last ? `p${first}` : `p${first}..p${last}`
 }
 
 /**
@@ -1096,6 +1080,9 @@ function canvasTool({ service }) {
           : undefined
         store.putSong(record)
         state.savedSongId = record.id
+        // The stored record now numbers its notes from this canvas's first note,
+        // so drop any partial-load offset before the next save compares lines.
+        state.sourceNoteOffset = 0
         writeCanvas(state)
         const view = renderCanvasView(state, { maxLines: 8 })
         const baseHint = overwritten

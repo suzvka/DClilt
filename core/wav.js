@@ -50,9 +50,9 @@ export function decodeWav(bytes) {
       format = { audioFormat: view.getUint16(body, true), channels: view.getUint16(body + 2, true), sampleRate: view.getUint32(body + 4, true), bitsPerSample: view.getUint16(body + 14, true) }
     } else if (text(offset) === 'data') {
       data = { start: body, size: Math.min(size, bytes.byteLength - body) }
-      break
     }
     offset = body + size + (size % 2)
+    if (format !== undefined && data !== undefined) break
   }
   if (format === undefined || data === undefined) throw new Error('the WAV data has no fmt or data chunk')
   if (format.audioFormat !== 1 || format.channels !== 1 || format.bitsPerSample !== 16) {
