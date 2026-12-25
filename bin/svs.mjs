@@ -5,8 +5,36 @@ import { parseArgs } from 'node:util'
 import { createSvs } from '../core/index.js'
 import { seedExamples } from '../core/examples.js'
 import { runArgv, normalizeArgv, parseTokens, tokenize, lookupAudio } from '../core/cli.js'
-import { DEFAULT_CONFIG, readConfig, svsHome } from '../core/library.js'
+import { DEFAULT_CONFIG, findVariant, readConfig, requireSong, svsHome } from '../core/library.js'
+import { applyOps, resolveRange } from '../core/score.js'
 import { publicConfig, saveSettings } from '../core/settings.js'
+
+/**
+ * Local convenience for `svs sing ID --syllables "wan feng ..."`: split one
+ * flat whitespace-separated sequence across the song's lines so the tool gets
+ * the standard `lines` shape.
+ */
+function linesFromFlatSyllables(service, { songId, variantId, range }, raw) {
+  const song = requireSong(songId)
+  const wanted = typeof variantId === 'string' && variantId.trim() !== '' ? variantId.trim() : undefined
+  const variant = findVariant(song, wanted)
+  const lines = variant === undefined ? song.lines : applyOps(service, song, variant.ops).lines
+  const sel = resolveRange(range, lines)
+  const tokens = String(raw ?? '').trim().split(/\s+/).filter(Boolean)
+  const expected = sel.last - sel.first + 1
+  if (tokens.length !== expected) {
+    throw Error(`--syllables has ${tokens.length} token(s) but the range has ${expected} note(s); give exactly one per note`)
+  }
+  const out = []
+  let cursor = 0
+  for (let lineNo = sel.from; lineNo <= sel.to; lineNo++) {
+    const line = lines[lineNo - 1]
+    const count = line.last - line.first + 1
+    out.push({ line: lineNo, syllables: tokens.slice(cursor, cursor + count).join(' ') })
+    cursor += count
+  }
+  return out
+}
 
 async function stdin() {
   if (process.stdin.isTTY) return ''
@@ -44,7 +72,12 @@ async function execute(svs, [verb, ...args]) {
   if (!id || extra.length) throw Error('Expected one song id or tool name')
   const tool = verb === 'tool' ? id : 'svs_' + verb
   const input = verb === 'tool' ? JSON.parse(opt.args ?? await stdin())
-    : { songId: id, variantId: opt.variant, range: opt.range, language: opt.language, syllables: opt.syllables }
+    : opt.syllables !== undefined && verb === 'sing'
+      ? {
+          songId: id, variantId: opt.variant, range: opt.range, language: opt.language,
+          lines: linesFromFlatSyllables(svs.service, { songId: id, variantId: opt.variant, range: opt.range }, opt.syllables),
+        }
+      : { songId: id, variantId: opt.variant, range: opt.range, language: opt.language }
   if (opt['read-only'] && tool !== 'svs_sing' && tool !== 'canvas_read') {
     const [group, action] = parseTokens(normalizeArgv(tokenize(String(input.command ?? '')))).positional
     const readable = group === 'help' || group === 'caps' || group === 'audio' || group === 'usage' ||

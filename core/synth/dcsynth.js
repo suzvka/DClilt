@@ -213,17 +213,6 @@ export function createDcsynthSynth(readConfig) {
      * @returns {Promise<object>} `result.melody` (`score`, `seed`, `meta`, `warnings`, `midiBase64`).
      */
     async generateMelody(request, signal) {
-      const config = readConfig()
-      const connection = activeConnection(config)
-      const base = String(connection.baseUrl || '').replace(/\/+$/, '')
-      if (base === '') throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API 基础地址。`)
-      let root
-      try { root = new URL(base) } catch { throw new Error(`${connection.name} API 地址不是有效 URL。`) }
-      if (root.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(root.hostname)) throw new Error(`${connection.name} API 必须使用 HTTPS（本机回环地址除外）。`)
-      const token = connection.token || process.env[config.synthKeyEnv || 'DCSYNTH_API_TOKEN'] || ''
-      if (!token) throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API Token。`)
-
-      const endpoint = `${base}/v1/melody/generate`
       const payload = {
         version: 1,
         lyrics: { lines: request.lines },
@@ -231,50 +220,31 @@ export function createDcsynthSynth(readConfig) {
         ...(request.seed === undefined ? {} : { seed: request.seed }),
         ...(request.melody === undefined ? {} : { melody: request.melody }),
       }
-      const timeout = AbortSignal.timeout(config.timeoutMs ?? 120_000)
-      let response
-      try {
-        response = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${token}`,
-            'content-type': 'application/json',
-            accept: 'application/x-ndjson, application/json',
-          },
-          body: JSON.stringify(payload),
-          signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-        })
-      } catch (error) {
-        if (signal?.aborted) throw error
-        if (timeout.aborted) throw retryable(new Error('DCsynth 旋律生成超时；请稍后重试。'))
-        throw retryable(new Error(`DCsynth 旋律生成请求失败：${error instanceof Error ? error.message : String(error)}`))
+      return postMelodyRequest(readConfig, '/v1/melody/generate', payload, signal, '旋律生成')
+    },
+    /**
+     * Continue a melody from complete Chinese prefix lines
+     * (`POST /v1/melody/continue`, same bearer token as singing).
+     *
+     * The continuation intent schema has no `section` field (it is a strict
+     * object), so a requested section becomes a `sections` span covering only
+     * the newly generated lines — the prefix lines keep their own attributes.
+     *
+     * @param {{ lines: string[], intent?: object, seed?: number, melody?: string, prefixNotes: object[], prefixPpq?: number, prefixLineCount: number }} request
+     * @param {AbortSignal} [signal]
+     * @returns {Promise<object>} `result.melody` (`score` with prefix + continuation, `seed`, `meta`, `warnings`).
+     */
+    async generateMelodyContinue(request, signal) {
+      const intent = mapContinueIntent(request)
+      const payload = {
+        version: 1,
+        lyrics: { lines: request.lines },
+        ...(intent === undefined ? {} : { intent }),
+        ...(request.seed === undefined ? {} : { seed: request.seed }),
+        ...(request.melody === undefined ? {} : { melody: request.melody }),
+        prefix: { notes: request.prefixNotes, ppq: request.prefixPpq ?? 1000 },
       }
-      if (!response.ok) {
-        const raw = (await response.text().catch(() => '')).slice(0, 600)
-        let detail = raw
-        try {
-          const body = JSON.parse(raw)
-          detail = [body.code, body.detail ?? body.title ?? body.message].filter(Boolean).join(' ') || raw
-        } catch { /* non-JSON body: keep the raw excerpt */ }
-        const error = new Error(`DCsynth 旋律生成返回 HTTP ${response.status}${detail ? `：${detail}` : ''}`)
-        if (response.status === 429 || response.status >= 500) {
-          throw retryable(error, retryAfterMs(response.headers.get('retry-after')))
-        }
-        throw error
-      }
-      const result = await readResult(response)
-      if (result?.type === 'error') {
-        const problem = result.problem ?? result
-        const error = new Error(`DCsynth 旋律生成失败${problem.code ? ` (${problem.code})` : ''}：${problem.message ?? problem.detail ?? '未知错误'}`)
-        const status = Number(problem.status)
-        if (Number.isFinite(status) && status >= 500) throw retryable(error)
-        throw error
-      }
-      const melody = result?.melody
-      if (!melody || !Array.isArray(melody.score?.notes) || melody.score.notes.length === 0) {
-        throw new Error('DCsynth 响应缺少有效的 result.melody.score 旋律谱面。')
-      }
-      return melody
+      return postMelodyRequest(readConfig, '/v1/melody/continue', payload, signal, '旋律续写')
     },
     /**
      * Report the account's quota and usage (`GET /v1/usage`, same bearer token).
@@ -360,6 +330,82 @@ export function createDcsynthSynth(readConfig) {
       return body
     },
   }
+}
+
+/** POST one melody request and return its `result.melody` payload. */
+async function postMelodyRequest(readConfig, endpointPath, payload, signal, errorLabel) {
+  const config = readConfig()
+  const connection = activeConnection(config)
+  const base = String(connection.baseUrl || '').replace(/\/+$/, '')
+  if (base === '') throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API 基础地址。`)
+  let root
+  try { root = new URL(base) } catch { throw new Error(`${connection.name} API 地址不是有效 URL。`) }
+  if (root.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(root.hostname)) throw new Error(`${connection.name} API 必须使用 HTTPS（本机回环地址除外）。`)
+  const token = connection.token || process.env[config.synthKeyEnv || 'DCSYNTH_API_TOKEN'] || ''
+  if (!token) throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API Token。`)
+
+  const endpoint = `${base}${endpointPath}`
+  const timeout = AbortSignal.timeout(config.timeoutMs ?? 120_000)
+  let response
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        accept: 'application/x-ndjson, application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    })
+  } catch (error) {
+    if (signal?.aborted) throw error
+    if (timeout.aborted) throw retryable(new Error(`DCsynth ${errorLabel}超时；请稍后重试。`))
+    throw retryable(new Error(`DCsynth ${errorLabel}请求失败：${error instanceof Error ? error.message : String(error)}`))
+  }
+  if (!response.ok) {
+    const raw = (await response.text().catch(() => '')).slice(0, 600)
+    let detail = raw
+    try {
+      const body = JSON.parse(raw)
+      detail = [body.code, body.detail ?? body.title ?? body.message].filter(Boolean).join(' ') || raw
+    } catch { /* non-JSON body: keep the raw excerpt */ }
+    const error = new Error(`DCsynth ${errorLabel}返回 HTTP ${response.status}${detail ? `：${detail}` : ''}`)
+    if (response.status === 429 || response.status >= 500) {
+      throw retryable(error, retryAfterMs(response.headers.get('retry-after')))
+    }
+    throw error
+  }
+  const result = await readResult(response)
+  if (result?.type === 'error') {
+    const problem = result.problem ?? result
+    const error = new Error(`DCsynth ${errorLabel}失败${problem.code ? ` (${problem.code})` : ''}：${problem.message ?? problem.detail ?? '未知错误'}`)
+    const status = Number(problem.status)
+    if (Number.isFinite(status) && status >= 500) throw retryable(error)
+    throw error
+  }
+  const melody = result?.melody
+  if (!melody || !Array.isArray(melody.score?.notes) || melody.score.notes.length === 0) {
+    throw new Error('DCsynth 响应缺少有效的 result.melody.score 旋律谱面。')
+  }
+  return melody
+}
+
+/**
+ * `/v1/melody/continue` takes `melodyIntentSchema` (6 fields, no `section`).
+ * Turn a requested `section` into a `sections` span over the new lines only.
+ */
+function mapContinueIntent(request) {
+  if (request.intent === undefined) return undefined
+  const intent = { ...request.intent }
+  const section = intent.section
+  delete intent.section
+  if (typeof section === 'string' && section !== '') {
+    const from = Number(request.prefixLineCount) || 0
+    const count = Array.isArray(request.lines) ? request.lines.length : 0
+    intent.sections = [{ lineFrom: from, lineTo: from + count - 1, type: section }]
+  }
+  return intent
 }
 
 /** Read one JSON result or NDJSON events, retaining only the terminal result. */

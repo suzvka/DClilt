@@ -187,7 +187,10 @@ try {
 contract(byName.svs_melody, melodyResult)
 // Melody generation writes the session canvas, not the song library.
 assert.equal('songId' in melodyResult, false)
-assert.match(melodyResult.view, /晚 - 风/)
+assert.equal(melodyResult.lineCount, 1)
+assert.equal(melodyResult.noteCount, 3)
+assert.match(melodyResult.fragmentId, /^fr_/)
+assert.match((await byName.canvas_read.execute({}, {})).view, /晚 - 风/)
 assert.ok(melodyResult.writtenRange)
 // Model svs tool refuses edit/compose/lyrics update.
 await assert.rejects(() => byName.svs.execute({ command: 'edit ' + song.id }, {}), /画布/)
@@ -196,6 +199,41 @@ await assert.rejects(() => byName.svs.execute({ command: 'compose' }, {}), /画�
 // svs_canvas contract checks across actions.
 const cs = { signal, agent: { id: 'contract-canvas' } }
 const beforeCount = library.readLibrary().songs.length
+// Fragment target returns the full raw melody for the session without touching a canvas.
+let fragmentMelody
+const prevFetch1 = globalThis.fetch
+globalThis.fetch = async () => Response.json({
+  type: 'result',
+  melody: {
+    score: {
+      ppq: 480, meter: '4/4', tempo: 90, key: 'C', sentences: ['晚风'],
+      notes: [
+        { pitch: 60, startTick: 0, durationTicks: 480, sentenceIndex: 0, syllableIndex: 0 },
+        { pitch: 62, startTick: 480, durationTicks: 480, sentenceIndex: 0, syllableIndex: 0 },
+        { pitch: 64, startTick: 960, durationTicks: 480, sentenceIndex: 0, syllableIndex: 1 },
+      ],
+    },
+    seed: 4, meta: { key: 'C', sections: [{ lineFrom: 0, lineTo: 0, type: 'Verse' }] }, warnings: [],
+  },
+})
+library.writeConfig({ providers: previousProviders.map((p) => p.id === 'dcsynth' ? { ...p, baseUrl: 'https://dcsynth.example.test', token: 'contract-token' } : p) })
+try {
+  fragmentMelody = await byName.svs_melody.execute({ title: 'Contract Fragment', target: 'fragment', syllableCounts: [2], syllables: ['la li'], intent: { section: 'verse' }, seed: 4 }, cs)
+  contract(byName.svs_melody, fragmentMelody)
+  assert.equal(fragmentMelody.lyricProxy, true)
+  assert.equal(fragmentMelody.lineCount, 1)
+  assert.equal(fragmentMelody.noteCount, 3)
+  assert.equal(fragmentMelody.notes[0].pinyin, 'la')
+  assert.equal(fragmentMelody.notes[1].syllable, '-')
+  assert.equal(fragmentMelody.notes[1].pinyin, '-')
+  assert.equal(fragmentMelody.notes[2].pinyin, 'li')
+  assert.match(fragmentMelody.source, /@0 \[主歌\]/)
+  assert.match(byName.svs_melody.output.render({}, fragmentMelody)[0].text, /Contract Fragment/)
+  contract(byName.svs_sing, await byName.svs_sing.execute({ fragmentId: fragmentMelody.fragmentId }, cs))
+} finally {
+  globalThis.fetch = prevFetch1
+  library.writeConfig({ providers: previousProviders })
+}
 // regenerate into contract-canvas session since previous call used default session
 const prevFetch2 = globalThis.fetch
 globalThis.fetch = async () => Response.json({
@@ -222,7 +260,13 @@ contract(byName.canvas_read, await byName.canvas_read.execute({ range: 'p1' }, c
 contract(byName.canvas_edit, await byName.canvas_edit.execute({
   edits: [{ old_string: '词: 晚 - 风', new_string: '词: 月 - 明' }],
 }, cs))
+contract(byName.canvas_edit, await byName.canvas_edit.execute({
+  syllables: [{ line: 1, syllables: 'wan feng' }],
+}, cs))
+contract(byName.svs_sing, await byName.svs_sing.execute({ canvas: true }, cs))
 contract(byName.canvas_edit, await byName.canvas_edit.execute({ bpm: 91 }, cs))
+contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'undo' }, cs))
+contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'apply', fragmentId: fragmentMelody.fragmentId }, cs))
 contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'undo' }, cs))
 contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'load', songId: song.id, range: 'p1' }, cs))
 const csSaved = await byName.svs_canvas.execute({ action: 'save' }, cs)

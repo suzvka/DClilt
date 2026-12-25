@@ -26,6 +26,10 @@
  * @property {number} start Start in beats from the first sounded note.
  * @property {number} dur Duration in beats.
  * @property {string} [syllable] Lyric syllable carried by this note.
+ * @property {string} [pinyin] Confirmed singing syllable cache for this note
+ *   (zh pinyin, en syllable tokens, etc.); an internal storage field that is
+ *   never sent to a provider verbatim — `singPayload` reads it into the
+ *   requested syllable slot.
  * @property {string} [language] Per-note language override (short code, e.g. "en");
  *   absent means the song's default language. Only kept when it differs from
  *   the song language.
@@ -110,7 +114,7 @@
  * @property {string} kind Operation name used on the wire, e.g. "transpose".
  * @property {string} summary One line shown by `svs_capabilities`.
  * @property {string} fields Parameter names this operation reads, for documentation.
- * @property {(input: { notes: SongNote[], range: { first: number, last: number }, op: Record<string, any> }) => SongNote[]} apply
+ * @property {(input: { notes: SongNote[], range: { first: number, last: number }, op: Record<string, any>, language?: string }) => SongNote[]} apply
  */
 
 /**
@@ -138,6 +142,10 @@
  * @property {(request: { lines: string[], intent?: object, seed?: number, melody?: string }, signal?: AbortSignal) => Promise<object>} [generateMelody]
  *   Generate one section's melody from Chinese lyric lines and intent; returns
  *   `{ score, seed, meta, warnings }`. Absent means this service cannot compose melody.
+ * @property {(request: { lines: string[], intent?: object, seed?: number, melody?: string, prefixNotes: object[], prefixPpq?: number, prefixLineCount: number }, signal?: AbortSignal) => Promise<object>} [generateMelodyContinue]
+ *   Continue a lyric-aligned Chinese prefix melody (`POST /v1/melody/continue`);
+ *   returns the full score (prefix + continuation), `seed`, `meta`, `warnings`.
+ *   Absent means callers fall back to `generateMelody`.
  * @property {boolean} [configured] Whether it can serve requests now; defaults to true.
  */
 

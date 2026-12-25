@@ -28,7 +28,8 @@ import { MAX_INTRO, MAX_TITLE, getSong, putSong, readConfig } from './library.js
 import { pitchName, pitchNumber } from './midi.js'
 import { MAX_ANNOTATION_TEXT, normalizeAnnotations } from './annotations.js'
 import { PIPELINE_VERSION } from './score.js'
-import { DEFAULT_LANGUAGE, defaultLyricFor, parseLanguageCode, splitSyllables } from './languages.js'
+import { DEFAULT_LANGUAGE, HANZI, defaultLyricFor, isZhLanguage, parseLanguageCode, splitSyllables } from './languages.js'
+import { buildLines } from './lines.js'
 import { MIN_REST_BEATS } from './compile.js'
 
 /** Most lines one composed song may have. */
@@ -388,10 +389,77 @@ export function renderComposed(value) {
 }
 
 /**
+ * Build an in-memory score for direct `svs_sing({ notes, syllables })` calls.
+ *
+ * Tokens follow the same `pitch:beats` / `R:beats` grammar as `compose`, one
+ * non-rest note per explicit syllable token (melisma is written as `'-'`, not
+ * filled in — there is no template to fill from). Nothing is written to the
+ * library or to a session canvas.
+ *
+ * @param {{ notes?: string, syllables?: string, bpm?: number, language?: string, meter?: [number, number] | string }} input
+ * @returns {{ song: object, notes: import('./contracts.js').SongNote[], lines: object[], resolved: { syllables: string[], languages: string[] } }}
+ */
+export function buildInlineScore({ notes: text, syllables: syllableText, bpm = 90, language = DEFAULT_LANGUAGE, meter = [4, 4] } = {}) {
+  const tempo = Number(bpm)
+  if (!Number.isFinite(tempo) || tempo < 30 || tempo > 300) {
+    throw new Error(`bpm must be a number between 30 and 300 (got ${JSON.stringify(bpm)})`)
+  }
+  const parsedMeter = parseMeter(meter)
+  const lang = parseLanguageCode(language ?? DEFAULT_LANGUAGE, { where: 'language' })
+  if (typeof text !== 'string' || text.trim() === '') {
+    throw new Error('notes 需要非空的 "pitch:beats" 音符串，例如 "C4:1 D4:0.5 R:0.5 E4:1"，可换行分句')
+  }
+  const tokens = String(syllableText ?? '').trim().split(/\s+/).filter(Boolean)
+  const rawLines = String(text).replace(/\r\n/g, '\n').split('\n').map((line) => line.trim()).filter(Boolean)
+  /** @type {{ midi: number, pitch: string, start: number, dur: number }[]} */
+  const rawNotes = []
+  const breaks = []
+  let cursor = 0
+  for (const [lineIndex, rawLine] of rawLines.entries()) {
+    const events = parseNoteTokens(rawLine, `notes 第 ${lineIndex + 1} 行`)
+    const before = rawNotes.length
+    for (const event of events) {
+      if (event.kind === 'rest') {
+        cursor = round6(cursor + event.beats)
+        continue
+      }
+      rawNotes.push({ midi: event.midi, pitch: pitchName(event.midi), start: round6(cursor), dur: round6(event.beats) })
+      cursor = round6(cursor + event.beats)
+    }
+    if (rawNotes.length === before) throw new Error(`notes 第 ${lineIndex + 1} 行没有音符（R 只是休止）`)
+    if (before > 0) breaks.push(before)
+  }
+  if (tokens.length !== rawNotes.length) {
+    throw new Error(`notes 有 ${rawNotes.length} 个音符（R 休止不占音节），但 syllables 有 ${tokens.length} 个 token；直接输入模式须每个非 R 音符一个 token（含拖音 "-"，SP 静音，AP 气口）`)
+  }
+  for (const [index, token] of tokens.entries()) {
+    if (isZhLanguage(lang) && HANZI.test(token)) {
+      throw new Error(`syllables 第 ${index + 1} 个 token 是汉字 ${JSON.stringify(token)}；演唱音节须显式给出（zh 写无声调拼音，如 "hang"；en 写英文音节）`)
+    }
+    if (index === 0 && token === '-') {
+      throw new Error('syllables 第一个 token 不能是拖音 "-"；第一个音符需要一个发声音节')
+    }
+  }
+  let groupSerial = 0
+  const notes = rawNotes.map((note, index) => {
+    const token = tokens[index]
+    if (token !== '-') groupSerial += 1
+    return { ...note, syllable: token, pinyin: '', groupId: `g${groupSerial}` }
+  })
+  const song = { id: 'inline', title: '即时旋律', bpm: Math.round(tempo), meter: parsedMeter, language: lang }
+  return {
+    song,
+    notes,
+    lines: buildLines(notes, breaks),
+    resolved: { syllables: tokens, languages: tokens.map(() => lang) },
+  }
+}
+
+/**
  * @param {unknown} value `"4/4"` or `[4, 4]`.
  * @returns {[number, number]}
  */
-function parseMeter(value) {
+export function parseMeter(value) {
   if (value === undefined || value === null || value === '') return [4, 4]
   let numerator
   let denominator

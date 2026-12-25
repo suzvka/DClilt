@@ -82,10 +82,13 @@ export const builtinOperations = [
     kind: 'setLyrics',
     summary: 'Replace the syllables of a range; requires exactly one syllable per note.',
     fields: ['range', 'text'],
-    apply({ notes, range, op }) {
+    apply({ notes, range, op, language }) {
       const text = String(op.text ?? '')
       if (text.trim() === '') throw new Error('setLyrics: "text" must not be empty')
-      const syllables = splitSyllables(text)
+      const effectiveLanguage = normalizeLanguage(language)
+        || normalizeLanguage(notes[range.first]?.language)
+        || 'zh'
+      const syllables = splitSyllables(text, effectiveLanguage)
       const count = range.last - range.first + 1
       if (syllables.length !== count) {
         throw new Error(`setLyrics: expected ${count} syllable(s) for ${count} note(s), got ${syllables.length}`)
@@ -177,19 +180,22 @@ export const builtinOperations = [
   },
   {
     kind: 'setText',
-    summary: 'Replace the Chinese lyric of a range (characters only, no "-"); melisma continuation notes stay "-" automatically.',
+    summary: 'Replace the lyric text of a range (zh: characters; other languages: whitespace-separated tokens); no "-" in input, melisma continuations stay "-" automatically.',
     fields: ['range', 'text'],
-    apply({ notes, range, op }) {
+    apply({ notes, range, op, language }) {
       const text = typeof op.text === 'string' ? op.text.trim() : ''
-      if (text === '') throw new Error('setText: "text" must be a non-empty string of characters (without "-")')
-      if (text.includes('-')) throw new Error('setText: write only the characters without "-" — melisma positions are filled automatically')
-      const chars = splitSyllables(text)
+      if (text === '') throw new Error('setText: "text" must be a non-empty string of characters/tokens (without "-")')
+      if (text.includes('-')) throw new Error('setText: write only the characters/tokens without "-" — melisma positions are filled automatically')
+      const effectiveLanguage = normalizeLanguage(language)
+        || normalizeLanguage(notes[range.first]?.language)
+        || 'zh'
+      const chars = splitSyllables(text, effectiveLanguage)
       const first = range.first
       const count = range.last - range.first + 1
       const slots = []
       for (let i = 0; i < count; i++) if (notes[first + i].syllable !== '-') slots.push(first + i)
       if (chars.length !== slots.length) {
-        throw new Error(`setText: range has ${slots.length} character slot(s) plus ${count - slots.length} melisma note(s) (auto-kept as "-"), but "text" has ${chars.length} character(s); give exactly ${slots.length} characters`)
+        throw new Error(`setText: range has ${slots.length} slot(s) plus ${count - slots.length} melisma note(s) (auto-kept as "-"), but "text" has ${chars.length} token(s); give exactly ${slots.length} token(s)`)
       }
       const next = notes.map((note) => ({ ...note }))
       slots.forEach((noteIndex, k) => {

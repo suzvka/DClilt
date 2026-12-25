@@ -101,6 +101,7 @@ export function beatNotesOfDoc(doc) {
       dur: round3(note.length / ppq),
     }
     if (typeof note.lyric === 'string' && note.lyric !== '') beat.syllable = note.lyric
+    if (typeof note.pinyin === 'string' && note.pinyin !== '') beat.pinyin = note.pinyin
     const language = normalizeLanguage(note.language)
     if (language !== '') beat.language = language
     return beat

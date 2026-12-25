@@ -317,21 +317,12 @@ class SingingPlugin(Star):
             # canvas_read is read-only and stays available without allow_writes.
             if name in ('svs_melody', 'svs_canvas', 'canvas_edit') and not self.writes:
                 continue
-            if name == 'svs_sing':
-                spec['parameters']['required'] = []
-                spec['description'] = (
-                    '异步提交演唱任务（曲库歌曲或当前会话画布二选一）：唱曲库歌曲传 songId，且 lines 给 range 内每行一项 {"line": 2, "syllables": "wan feng chuan guo"}；'
-                    '唱创作中的画布传 canvas: true（不传 songId），lines 只需给改过或还没拼音缓存的行，其余行自动复用画布缓存的上次拼音；画布还没唱过时所有行都需传 syllables。'
-                    'zh 写无声调拼音（汉字被拒，多音字由你判断），en 写英文音节；拖音续音符 "-" 默认不用写：每行只写发声位（非 "-" 槽位）的音节，系统按该行已有拖音结构原位补 "-"；也可写满每音一个（含 "-"）以改变拖音位置。SP 休止、AP 呼吸。'
-                    '曲库歌的行号、音符数与 range 取自 svs 的 "song brief <id>"；画布用 canvas_read 查看源文本（「词」token 与「音」去掉 R 休止后的音符一一对应）。'
-                    '可选 breatheAfter 只取 brief / 画布视图里列出的可用气口音符号。'
-                    '校验通过后立即返回 jobId，后台完成后会自动唤醒你，届时调用 svs（command="audio <jobId>"，可选 --mode voice 或 --mode file）发送音频；请勿轮询。'
-                )
-            elif name == 'svs' and not self.writes:
-                spec['description'] = (
-                    '只读曲库与音频发送。唱一首歌：先 "song brief <id 或歌名>" 一屏看全（每行歌词/音符数/静音/标注 + range 与每行音节数），'
-                    '再交给 svs_sing。合成完成唤醒后或用户索要音频时，用 "audio <jobId>"（默认发语音，加 --mode file 发音频文件）将缓存音频发送到当前会话。'
-                    'notes show 是音高视图，演唱不需要。'
+            # Tool descriptions and schemas come straight from the shared core
+            # catalog (catalog.json); only the read-only hint is appended here.
+            if name == 'svs' and not self.writes:
+                spec['description'] += (
+                    '（当前曲库只读：写曲库命令不可用；可用 song list/song brief/lyrics show/notes show 查询，'
+                    '用 audio <jobId> 发送音频。）'
                 )
             if name == 'svs_melody':
                 timeout = max(120, self.wait / 1000 + 15)

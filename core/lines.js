@@ -11,6 +11,7 @@
  */
 
 import { pitchName } from './midi.js'
+import { normalizeLanguage } from './languages.js'
 
 /**
  * Propose breaks at silence gaps: the default a human then confirms or moves.
@@ -93,6 +94,10 @@ function makeLine(i, notes, first, last) {
   const slice = notes.slice(first, last + 1)
   const low = slice.reduce((min, note) => Math.min(min, note.midi), 127)
   const high = slice.reduce((max, note) => Math.max(max, note.midi), 0)
+  const lineLang = slice.map((note) => normalizeLanguage(note.language)).find(Boolean) ?? ''
+  const lyric = lineLang === '' || lineLang === 'zh'
+    ? slice.map((note) => note.syllable ?? '').join('')
+    : slice.filter((note) => (note.syllable ?? '') !== '-').map((note) => note.syllable ?? '').join(' ')
   return {
     i,
     first,
@@ -102,7 +107,7 @@ function makeLine(i, notes, first, last) {
     notes: slice.length,
     low: pitchName(low),
     high: pitchName(high),
-    lyric: slice.map((note) => note.syllable ?? '').join(''),
+    lyric,
     pitches: slice.map((note) => note.midi),
   }
 }

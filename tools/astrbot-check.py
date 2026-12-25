@@ -262,8 +262,11 @@ async def check(folder, port):
     assert set(tools) == {'svs', 'svs_sing', 'canvas_read'}, tools
     assert 'jobId' not in sing.parameters['properties']
     assert 'lines' in sing.parameters['properties'], sing.parameters
+    assert {'songId', 'canvas', 'fragmentId', 'notes', 'syllables', 'bpm', 'meter', 'range', 'lines', 'language'} <= set(sing.parameters['properties']), sing.parameters
     assert sing.parameters['required'] == []
+    assert '四种来源严格四选一' in sing.description and 'fragmentId' in sing.description, sing.description
     assert 'canvas' in sing.parameters['properties']
+    assert '当前曲库只读' in svs_cli.description, svs_cli.description
     assert sing.execution_timeout == 60 and svs_cli.execution_timeout == 60
     assert song in await svs_cli.call(ctx, command='song list')
     assert 'sing: range' in await svs_cli.call(ctx, command=f'song brief {song}')
@@ -292,7 +295,7 @@ async def check(folder, port):
     assert not is_read(f'song delete {song} --yes')
 
     # Synchronous validation failure rejects immediately without waking.
-    await fails(sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'only_one'}], language='zh'), 'has 2 note')
+    await fails(sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'only_one'}], language='zh'), '第 1 行有 2 个音符')
     assert len(wakeups) == 0
 
     # Async submit returns immediately with jobId; plugin does NOT auto-send.
@@ -421,7 +424,7 @@ async def check(folder, port):
     assert 'svs_melody' not in tools and 'svs_canvas' not in tools and 'canvas_edit' not in tools, 'read-only AstrBot instance must not register canvas write tools'
     assert 'canvas_read' in default_tools, 'read-only AstrBot instance should expose canvas_read'
     melody_tool = write_tools['svs_melody']
-    assert melody_tool.execution_timeout >= 120 and 'lines' in melody_tool.parameters['properties']
+    assert melody_tool.execution_timeout >= 120 and {'lines', 'syllableCounts', 'target', 'syllables', 'range'} <= set(melody_tool.parameters['properties'])
     config_path = home / 'config.json'
     saved_config = config_path.read_bytes()
     try:
@@ -435,7 +438,10 @@ async def check(folder, port):
         raw_melody = await melody_tool.call(
             ctx, title='桥接旋律段', lines=['晚风轻轻吹', '月亮慢慢睡'],
             intent={'section': 'verse', 'mood': 'positive', 'tempo': 92, 'key': 'C'}, seed=11)
-        assert '词: 晚 - 风 轻' in raw_melody and '词: 月 亮 慢' in raw_melody, raw_melody
+        melody_receipt = json.loads(raw_melody)
+        assert melody_receipt['target'] == 'canvas' and melody_receipt['writtenRange'] == 'p1..p2', melody_receipt
+        assert melody_receipt['lineCount'] == 2 and melody_receipt['noteCount'] == 7, melody_receipt
+        assert melody_receipt['fragmentId'].startswith('fr_'), melody_receipt
         # canvas_read reads the same session's draft (not the anonymous empty session).
         read_view = await write_tools['canvas_read'].call(ctx)
         assert '画布当前为空' not in read_view and '词: 晚 - 风 轻' in read_view, read_view
@@ -445,12 +451,25 @@ async def check(folder, port):
         count_after = len(json.loads(listed_after)['songs'] if 'songs' in json.loads(listed_after) else json.loads(listed_after))
         assert count_after == count_before, 'svs_melody must not add library songs'
 
+        # Fragment target returns the full raw melody (notes/breaks/source) without touching the canvas.
+        raw_fragment = await melody_tool.call(
+            ctx, title='桥接旋律片段', target='fragment', lines=['晚风轻轻吹', '月亮慢慢睡'],
+            syllables=['wan feng qing', 'yue liang man'], seed=5)
+        fragment = json.loads(raw_fragment)
+        assert fragment['target'] == 'fragment' and fragment['notes'] and fragment['source'], fragment
+        assert '词: 晚 - 风 轻' in fragment['source'], fragment['source']
+        assert fragment['notes'][0]['pinyin'] == 'wan' and fragment['notes'][1]['pinyin'] == '-', fragment['notes']
+
         # Canvas text edit (new_string replaces lyric tokens) and undo through the bridge.
         edited_view = await write_tools['canvas_edit'].call(
             ctx, old_string='词: 晚 - 风 轻', new_string='词: 夜 - 雨 声')
         assert '夜 - 雨 声' in edited_view, edited_view
         undone_view = await write_tools['svs_canvas'].call(ctx, action='undo')
         assert '晚 - 风 轻' in undone_view, undone_view
+        # The stored fragment can be applied verbatim onto the canvas and undone.
+        applied_view = await write_tools['svs_canvas'].call(ctx, action='apply', fragmentId=fragment['fragmentId'])
+        assert '词: 晚 - 风 轻' in applied_view, applied_view
+        await write_tools['svs_canvas'].call(ctx, action='undo')
 
         # Another AstrBot session (different unified_msg_origin) has its own isolated canvas.
         ctx_other = SimpleNamespace(context=SimpleNamespace(

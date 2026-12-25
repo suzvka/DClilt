@@ -26,7 +26,7 @@ import { buildLines, expandSyllables, resolveRange } from './score.js'
 import { parseNoteTokens } from './compose.js'
 import { MAX_RENDERED_REST_SECONDS, breathSlots } from './compile.js'
 import { DOC_TICKS_PER_BEAT, hydrateSong, scoreDurationSeconds } from './document.js'
-import { normalizeLanguage } from './languages.js'
+import { normalizeLanguage, HANZI, isZhLanguage } from './languages.js'
 import { pitchName } from './midi.js'
 
 export const DEFAULT_SESSION = 'default'
@@ -234,56 +234,82 @@ function breaksFromLineCounts(counts) {
   return breaks
 }
 
+/** Pad or trim tags to match a line count. */
+function alignLineTags(tags, lineCount) {
+  const raw = Array.isArray(tags) ? tags : []
+  return Array.from({ length: lineCount }, (_unused, index) => String(raw[index] ?? ''))
+}
+
 /**
- * Place a generated section onto a canvas (append by default, or replace `range`).
+ * Place a block of beat notes onto a canvas (append by default, or replace
+ * `range`). The block's notes are copied, never mutated; group ids get a
+ * per-destination prefix so two placed blocks cannot share a group id.
  * Returns the new/updated state plus the 1-based range of written lines.
  * Does not write the library and does not touch disk by itself.
  */
-export function placeMelodyOnCanvas(state, { session, title, record, section, range }) {
-  const partNotes = melodyBeatNotes(record)
-  const partBreaks = Array.isArray(record.breaks) ? record.breaks : []
-  const partLineObjs = buildLines(partNotes, partBreaks)
-  const partTag = sectionLabel(section)
+export function placeNotesOnCanvas(state, { session, title, bpm, language, notes, breaks, tags, range }) {
+  if (!Array.isArray(notes) || notes.length === 0) throw new Error('没有可写入画布的音符')
+  const partInput = notes.map((note) => ({ ...note }))
+  const partBreaks = Array.isArray(breaks) ? [...breaks] : []
+  const partLineObjs = buildLines(partInput, partBreaks)
+  const partCounts = partLineObjs.map((line) => line.last - line.first + 1)
+  const partTags = alignLineTags(tags, partCounts.length)
 
   if (state === null) {
-    state = createCanvas({ session, title, bpm: record.score.tempo, language: record.language || 'zh' })
+    const partTempo = Number(bpm)
+    state = createCanvas({
+      session,
+      title: title || '未命名画布',
+      bpm: Number.isFinite(partTempo) && partTempo > 0 ? Math.round(partTempo) : 90,
+      language: normalizeLanguage(language) || 'zh',
+    })
   } else {
     pushSnapshot(state, range === undefined ? `生成追加「${title}」` : `生成替换 ${range}`)
     // An empty canvas left by clear still carries the default 90 BPM; adopt the
     // first section's tempo with its title so intent.tempo survives clear -> melody.
     if (state.notes.length === 0) {
       if (title) state.title = title
-      const partTempo = Number(record?.score?.tempo)
+      const partTempo = Number(bpm)
       if (Number.isFinite(partTempo) && partTempo > 0) state.bpm = Math.round(partTempo)
+      if (normalizeLanguage(language) !== '') state.language = normalizeLanguage(language)
     }
   }
 
   const baseBeatsPerBar = state.meter?.[0] ?? 4
   // Shift part so its first note sits at local beat 0 before anchoring on the canvas.
-  const partShift0 = partNotes[0].start
-  const zeroPart = partNotes.map((note) => ({ ...note, start: round3(Math.max(0, note.start - partShift0)) }))
-  const partCounts = partLineObjs.map((line) => line.last - line.first + 1)
-  const partTags = partCounts.map(() => partTag)
+  const partShift0 = partInput[0].start
+  const zeroPart = partInput.map((note) => ({ ...note, start: round3(Math.max(0, note.start - partShift0)) }))
+  const existingLines = buildLines(state.notes, state.breaks)
+  const existingCounts = existingLines.map((line) => line.last - line.first + 1)
+  const existingTags = alignLineTags(state.tags, existingLines.length)
 
   let combinedNotes = []
   let lineCounts = []
-  let tags = []
+  let nextTags = []
   let writtenFrom = 1
 
   if (range === undefined || range === '') {
     const anchor = state.notes.length === 0 ? 0 : nextBarBeats(runEndBeats(state.notes), baseBeatsPerBar)
-    const placed = zeroPart.map((note) => ({ ...note, start: round3(note.start + anchor) }))
-    writtenFrom = buildLines(state.notes, state.breaks).length + 1
+    writtenFrom = existingLines.length + 1
+    const placed = zeroPart.map((note) => ({
+      ...note,
+      start: round3(note.start + anchor),
+      groupId: note.groupId ? `p${writtenFrom}_${note.groupId}` : '',
+    }))
     combinedNotes = [...state.notes.map((note) => ({ ...note })), ...placed]
-    lineCounts = [...buildLines(state.notes, state.breaks).map((l) => l.last - l.first + 1), ...partCounts]
-    tags = [...state.tags, ...partTags]
+    lineCounts = [...existingCounts, ...partCounts]
+    nextTags = [...existingTags, ...partTags]
   } else {
-    const lines = buildLines(state.notes, state.breaks)
-    const sel = resolveRange(range, lines)
+    const sel = resolveRange(range, existingLines)
     const prefixNotes = state.notes.slice(0, sel.first).map((note) => ({ ...note }))
     const suffixNotes = state.notes.slice(sel.last + 1).map((note) => ({ ...note }))
     const prefixAnchor = prefixNotes.length === 0 ? 0 : nextBarBeats(runEndBeats(prefixNotes), baseBeatsPerBar)
-    const placedPart = zeroPart.map((note) => ({ ...note, start: round3(note.start + prefixAnchor) }))
+    writtenFrom = sel.from
+    const placedPart = zeroPart.map((note) => ({
+      ...note,
+      start: round3(note.start + prefixAnchor),
+      groupId: note.groupId ? `p${writtenFrom}_${note.groupId}` : '',
+    }))
 
     let placedSuffix = suffixNotes
     if (suffixNotes.length > 0) {
@@ -291,23 +317,44 @@ export function placeMelodyOnCanvas(state, { session, title, record, section, ra
       placedSuffix = suffixNotes.map((note) => ({ ...note, start: round3(Math.max(0, note.start + suffixShift)) }))
     }
 
-    const prefixLineObjs = lines.slice(0, sel.from - 1)
-    const suffixLineObjs = lines.slice(sel.to)
-    writtenFrom = sel.from
+    const prefixLines = existingLines.slice(0, sel.from - 1)
+    const suffixLines = existingLines.slice(sel.to)
     combinedNotes = [...prefixNotes, ...placedPart, ...placedSuffix]
     lineCounts = [
-      ...prefixLineObjs.map((l) => l.last - l.first + 1),
+      ...prefixLines.map((line) => line.last - line.first + 1),
       ...partCounts,
-      ...suffixLineObjs.map((l) => l.last - l.first + 1),
+      ...suffixLines.map((line) => line.last - line.first + 1),
     ]
-    tags = [...state.tags.slice(0, sel.from - 1), ...partTags, ...state.tags.slice(sel.to)]
+    nextTags = [...existingTags.slice(0, sel.from - 1), ...partTags, ...existingTags.slice(sel.to)]
   }
 
   state.notes = combinedNotes
   state.breaks = breaksFromLineCounts(lineCounts)
-  state.tags = tags
+  state.tags = nextTags
   const writtenTo = writtenFrom + partCounts.length - 1
   return { state, writtenFrom, writtenTo }
+}
+
+/**
+ * Place a generated melody record onto a canvas (append by default, or replace
+ * `range`). Thin wrapper over `placeNotesOnCanvas` kept for existing callers.
+ */
+export function placeMelodyOnCanvas(state, { session, title, record, section, range }) {
+  const partNotes = melodyBeatNotes(record)
+  const partBreaks = Array.isArray(record.breaks) ? record.breaks : []
+  const tag = sectionLabel(section)
+  const partLineCount = buildLines(partNotes, partBreaks).length
+  const tags = Array.from({ length: partLineCount }, () => tag)
+  return placeNotesOnCanvas(state, {
+    session,
+    title,
+    bpm: record.score?.tempo,
+    language: record.language || 'zh',
+    notes: partNotes,
+    breaks: partBreaks,
+    tags,
+    range,
+  })
 }
 
 /**
@@ -367,7 +414,7 @@ export function resolveCanvasRange(range, lines) {
 }
 
 /** Canonical source text for one phrase line: "@start [tag] | 音: ... | 词: ...". */
-function serializeLineSource(tag, notes) {
+export function serializeCanvasLine(tag, notes) {
   const tokens = []
   for (let i = 0; i < notes.length; i++) {
     if (i > 0) {
@@ -386,7 +433,7 @@ function serializeLineSource(tag, notes) {
 /** All phrase lines of a canvas as canonical editable source strings (no line-number gutter). */
 export function canvasSourceLines(state) {
   const lines = buildLines(state.notes, state.breaks)
-  return lines.map((line, index) => serializeLineSource(state.tags[index], state.notes.slice(line.first, line.last + 1)))
+  return lines.map((line, index) => serializeCanvasLine(state.tags[index], state.notes.slice(line.first, line.last + 1)))
 }
 
 const SOURCE_LINE_RE = /^(@\d+(?:\.\d+)?)(?:\s+\[([^\]]*)\])?\s*\|\s*音:\s*(.+?)\s*\|\s*词:\s*(.+)$/
@@ -438,12 +485,17 @@ function canonicalSourceFromParsed(parsed) {
 /** Build canvas notes for one parsed line, reusing pinyin/language hints from an old line. */
 function notesFromParsedLine(parsed, hintNotes, groupPrefix) {
   const hint = Array.isArray(hintNotes) ? hintNotes : []
+  const hintLanguage = hint.map((note) => normalizeLanguage(note?.language)).find(Boolean) ?? ''
   const notes = []
   let groupSerial = 0
   parsed.bareNotes.forEach((bare, index) => {
     const syllable = parsed.syllables[index]
     const old = hint[index]
-    const pinyin = old !== undefined && old.syllable === syllable && typeof old.pinyin === 'string' ? old.pinyin : ''
+    const language = normalizeLanguage(old?.language)
+    const sameLanguage = language === '' || language === hintLanguage
+    const pinyin = old !== undefined && old.syllable === syllable && sameLanguage && typeof old.pinyin === 'string'
+      ? old.pinyin
+      : ''
     let groupId
     if (syllable === '-' && index > 0) {
       groupId = notes[index - 1].groupId
@@ -451,7 +503,6 @@ function notesFromParsedLine(parsed, hintNotes, groupPrefix) {
       groupSerial += 1
       groupId = `${groupPrefix}${groupSerial}`
     }
-    const language = normalizeLanguage(old?.language)
     notes.push({
       midi: bare.midi,
       pitch: pitchName(bare.midi),
@@ -476,7 +527,7 @@ function rebuildFromSource(state, text) {
   const oldNotes = state.notes
   const oldLines = buildLines(oldNotes, state.breaks)
   const oldSources = oldLines.map((line, index) => ({
-    source: serializeLineSource(state.tags[index], oldNotes.slice(line.first, line.last + 1)),
+    source: serializeCanvasLine(state.tags[index], oldNotes.slice(line.first, line.last + 1)),
     notes: oldNotes.slice(line.first, line.last + 1),
   }))
   /** @type {Map<string, object[]>} */
@@ -589,17 +640,24 @@ function applyTextReplacements(text, edits, replaceAllDefault) {
  * failures leave the canvas file and undo snapshots untouched.
  * @returns {{ changedLines: number[] }}
  */
-export function applyCanvasTextEdits(state, { edits = [], replaceAll = false, range, transpose, shift, bpm, title } = {}) {
+export function applyCanvasTextEdits(state, { edits = [], replaceAll = false, syllables, range, transpose, shift, bpm, title } = {}) {
   const textEdits = Array.isArray(edits) ? edits : []
   const hasText = textEdits.length > 0
+  const syllableEdits = syllables === undefined ? [] : syllables
+  if (!Array.isArray(syllableEdits)) throw new Error('canvas_edit 的 syllables 必须是数组，每项 { line, syllables, language? }。')
+  if (syllables !== undefined && syllableEdits.length === 0) throw new Error('canvas_edit 的 syllables 不能是空数组。')
+  const hasSyllables = syllableEdits.length > 0
   const hasTranspose = transpose !== undefined
   const hasShift = shift !== undefined
   const hasTitle = title !== undefined && String(title).trim() !== ''
+  if (hasSyllables && (hasText || hasTranspose || hasShift)) {
+    throw new Error('canvas_edit 不能在同一次调用里混用 syllables 与 old_string/edits/transpose/shift；请分两次调用。')
+  }
   if (hasText && (hasTranspose || hasShift)) {
     throw new Error('canvas_edit 不能在同一次调用里混用 old_string/edits 与 transpose/shift；请分两次调用。')
   }
-  if (!hasText && !hasTranspose && !hasShift && bpm === undefined && !hasTitle) {
-    throw new Error('canvas_edit 需要 old_string/new_string（或 edits）、transpose/shift、bpm、title 至少一项。')
+  if (!hasText && !hasTranspose && !hasShift && !hasSyllables && bpm === undefined && !hasTitle) {
+    throw new Error('canvas_edit 需要 old_string/new_string（或 edits）、syllables、transpose/shift、bpm、title 至少一项。')
   }
   let nextBpm
   if (bpm !== undefined) {
@@ -620,7 +678,55 @@ export function applyCanvasTextEdits(state, { edits = [], replaceAll = false, ra
   let nextBreaks
   let nextTags
 
-  if (hasText) {
+  if (hasSyllables) {
+    const lines = buildLines(state.notes, state.breaks)
+    const notes = state.notes.map((note) => ({ ...note }))
+    const seen = new Set()
+    for (const [index, entry] of syllableEdits.entries()) {
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new Error(`syllables 第 ${index + 1} 项必须是 { line, syllables, language? } 对象。`)
+      }
+      const lineNo = Number(entry.line)
+      if (!Number.isInteger(lineNo) || lineNo < 1 || lineNo > lines.length) {
+        throw new Error(`syllables 第 ${index + 1} 项的 line 必须是 1..${lines.length} 的整数行号（收到 ${JSON.stringify(entry.line)}）；本次编辑未写入。`)
+      }
+      if (seen.has(lineNo)) throw new Error(`syllables 里第 ${lineNo} 行重复了，每行最多给一项。`)
+      seen.add(lineNo)
+      const raw = typeof entry.syllables === 'string' ? entry.syllables.trim() : ''
+      if (raw === '') throw new Error(`syllables 第 ${lineNo} 行的 syllables 必须是非空字符串。`)
+      if (entry.language !== undefined && entry.language !== null && typeof entry.language !== 'string') {
+        throw new Error(`syllables 第 ${lineNo} 行的 language 必须是语言短码字符串（如 "zh"、"en"）。`)
+      }
+      const sel = resolveRange(`p${lineNo}`, lines)
+      const lineNotes = notes.slice(sel.first, sel.last + 1)
+      const template = lineNotes.map((note) => note.syllable ?? '')
+      const tokens = raw.split(/\s+/).filter(Boolean)
+      const expanded = expandSyllables(tokens, template)
+      if (expanded === null) {
+        const count = lineNotes.length
+        const slots = template.filter((syllable) => syllable !== '-').length
+        const choices = slots < count && slots > 0
+          ? `每音一个（含 "-"）共 ${count} 个，或只写 ${slots} 个发声位（系统按「词」原位补 "-"）`
+          : `每音一个（含 "-"）共 ${count} 个`
+        throw new Error(`syllables 第 ${lineNo} 行有 ${count} 个音符，但给了 ${tokens.length} 个音节；须一音符一个（${choices}）。本次编辑未写入。`)
+      }
+      const lineLanguage = normalizeLanguage(entry.language)
+        || lineNotes.map((note) => normalizeLanguage(note.language)).find(Boolean)
+        || normalizeLanguage(state.language)
+        || 'zh'
+      for (const [k, token] of expanded.entries()) {
+        if (isZhLanguage(lineLanguage) && HANZI.test(token)) {
+          throw new Error(`syllables 第 ${lineNo} 行第 ${k + 1} 个音节是汉字 ${JSON.stringify(token)}；zh 须写无声调拼音（例如 "hang"），其它语言写对应演唱音节。本次编辑未写入。`)
+        }
+        notes[sel.first + k] = { ...notes[sel.first + k], pinyin: token }
+      }
+    }
+    nextNotes = notes
+    nextBreaks = state.breaks
+    nextTags = state.tags
+    snapshotLabel = '修改行音节'
+    changedLines = [...seen].sort((a, b) => a - b)
+  } else if (hasText) {
     const text = applyTextReplacements(beforeLines.join('\n'), textEdits, replaceAll === true)
     const rebuilt = rebuildFromSource(state, text)
     nextNotes = rebuilt.notes
@@ -686,10 +792,32 @@ function cachedLineSyllables(notes, line) {
 }
 
 /**
- * Resolve per-line syllables for canvas singing, reusing cached LLM-written
- * pinyin for lines omitted from `lyrics` (or whose syllables are blank).
+ * A line whose written `syllable` tokens are themselves explicit singing
+ * syllables (no hanzi for a zh line, e.g. an English line imported with
+ * syllable words) needs no separate cache entry.
+ */
+function lexicalLineSyllables(notes, line, songLanguage) {
+  const slice = notes.slice(line.first, line.last + 1)
+  const effectiveLanguage = slice.map((note) => normalizeLanguage(note.language)).find(Boolean)
+    || normalizeLanguage(songLanguage)
+    || 'zh'
+  const tokens = []
+  for (const [index, note] of slice.entries()) {
+    const token = typeof note.syllable === 'string' ? note.syllable.trim() : ''
+    if (token === '') return null
+    if (index === 0 && token === '-') return null
+    if (token !== '-' && isZhLanguage(effectiveLanguage) && HANZI.test(token)) return null
+    tokens.push(token)
+  }
+  return tokens
+}
+
+/**
+ * Resolve per-line syllables for canvas singing, reusing cached confirmed
+ * syllables for lines omitted from `lyrics` (or whose syllables are blank),
+ * then falling back to non-hanzi written syllables.
  * Returns `{ lines, updates: Map<noteIndex, string>, missing: number[] }`.
- * No G2P: every returned syllable is either `'-'` or pinyin previously given by the model.
+ * No G2P: every returned syllable is either `'-'` or an explicit token.
  */
 export function canvasSyllables(state, rangeOpt, lyrics) {
   const lines = canvasLines(state)
@@ -729,12 +857,17 @@ export function canvasSyllables(state, rangeOpt, lyrics) {
     const cached = cachedLineSyllables(state.notes, line)
     if (cached !== null) {
       outLines.push({ line: lineNo, syllables: cached.join(' ') })
+      continue
+    }
+    const lexical = lexicalLineSyllables(state.notes, line, state.language)
+    if (lexical !== null) {
+      outLines.push({ line: lineNo, syllables: lexical.join(' ') })
     } else {
       missing.push(lineNo)
     }
   }
   if (missing.length > 0) {
-    throw new Error(`第 ${missing.join('、')} 行还没有已缓存的拼音音节（或改过音符结构需重填）。请为这些行传 lines: [{ line, syllables }]，按画布「词」行把汉字换成无声调拼音；可只写非 "-" 发声位（系统自动原位补 "-"），也可写满每音一个（含 "-"）（SP=休止，AP=气口）。`)
+    throw new Error(`第 ${missing.join('、')} 行还没有已确认的演唱音节（或改过音符/歌词后需要重填）。请为这些行传 lines: [{ line, syllables }]，显式给出每个音符的演唱音节（zh 写无声调拼音，en 写英文音节；可只写非 "-" 发声位由系统原位补 "-"，也可写满每音一个含 "-"；SP=休止，AP=气口）。校验通过后会缓存在画布上，之后改词/改音只需重填对应行。`)
   }
   return { lines: outLines, updates, range: `p${sel.from}..p${sel.to}`, first: sel.first, last: sel.last }
 }
@@ -792,7 +925,7 @@ export function renderCanvasView(state, { range, maxLines, onlyLines } = {}) {
     prevLineNo = lineNo
     const line = lines[lineNo - 1]
     const rowNotes = state.notes.slice(line.first, line.last + 1)
-    rows.push(`${lineNo}→ ${serializeLineSource(state.tags[lineNo - 1], rowNotes)}`)
+    rows.push(`${lineNo}→ ${serializeCanvasLine(state.tags[lineNo - 1], rowNotes)}`)
   }
   const tail = []
   const omitted = targets.length - selectedLineNumbers.length
