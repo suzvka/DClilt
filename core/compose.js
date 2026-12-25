@@ -371,7 +371,9 @@ export function composeSummary({ song, created, warnings }) {
     songId: song.id,
     title: song.title,
     notes: song.score !== undefined ? docNotes(song.score).length : (song.noteCount ?? song.notes?.length ?? 0),
-    lines: song.lines.length,
+    lines: Array.isArray(song.lines)
+      ? song.lines.length
+      : (song.noteCount === 0 ? 0 : (Array.isArray(song.breaks) ? song.breaks.length + 1 : 0)),
     durationSec: song.durationSec,
     created,
     ...(warnings.length === 0 ? {} : { warning: warnings.join(' ') }),

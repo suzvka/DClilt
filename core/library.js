@@ -109,7 +109,7 @@ export function readConfig() {
   if (!existsSync(path)) {
     const initial = normalizeConfig(DEFAULT_CONFIG)
     ensureDir()
-    writeJson(path, initial)
+    writeJsonAtomic(path, initial)
     return initial
   }
   try {
@@ -124,18 +124,8 @@ export function readConfig() {
 /** @param {Partial<typeof DEFAULT_CONFIG>} patch */
 export function writeConfig(patch) {
   const next = normalizeConfig({ ...readConfig(), ...patch })
-  writeJson(join(svsHome(), 'config.json'), next)
+  writeJsonAtomic(join(svsHome(), 'config.json'), next)
   return next
-}
-
-/**
- * @param {string} path
- * @param {unknown} value
- */
-function writeJson(path, value) {
-  const tmp = `${path}.${process.pid}.tmp`
-  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
-  renameSync(tmp, path)
 }
 
 /** Longest title an agent or a human may set. */

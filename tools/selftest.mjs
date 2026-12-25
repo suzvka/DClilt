@@ -18,7 +18,7 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -1815,10 +1815,13 @@ try {
       const second = migrations.runStartupMigrations()
       assert.deepEqual(second.migrated.map((entry) => entry.id), ['sq_lgbad'])
       assert.deepEqual(second.failed, [])
+      assert.equal(second.backup, 'backups/library.v7.json', 'later starts keep the original backup pointer')
+      assert.equal(second.fromVersion, 7)
       assert.equal(existsSync(quarantinePath), false)
       assert.equal(library.getSong('sq_lgbad').title, 'Test Song')
       status = migrations.readMigrationStatus()
       assert.equal(status.pending, 0)
+      assert.equal(status.backup, 'backups/library.v7.json')
     } finally {
       cleanupMigrationArtifacts()
     }
@@ -1891,6 +1894,151 @@ try {
       rmSync(join(migrationRoot, 'scores', 'sq_old.osr'), { force: true })
       writeFileSync(migrationLibraryPath, originalLibraryText, 'utf8')
     }
+  })
+  await check('quarantine retries keep the report stable, leave library.json alone and are skipped by read-only starts', async () => {
+    legacyIds.add('sq_lgkeep')
+    const record = legacyRecord('sq_lgkeep', { score: flatLegacyScore(), breaks: [8] })
+    try {
+      writeFileSync(migrationLibraryPath, JSON.stringify({ version: 7, songs: [record] }), 'utf8')
+      const migrated = migrations.runStartupMigrations()
+      assert.equal(migrated.backup, 'backups/library.v7.json')
+      const libraryAfterMigrate = readFileSync(migrationLibraryPath, 'utf8')
+      const quarantineDir = join(migrationRoot, 'quarantine')
+      mkdirSync(quarantineDir, { recursive: true })
+      const stuckPath = join(quarantineDir, 'sq_stuck.json')
+      writeFileSync(stuckPath, JSON.stringify({
+        id: 'sq_stuck',
+        title: '卡住的旧曲',
+        sourceVersion: 7,
+        reason: 'old failure',
+        quarantinedAt: '2026-01-01T00:00:00.000Z',
+        song: { id: 'sq_stuck', title: '卡住的旧曲', score: { version: 1, name: 'x', tempo: 120, ticksPerBeat: 1000, notes: [{ midi: 999, start: 0, length: 1000, lyric: '啊' }] } },
+      }), 'utf8')
+      const first = migrations.runStartupMigrations()
+      assert.equal(first.failed.length, 1)
+      assert.equal(first.backup, 'backups/library.v7.json', 'the backup pointer survives later starts')
+      assert.equal(first.fromVersion, 7)
+      assert.equal(readFileSync(migrationLibraryPath, 'utf8'), libraryAfterMigrate, 'a failed retry must not rewrite library.json')
+      const reportPath = join(migrationRoot, 'migration-report.json')
+      const reportText = readFileSync(reportPath, 'utf8')
+      assert.match(reportText, /"backup": "backups\/library\.v7\.json"/)
+      const stuckTextAfterFirst = readFileSync(stuckPath, 'utf8')
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      const second = migrations.runStartupMigrations()
+      assert.equal(second.failed.length, 1)
+      assert.equal(readFileSync(reportPath, 'utf8'), reportText, 'an unchanged retry result must not rewrite the report')
+      assert.equal(readFileSync(stuckPath, 'utf8'), stuckTextAfterFirst, 'an unchanged quarantine wrapper must not be rewritten')
+      // Read-only starts never take the lock or retry quarantine files.
+      const readonly = migrations.runStartupMigrations({ retryQuarantine: false })
+      assert.equal(readonly.skipped, true)
+      assert.equal(readonly.pending, 1)
+      assert.equal(existsSync(join(migrationRoot, '.migration.lock')), false)
+      assert.equal(existsSync(stuckPath), true)
+      // A stale lock (its holder timestamp expired) is taken over instead of blocking startup.
+      writeFileSync(join(migrationRoot, '.migration.lock'), JSON.stringify({ pid: 1, token: 'stale', at: Date.now() - 600_000 }), 'utf8')
+      const afterStale = migrations.runStartupMigrations()
+      assert.equal(afterStale.skipped, undefined)
+      assert.equal(existsSync(join(migrationRoot, '.migration.lock')), false)
+    } finally {
+      cleanupMigrationArtifacts()
+    }
+  })
+  await check('a quarantined song whose id matches a live song never overwrites the live score', () => {
+    legacyIds.add('sq_lgclash')
+    const record = legacyRecord('sq_lgclash', { score: flatLegacyScore(), breaks: [8] })
+    try {
+      writeFileSync(migrationLibraryPath, JSON.stringify({ version: 7, songs: [record] }), 'utf8')
+      migrations.runStartupMigrations()
+      const osrPath = join(migrationRoot, 'scores', 'sq_lgclash.osr')
+      const live = JSON.parse(readFileSync(osrPath, 'utf8'))
+      vocalNotesOf(live)[0].midi = 72
+      writeFileSync(osrPath, JSON.stringify(live), 'utf8')
+      const staleScore = flatLegacyScore()
+      staleScore.notes = staleScore.notes.map((note) => ({ ...note, midi: 60 }))
+      mkdirSync(join(migrationRoot, 'quarantine'), { recursive: true })
+      const qPath = join(migrationRoot, 'quarantine', 'sq_lgclash.json')
+      writeFileSync(qPath, JSON.stringify({
+        id: 'sq_lgclash',
+        title: '旧副本',
+        sourceVersion: 7,
+        reason: '旧数据待恢复',
+        quarantinedAt: '2026-01-01T00:00:00.000Z',
+        song: legacyRecord('sq_lgclash', { score: staleScore, breaks: [8] }),
+      }), 'utf8')
+      const result = migrations.runStartupMigrations()
+      assert.deepEqual(result.migrated, [])
+      assert.equal(result.failed.length, 1)
+      assert.match(result.failed[0].reason, /冲突/)
+      assert.equal(existsSync(qPath), true, 'the quarantined file stays for manual recovery')
+      const osrAfter = JSON.parse(readFileSync(osrPath, 'utf8'))
+      assert.equal(vocalNotesOf(osrAfter)[0].midi, 72, 'the live score is untouched')
+      assert.equal(library.getSong('sq_lgclash').notes[0].midi, 72)
+    } finally {
+      cleanupMigrationArtifacts()
+    }
+  })
+  await check('two failing legacy records with the same id are quarantined as separate files', () => {
+    legacyIds.add('sq_lgtwice')
+    const scoreA = flatLegacyScore()
+    scoreA.notes = scoreA.notes.map((note, index) => (index === 0 ? { ...note, midi: 999 } : note))
+    const scoreB = flatLegacyScore()
+    scoreB.notes = scoreB.notes.map((note, index) => (index === 1 ? { ...note, midi: 900 } : note))
+    const first = legacyRecord('sq_lgtwice', { score: scoreA, breaks: [8], title: '坏曲 A' })
+    const second = legacyRecord('sq_lgtwice', { score: scoreB, breaks: [8], title: '坏曲 B' })
+    try {
+      writeFileSync(migrationLibraryPath, JSON.stringify({ version: 7, songs: [first, second] }), 'utf8')
+      const result = migrations.runStartupMigrations()
+      assert.equal(result.failed.length, 2)
+      const files = readdirSync(join(migrationRoot, 'quarantine')).filter((name) => name.startsWith('sq_lgtwice'))
+      assert.equal(files.length, 2, 'both failures keep their own file')
+      const titles = files
+        .map((name) => JSON.parse(readFileSync(join(migrationRoot, 'quarantine', name), 'utf8')).title)
+        .sort()
+      assert.deepEqual(titles, ['坏曲 A', '坏曲 B'])
+      assert.equal(existsSync(join(migrationRoot, 'scores', 'sq_lgtwice.osr')), false)
+    } finally {
+      cleanupMigrationArtifacts()
+    }
+  })
+  await check('canvas save round-trips StudioNote ids and extension fields', () => {
+    legacyCanvasKey = canvasModule.sessionKey('canvas-extension-keep')
+    try {
+      const state = canvasModule.createCanvas({ session: 'canvas-extension-keep', title: '扩展字段', bpm: 90, language: 'zh' })
+      state.notes = [
+        { midi: 60, pitch: 'C4', start: 0, dur: 1, syllable: '风', pinyin: 'feng', groupId: 'g1' },
+        { midi: 62, pitch: 'D4', start: 1, dur: 1, syllable: '雨', pinyin: 'yu', groupId: 'g2' },
+      ]
+      canvasModule.writeCanvas(state)
+      const osrPath = join(migrationRoot, 'canvas', `${legacyCanvasKey}.osr`)
+      const osr = JSON.parse(readFileSync(osrPath, 'utf8'))
+      const notes = vocalNotesOf(osr)
+      notes[0].id = 'custom-1'
+      notes[0].syllable = { phonemes: ['f', 'eng'] }
+      writeFileSync(osrPath, JSON.stringify(osr), 'utf8')
+      const reopened = canvasModule.readCanvas('canvas-extension-keep')
+      assert.equal(reopened.notes[0].syllable, '风')
+      reopened.notes[1].pinyin = 'yv'
+      canvasModule.writeCanvas(reopened)
+      const kept = vocalNotesOf(JSON.parse(readFileSync(osrPath, 'utf8')))
+      assert.equal(kept[0].id, 'custom-1', 'the note id survives a canvas save')
+      assert.deepEqual(kept[0].syllable, { phonemes: ['f', 'eng'] }, 'the structured syllable spec survives')
+      assert.equal(kept[0].lyric, '风')
+      assert.equal(kept[1].pinyin, 'yv')
+      assert.equal(kept[1].lyric, '雨')
+    } finally {
+      cleanupMigrationArtifacts()
+    }
+  })
+  await check('persistedSong keeps breaks on manifest records without noteCount and composeSummary reads manifest shapes', async () => {
+    const { persistedSong } = await import('../core/document.js')
+    const { composeSummary } = await import('../core/compose.js')
+    const manifestOnly = { id: 'sq_metaonly', formatVersion: 8, scorePath: 'scores/sq_metaonly.osr', breaks: [4, 8], title: 'meta' }
+    const persisted = persistedSong(manifestOnly)
+    assert.deepEqual(persisted.breaks, [4, 8])
+    assert.equal(persisted.noteCount, 0)
+    const summary = composeSummary({ song: manifestOnly, created: false, warnings: [] })
+    assert.equal(summary.lines, 3)
+    assert.equal(summary.notes, 0)
   })
 
   console.log('\ncommand parsing')

@@ -37,10 +37,13 @@ export { ERROR_CODES, svsError } from './errors.js'
  *   mediaUrl?: (name: string) => string,
  *   effect?: (fn: () => any) => () => void,
  *   jobs?: ReturnType<typeof createJobs>,
+ *   retryQuarantine?: boolean,
  * }} [options]
  *   `dataDir` overrides the library location, `mediaUrl` turns a stored file
  *   name into a URL the base can serve, `effect` ties each registration to the
- *   host's lifecycle (the default runs it immediately and keeps the disposer).
+ *   host's lifecycle (the default runs it immediately and keeps the disposer),
+ *   `retryQuarantine: false` (read-only process starts) skips retrying
+ *   quarantined songs so reads never take the migration lock or rewrite files.
  * @returns {{
  *   service: SvsService,
  *   jobs: ReturnType<typeof createJobs>,
@@ -49,10 +52,10 @@ export { ERROR_CODES, svsError } from './errors.js'
  *   dispose: () => void,
  * }}
  */
-export function createSvs({ dataDir, mediaUrl, effect, jobs } = {}) {
+export function createSvs({ dataDir, mediaUrl, effect, jobs, retryQuarantine = true } = {}) {
   if (dataDir !== undefined) configure({ dataDir })
   // Convert legacy libraries/canvases once before any tool or route is served.
-  runStartupMigrations()
+  runStartupMigrations({ retryQuarantine })
 
   /** @type {Array<() => void>} */
   const disposers = []

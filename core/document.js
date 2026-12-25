@@ -142,7 +142,7 @@ function normalizeStudioNotes(notes, { ppq = DOC_TICKS_PER_BEAT } = {}) {
 }
 
 /** Convert legacy beat notes (`start/dur` in beats, `syllable`) to StudioNotes. */
-function studioNotesFromBeatNotes(beatNotes, { ppq = DOC_TICKS_PER_BEAT } = {}) {
+export function studioNotesFromBeatNotes(beatNotes, { ppq = DOC_TICKS_PER_BEAT } = {}) {
   const safePpq = positive(ppq, DOC_TICKS_PER_BEAT)
   const out = []
   let serial = 0
@@ -251,7 +251,7 @@ export function normalizeScoreDoc(doc, options = {}) {
       const notes = Array.isArray(doc.notes) ? doc.notes : []
       const looksLikeBeatNotes = notes.length > 0
         && notes.every((note) => note !== null && typeof note === 'object')
-        && notes.some((note) => typeof note.dur === 'number' && typeof note.length !== 'number' && typeof note.lyric !== 'string')
+        && notes.some((note) => typeof note.dur === 'number' && typeof note.length !== 'number')
       const converted = looksLikeBeatNotes
         ? studioNotesFromBeatNotes(notes, { ppq: positive(doc.ticksPerBeat, DOC_TICKS_PER_BEAT) })
         : notes
@@ -259,7 +259,7 @@ export function normalizeScoreDoc(doc, options = {}) {
         name: options.name ?? doc.name,
         tempo: options.tempo ?? doc.tempo,
         ticksPerBeat: positive(doc.ticksPerBeat, DOC_TICKS_PER_BEAT),
-        language: options.language ?? '',
+        language: options.language ?? doc.language ?? '',
       })
     }
     throw new Error('score must be a StudioDoc v2 with tracks')
@@ -563,11 +563,20 @@ export function persistedSong(song) {
   delete copy.phrases
   delete copy.score
   const hasScore = song.score !== null && typeof song.score === 'object'
-  const noteCount = hasScore ? docNotes(song.score).length : (Number.isInteger(song.noteCount) ? song.noteCount : 0)
-  copy.noteCount = noteCount
-  copy.breaks = Array.isArray(song.breaks)
-    ? normalizeBreaks(song.breaks, noteCount)
-    : normalizeBreaks(song.lines !== undefined ? breaksOfLines(song.lines) : [], noteCount)
+  if (hasScore || Number.isInteger(song.noteCount)) {
+    copy.noteCount = hasScore ? docNotes(song.score).length : song.noteCount
+    copy.breaks = normalizeBreaks(
+      Array.isArray(song.breaks) ? song.breaks : breaksOfLines(song.lines),
+      copy.noteCount,
+    )
+  } else {
+    // Manifest record without a note count: keep positive stored breaks
+    // instead of filtering every entry out against an unknown count.
+    copy.noteCount = 0
+    copy.breaks = Array.isArray(song.breaks)
+      ? [...new Set(song.breaks.map(Number).filter((value) => Number.isInteger(value) && value > 0))].sort((a, b) => a - b)
+      : normalizeBreaks(breaksOfLines(song.lines), 0)
+  }
   copy.scorePath = typeof song.scorePath === 'string' && song.scorePath !== ''
     ? song.scorePath
     : (typeof song.id === 'string' && song.id !== '' ? songScoreRelativePath(song.id) : undefined)

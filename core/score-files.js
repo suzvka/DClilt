@@ -10,7 +10,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, resolve, sep } from 'node:path'
 import { deserializeOsr, serializeOsr } from '@yungui/omni-score'
 import { ERROR_CODES, svsError } from './errors.js'
@@ -91,7 +91,7 @@ export function readScoreFile(filePath, label) {
     text = readFileSync(filePath, 'utf8')
   } catch (error) {
     if (error?.code === 'ENOENT') {
-      throw svsError(ERROR_CODES.NOT_FOUND, `${label}: 乐谱文件不存在（${filePath}）`)
+      throw svsError(ERROR_CODES.NOT_FOUND, `${label}: 乐谱文件不存在（${filePath}）；若搬迁后的乐谱丢失，可从 backups/ 备份重新恢复`)
     }
     throw svsError(ERROR_CODES.INVALID, `${label}: 无法读取乐谱文件（${filePath}）：${error instanceof Error ? error.message : String(error)}`)
   }
@@ -115,22 +115,25 @@ export function writeScoreFile(filePath, doc, label = 'score') {
   } catch (error) {
     throw svsError(ERROR_CODES.INVALID, `${label}: 乐谱内容不合法：${error instanceof Error ? error.message : String(error)}`)
   }
-  mkdirSync(dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
-  writeFileSync(tmp, text, 'utf8')
-  renameSync(tmp, filePath)
+  writeTextAtomic(filePath, text)
 }
 
 /**
- * Atomically write UTF-8 text (temp file + rename).
+ * Atomically write UTF-8 text (temp file + rename). The temp file is removed
+ * when anything fails, so a busy target on Windows leaves no litter behind.
  * @param {string} filePath
  * @param {string} text
  */
 export function writeTextAtomic(filePath, text) {
   mkdirSync(dirname(filePath), { recursive: true })
   const tmp = `${filePath}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
-  writeFileSync(tmp, text, 'utf8')
-  renameSync(tmp, filePath)
+  try {
+    writeFileSync(tmp, text, 'utf8')
+    renameSync(tmp, filePath)
+  } catch (error) {
+    try { rmSync(tmp, { force: true }) } catch { /* best effort */ }
+    throw error
+  }
 }
 
 /** @param {string} filePath @param {unknown} value */

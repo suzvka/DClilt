@@ -119,10 +119,11 @@ for (let index = 0; index < argv.length; index++) {
   }
 }
 
+/** Ops that only read state: they skip quarantine retries at startup. */
+const READ_ONLY_OPS = new Set(['capabilities', 'songs', 'song', 'export.midi', 'config.get', 'voicebanks', 'usage', 'media.usage'])
+
 let svs
 try {
-  svs = createSvs(dataDir === undefined ? {} : { dataDir })
-  seedExamples()
   const input = await stdinText()
   let request
   try {
@@ -130,6 +131,11 @@ try {
   } catch {
     throw svsError(ERROR_CODES.INVALID, 'the request body is not valid JSON')
   }
+  svs = createSvs({
+    ...(dataDir === undefined ? {} : { dataDir }),
+    retryQuarantine: !READ_ONLY_OPS.has(request?.op),
+  })
+  seedExamples()
   const value = await dispatch(svs, request)
   process.stdout.write(JSON.stringify({ ok: true, value }))
 } catch (error) {

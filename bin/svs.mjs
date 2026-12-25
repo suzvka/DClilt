@@ -68,6 +68,26 @@ function config([verb, key, value, ...extra]) {
 
 const STREAMED = Symbol('streamed')
 
+/**
+ * Whether this invocation only reads library data. Read-only starts skip
+ * quarantined-song retries: no migration lock and no writes at startup.
+ */
+function isReadOnlyInvocation(argv) {
+  const [verb] = argv
+  if (verb === undefined || verb === 'help' || verb === '--help' || verb === '-h') return true
+  if (verb === 'catalog' || verb === 'config') return true
+  if (verb === 'tool' || verb === 'sing') return false
+  let positional
+  try { positional = parseTokens(normalizeArgv(argv)).positional } catch { return false }
+  const [group, action] = positional
+  return group === 'help' || group === 'caps' || group === 'audio' || group === 'usage' ||
+    (group === 'guide' && action !== 'install' && action !== 'remove') ||
+    (group === 'song' && (action === 'list' || action === 'show' || action === 'brief')) ||
+    (group === 'lyrics' && action === 'show') ||
+    (group === 'notes' && action === 'show') ||
+    ((group === 'annotations' || group === 'annotation') && action === 'show')
+}
+
 async function execute(svs, [verb, ...args]) {
   if (verb === 'catalog') return svs.tools.map(({ name, description, parameters }) => ({ name, description, parameters }))
   if (verb === 'config') return config(args.filter(x => x !== '--json'))
@@ -128,7 +148,7 @@ let svs
 try {
   const dir = argv[0] === '--data-dir' ? argv.splice(0, 2)[1] : svsHome()
   if (!dir) throw Error('Missing data directory')
-  svs = createSvs({ dataDir: resolve(dir) })
+  svs = createSvs({ dataDir: resolve(dir), retryQuarantine: !isReadOnlyInvocation(argv) })
   seedExamples()
   if (['catalog', 'config', 'tool', 'sing'].includes(argv[0])) {
     const out = await execute(svs, argv)

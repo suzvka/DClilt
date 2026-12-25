@@ -5,23 +5,26 @@
  * - Library songs are converted one by one into `scores/<id>.osr`; a record
  *   that fails conversion is moved out of the active manifest into
  *   `quarantine/<id>.json` and listed in `migration-report.json`.
- * - Quarantine files are retried on every 0.3.x start, so fixes in later
- *   patch releases can recover old songs without losing their original data.
+ * - Quarantine files are retried on later 0.3.x starts that may write (and on
+ *   explicit retry requests), so fixes in patch releases can recover old songs
+ *   without losing their original data; a retry that fails again leaves every
+ *   file (quarantine wrapper, library, report) untouched.
  * - Legacy session canvases are converted in place to `canvas/<key>.osr` plus
  *   version-2 metadata; their old undo snapshots are dropped on migration.
  * - Before changing `library.json` for the first time, its original bytes are
  *   copied to `backups/library.v<old>.json` (never overwritten afterwards).
  * - Migration runs once at startup under a cross-process lock, before tools or
- *   HTTP routes are served; reads never trigger writes.
+ *   HTTP routes are served; read-only starts never take the lock or run
+ *   quarantine retries, and a locked run degrades to skipped instead of failing.
  *
  * @module svs/core/migrations
  */
 
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import {
   closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
 } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { LIBRARY_VERSION, svsHome } from './library.js'
 import {
   DEFAULT_LANGUAGE, normalizeLanguage,
@@ -37,7 +40,7 @@ import {
 /** Canvas metadata version written/migrated here (kept in sync with canvas.js). */
 const CANVAS_VERSION = 2
 
-const LOCK_STALE_MS = 120_000
+const LOCK_STALE_MS = 300_000
 const LOCK_WAIT_MS = 15_000
 
 /** @param {unknown} value @param {number} fallback */
@@ -77,27 +80,39 @@ function isMigratedRecord(record) {
 }
 
 /**
- * Acquire the cross-process migration lock (`.migration.lock`).
+ * Try to take the cross-process migration lock (`.migration.lock`), waiting up
+ * to LOCK_WAIT_MS. Returns the release function, or null when another process
+ * held the lock for the whole wait — callers then skip the migration instead
+ * of failing startup.
  * @param {string} root
- * @returns {() => void} release function
+ * @returns {(() => void) | null}
  */
-function acquireLock(root) {
+function tryAcquireLock(root) {
   mkdirSync(root, { recursive: true })
   const lockPath = join(root, '.migration.lock')
+  const token = randomBytes(8).toString('hex')
   const started = Date.now()
   for (;;) {
     try {
       const fd = openSync(lockPath, 'wx')
-      writeFileSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }), 'utf8')
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, token, at: Date.now() }), 'utf8')
       closeSync(fd)
       return () => {
-        try { rmSync(lockPath, { force: true }) } catch { /* best effort */ }
+        try {
+          const holder = JSON.parse(readFileSync(lockPath, 'utf8'))
+          if (holder?.token === token) rmSync(lockPath, { force: true })
+        } catch { /* best effort: lock gone or taken over */ }
       }
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error
       let stale = false
       try {
-        stale = Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS
+        const stat = statSync(lockPath)
+        stale = Date.now() - stat.mtimeMs > LOCK_STALE_MS
+        if (!stale) {
+          const heldAt = Number(JSON.parse(readFileSync(lockPath, 'utf8'))?.at)
+          if (Number.isFinite(heldAt)) stale = Date.now() - heldAt > LOCK_STALE_MS
+        }
       } catch {
         continue
       }
@@ -105,9 +120,7 @@ function acquireLock(root) {
         try { rmSync(lockPath, { force: true }) } catch { /* raced with another waiter */ }
         continue
       }
-      if (Date.now() - started > LOCK_WAIT_MS) {
-        throw new Error('另一个 DClilt 进程正在迁移曲库，请稍后重试。')
-      }
+      if (Date.now() - started > LOCK_WAIT_MS) return null
       sleepSync(50)
     }
   }
@@ -328,14 +341,54 @@ export function convertLegacyCanvasRecord(parsed, key) {
 
 /* ----------------------------------------------------------- file helpers */
 
-/** @param {string} rawSong @param {unknown} record @returns {string} */
-function quarantineFileName(record, rawText) {
+/** @param {string} quarantineDir @param {unknown} record @param {string} rawText */
+function quarantineFileName(quarantineDir, record, rawText) {
+  const hash = createHash('sha256').update(String(rawText)).digest('hex').slice(0, 8)
   const id = isObject(record) && typeof record.id === 'string' ? record.id : ''
+  let candidate
   try {
-    if (id !== '') return `${songScoreRelativePath(id).slice('scores/'.length, -'.osr'.length)}.json`
+    if (id !== '') candidate = `${songScoreRelativePath(id).slice('scores/'.length, -'.osr'.length)}.json`
   } catch { /* fall through to hash name */ }
-  const hash = createHash('sha256').update(String(rawText)).digest('hex').slice(0, 10)
-  return `unknown-${hash}.json`
+  if (candidate === undefined) return `unknown-${hash}.json`
+  // Same id with different content must not overwrite the earlier quarantined record.
+  const target = join(quarantineDir, candidate)
+  if (!existsSync(target)) return candidate
+  try {
+    const existing = JSON.parse(readFileSync(target, 'utf8'))
+    const song = isObject(existing) && Object.hasOwn(existing, 'song') ? existing.song : existing
+    if (canonicalJson(song) === canonicalJson(record)) return candidate
+  } catch { /* unreadable entry: keep it and pick a fresh name */ }
+  return `${candidate.slice(0, -'.json'.length)}-${hash}.json`
+}
+
+/** @param {unknown} raw @param {number} sourceVersion @param {string} reason */
+function quarantinePayload(raw, sourceVersion, reason) {
+  return {
+    id: isObject(raw) && typeof raw.id === 'string' ? raw.id : null,
+    title: titleOfRecord(raw),
+    sourceVersion,
+    reason,
+    quarantinedAt: new Date().toISOString(),
+    song: raw,
+  }
+}
+
+/**
+ * Write a quarantine wrapper only when its content would change (`quarantinedAt`
+ * aside), so a startup retry that fails again never touches the disk.
+ * @param {string} root @param {string} relativeFile @param {object} payload
+ */
+function writeQuarantineEntry(root, relativeFile, payload) {
+  const path = join(root, relativeFile)
+  try {
+    const existing = JSON.parse(readFileSync(path, 'utf8'))
+    if (isObject(existing)
+      && canonicalJson({ ...existing, quarantinedAt: null }) === canonicalJson({ ...payload, quarantinedAt: null })) {
+      return
+    }
+  } catch { /* missing or unreadable: write it */ }
+  mkdirSync(dirname(path), { recursive: true })
+  writeJsonAtomic(path, payload)
 }
 
 /** @param {unknown} value */
@@ -373,12 +426,15 @@ function backupCanvasBaseline(root, key) {
  * Quick scan deciding whether any migration work exists, without taking the
  * lock or creating files. Keeps every normal read-only CLI start cheap.
  * @param {string} root
+ * @param {{ retryQuarantine?: boolean }} [options]
  */
-function quickNeedsWork(root) {
-  const quarantineDir = quarantineDirOf(root)
-  try {
-    if (existsSync(quarantineDir) && readdirSync(quarantineDir).some((name) => name.endsWith('.json'))) return true
-  } catch { return true }
+function quickNeedsWork(root, { retryQuarantine = true } = {}) {
+  if (retryQuarantine) {
+    const quarantineDir = quarantineDirOf(root)
+    try {
+      if (existsSync(quarantineDir) && readdirSync(quarantineDir).some((name) => name.endsWith('.json'))) return true
+    } catch { return true }
+  }
   const libraryPath = join(root, 'library.json')
   if (existsSync(libraryPath)) {
     try {
@@ -428,23 +484,44 @@ function readExistingReport(root) {
   }
 }
 
+/** Stable JSON for comparing structures regardless of key order. */
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  if (isObject(value)) {
+    return `{${Object.keys(value)
+      .filter((key) => value[key] !== undefined)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
+      .join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
+/** Whether two reports describe the same state (ignoring the `at` stamp). */
+function sameReport(a, b) {
+  if (!isObject(a) || !isObject(b)) return false
+  return canonicalJson({ ...a, at: null }) === canonicalJson({ ...b, at: null })
+}
+
 /**
  * Run all startup migrations once. Cheap no-op when the data directory is
  * already in the current storage format.
  *
+ * @param {{ retryQuarantine?: boolean }} [options] `retryQuarantine: false`
+ *   (read-only starts) leaves quarantined songs untouched: no lock, no
+ *   retry and no writes.
  * @returns {object} report summary (also written to `migration-report.json` when work happened)
  */
-export function runStartupMigrations() {
+export function runStartupMigrations({ retryQuarantine = true } = {}) {
   const root = svsHome()
-  if (!quickNeedsWork(root)) {
-    const existing = readExistingReport(root)
-    return {
-      skipped: true,
-      pending: readMigrationStatus().pending,
-      report: existing,
-    }
-  }
-  const release = acquireLock(root)
+  const skipped = () => ({
+    skipped: true,
+    pending: readMigrationStatus().pending,
+    report: readExistingReport(root),
+  })
+  if (!quickNeedsWork(root, { retryQuarantine })) return skipped()
+  const release = tryAcquireLock(root)
+  if (release === null) return { ...skipped(), lockBusy: true }
   try {
     return runMigrationsUnderLock(root)
   } finally {
@@ -457,19 +534,21 @@ function runMigrationsUnderLock(root) {
   const report = emptyReport()
   const quarantineDir = quarantineDirOf(root)
   const existingReport = readExistingReport(root)
-  let workDone = false
+  if (isObject(existingReport)) {
+    // Later starts inherit the original baseline recorded by the first report.
+    if (typeof existingReport.backup === 'string') report.backup = existingReport.backup
+    if (typeof existingReport.fromVersion === 'number') report.fromVersion = existingReport.fromVersion
+  }
+  let libraryChanged = false
   let manifestWritable = false
   let oldVersion = LIBRARY_VERSION
   let songs = []
 
   /* ------------------------------------------------------------- library */
   const libraryPath = join(root, 'library.json')
-  let libraryExists = existsSync(libraryPath)
-  let rawLibraryText = null
-  if (libraryExists) {
+  if (existsSync(libraryPath)) {
     try {
-      rawLibraryText = readFileSync(libraryPath, 'utf8')
-      const parsed = JSON.parse(rawLibraryText)
+      const parsed = JSON.parse(readFileSync(libraryPath, 'utf8'))
       if (!isObject(parsed) || !Array.isArray(parsed.songs)) {
         throw new Error('library.json 缺少 songs 数组')
       }
@@ -482,110 +561,111 @@ function runMigrationsUnderLock(root) {
   }
 
   if (manifestWritable) {
-    report.fromVersion = oldVersion
     const hasUnmigrated = songs.some((song) => !isMigratedRecord(song))
     const needsMigrate = hasUnmigrated || oldVersion < LIBRARY_VERSION
+    let backupOk = true
     if (needsMigrate) {
-      report.backup = backupLibraryBaseline(root, oldVersion)
+      report.fromVersion = oldVersion
+      try {
+        report.backup = backupLibraryBaseline(root, oldVersion)
+      } catch (error) {
+        backupOk = false
+        report.libraryError = `迁移前备份曲库失败，已保留原文件未做迁移：${error instanceof Error ? error.message : String(error)}`
+      }
+    } else if (typeof report.fromVersion !== 'number') {
+      report.fromVersion = oldVersion
     }
 
-    const active = []
-    const activeIds = new Set()
-    const failedById = new Map()
-    const migratedNow = []
+    if (backupOk) {
+      const active = []
+      const activeIds = new Set()
+      const failedByFile = new Map()
+      const migratedNow = []
+      if (needsMigrate) libraryChanged = true
 
-    for (const raw of songs) {
-      if (isMigratedRecord(raw)) {
-        if (typeof raw.id === 'string' && !activeIds.has(raw.id)) {
-          active.push(raw)
-          activeIds.add(raw.id)
+      for (const raw of songs) {
+        if (isMigratedRecord(raw)) {
+          if (typeof raw.id === 'string' && !activeIds.has(raw.id)) {
+            active.push(raw)
+            activeIds.add(raw.id)
+          }
+          continue
         }
-        continue
-      }
-      workDone = true
-      try {
-        const { record, doc } = convertLegacySongRecord(raw, oldVersion)
-        const target = resolveScoreFilePath(root, record.scorePath, 'scores')
-        writeScoreFile(target, doc, `song ${record.id}`)
-        if (!activeIds.has(record.id)) {
-          active.push(record)
-          activeIds.add(record.id)
-        }
-        migratedNow.push({ id: record.id, title: record.title })
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error)
-        const name = quarantineFileName(raw, JSON.stringify(raw, null, 2))
-        mkdirSync(quarantineDir, { recursive: true })
-        const quarantineFile = `quarantine/${name}`
-        writeJsonAtomic(join(root, quarantineFile), {
-          id: isObject(raw) && typeof raw.id === 'string' ? raw.id : null,
-          title: titleOfRecord(raw),
-          sourceVersion: oldVersion,
-          reason,
-          quarantinedAt: new Date().toISOString(),
-          song: raw,
-        })
-        failedById.set(quarantineFile, {
-          id: isObject(raw) && typeof raw.id === 'string' ? raw.id : null,
-          title: titleOfRecord(raw),
-          reason,
-          quarantineFile,
-        })
-      }
-    }
-
-    /* --------------------------------------------- retry quarantined songs */
-    const quarantineEntries = listQuarantineFiles(root)
-    for (const entry of quarantineEntries) {
-      const quarantineFile = `quarantine/${entry.name}`
-      if (failedById.has(quarantineFile)) continue // failed again above; wrapper already rewritten
-      workDone = true
-      let parsed
-      try {
-        parsed = JSON.parse(readFileSync(entry.path, 'utf8'))
-      } catch (error) {
-        const reason = `隔离文件无法读取：${error instanceof Error ? error.message : String(error)}`
-        failedById.set(quarantineFile, { id: null, title: '', reason, quarantineFile })
-        continue
-      }
-      const raw = isObject(parsed) && Object.hasOwn(parsed, 'song') ? parsed.song : parsed
-      const sourceVersion = isObject(parsed) && typeof parsed.sourceVersion === 'number' ? parsed.sourceVersion : 7
-      try {
-        const { record, doc } = convertLegacySongRecord(raw, sourceVersion)
-        const target = resolveScoreFilePath(root, record.scorePath, 'scores')
-        writeScoreFile(target, doc, `song ${record.id}`)
-        if (!activeIds.has(record.id)) {
+        libraryChanged = true
+        try {
+          const { record, doc } = convertLegacySongRecord(raw, oldVersion)
+          // Never let a duplicate record overwrite the score of an earlier one.
+          if (activeIds.has(record.id)) throw new Error(`曲目 id ${record.id} 与已迁移曲目重复，已保留到隔离区`)
+          const target = resolveScoreFilePath(root, record.scorePath, 'scores')
+          writeScoreFile(target, doc, `song ${record.id}`)
           active.push(record)
           activeIds.add(record.id)
           migratedNow.push({ id: record.id, title: record.title })
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error)
+          const quarantineFile = `quarantine/${quarantineFileName(quarantineDir, raw, JSON.stringify(raw, null, 2))}`
+          writeQuarantineEntry(root, quarantineFile, quarantinePayload(raw, oldVersion, reason))
+          failedByFile.set(quarantineFile, {
+            id: isObject(raw) && typeof raw.id === 'string' ? raw.id : null,
+            title: titleOfRecord(raw),
+            reason,
+            quarantineFile,
+          })
         }
-        rmSync(entry.path, { force: true })
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error)
-        writeJsonAtomic(entry.path, {
-          id: isObject(raw) && typeof raw.id === 'string' ? raw.id : null,
-          title: titleOfRecord(raw),
-          sourceVersion,
-          reason,
-          quarantinedAt: new Date().toISOString(),
-          song: raw,
-        })
-        failedById.set(quarantineFile, {
-          id: isObject(raw) && typeof raw.id === 'string' ? raw.id : null,
-          title: titleOfRecord(raw),
-          reason,
-          quarantineFile,
-        })
       }
-    }
 
-    report.migrated = migratedNow
-    report.failed = [...failedById.values()]
-    if (needsMigrate) workDone = true
+      /* ------------------------------------------- retry quarantined songs */
+      for (const entry of listQuarantineFiles(root)) {
+        const quarantineFile = `quarantine/${entry.name}`
+        if (failedByFile.has(quarantineFile)) continue // failed again above; wrapper already current
+        let parsed
+        try {
+          parsed = JSON.parse(readFileSync(entry.path, 'utf8'))
+        } catch (error) {
+          failedByFile.set(quarantineFile, {
+            id: null,
+            title: '',
+            reason: `隔离文件无法读取：${error instanceof Error ? error.message : String(error)}`,
+            quarantineFile,
+          })
+          continue
+        }
+        const raw = isObject(parsed) && Object.hasOwn(parsed, 'song') ? parsed.song : parsed
+        const sourceVersion = isObject(parsed) && typeof parsed.sourceVersion === 'number' ? parsed.sourceVersion : 7
+        try {
+          const { record, doc } = convertLegacySongRecord(raw, sourceVersion)
+          // Same id as a live song: keep the quarantined file instead of
+          // overwriting the live score with older data.
+          if (activeIds.has(record.id)) throw new Error(`曲目 id ${record.id} 与活跃曲目冲突，已保留隔离文件`)
+          const target = resolveScoreFilePath(root, record.scorePath, 'scores')
+          writeScoreFile(target, doc, `song ${record.id}`)
+          active.push(record)
+          activeIds.add(record.id)
+          migratedNow.push({ id: record.id, title: record.title })
+          libraryChanged = true
+          rmSync(entry.path, { force: true })
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error)
+          writeQuarantineEntry(root, quarantineFile, quarantinePayload(raw, sourceVersion, reason))
+          failedByFile.set(quarantineFile, {
+            id: isObject(raw) && typeof raw.id === 'string' ? raw.id : null,
+            title: titleOfRecord(raw),
+            reason,
+            quarantineFile,
+          })
+        }
+      }
 
-    if (workDone) {
-      writeJsonAtomic(libraryPath, { version: LIBRARY_VERSION, songs: active })
-      libraryExists = true
+      report.migrated = migratedNow
+      report.failed = [...failedByFile.values()]
+
+      if (libraryChanged) {
+        try {
+          writeJsonAtomic(libraryPath, { version: LIBRARY_VERSION, songs: active })
+        } catch (error) {
+          report.libraryError = `写入迁移后的 library.json 失败，已保留原文件：${error instanceof Error ? error.message : String(error)}`
+        }
+      }
     }
   } else {
     // Library missing or corrupt: still surface existing quarantine failures.
@@ -620,14 +700,12 @@ function runMigrationsUnderLock(root) {
       try {
         parsed = JSON.parse(readFileSync(path, 'utf8'))
       } catch (error) {
-        workDone = true
         report.canvas.failed.push({ file: `canvas/${name}`, reason: `无法解析：${error instanceof Error ? error.message : String(error)}` })
         continue
       }
       if (isObject(parsed) && parsed.version >= CANVAS_VERSION && typeof parsed.scorePath === 'string') {
         continue
       }
-      workDone = true
       const key = basename(name, '.json')
       try {
         const { manifest, doc } = convertLegacyCanvasRecord(parsed, key)
@@ -642,12 +720,11 @@ function runMigrationsUnderLock(root) {
     }
   }
 
-  if (workDone || report.libraryError || report.failed.length > 0 || report.canvas.failed.length > 0) {
-    writeJsonAtomic(reportPathOf(root), report)
-  } else if (existingReport !== null && report.failed.length === 0 && report.canvas.failed.length === 0) {
-    // Nothing to do under the lock (another process just finished); update our view from disk.
-    return readExistingReport(root) ?? report
+  if (existingReport !== null && !libraryChanged && sameReport(existingReport, report)) {
+    // Nothing changed on disk (e.g. quarantine retries failed again): keep the old report.
+    return existingReport
   }
+  writeJsonAtomic(reportPathOf(root), report)
   return report
 }
 

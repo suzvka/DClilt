@@ -2,7 +2,7 @@
 
 ### 新增
 
-- 启动自动迁移：曲库（v1–v7）与会话画布升级到 omni-score StudioDoc v2；失败曲目移出活跃曲库并落入 `quarantine/`，迁移前备份为 `backups/library.v<旧版本>.json`，结果写入 `migration-report.json`，0.3.x 后续启动会自动重试隔离曲目。
+- 启动自动迁移：曲库（v1–v7）与会话画布升级到 omni-score StudioDoc v2；失败曲目移出活跃曲库并落入 `quarantine/`，迁移前备份为 `backups/library.v<旧版本>.json` ，结果写入 `migration-report.json`，后续可写的 0.3.x 启动会自动重试隔离曲目（只读查询不取锁、不重试，失败重试不重写盘）。
 - 能力接口新增 `migration` 状态（待处理数量、报告路径与备份路径）。
 
 ### 变更

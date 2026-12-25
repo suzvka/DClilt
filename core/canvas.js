@@ -26,7 +26,8 @@ import { buildLines, expandSyllables, resolveRange } from './score.js'
 import { parseNoteTokens } from './compose.js'
 import { MAX_RENDERED_REST_SECONDS, breathSlots } from './compile.js'
 import {
-  DOC_TICKS_PER_BEAT, createScoreDoc, docNotes, hydrateSong, scoreDurationSeconds, withBeatNotes,
+  DOC_TICKS_PER_BEAT, createScoreDoc, docNotes, hydrateSong, normalizeScoreDoc, scoreDurationSeconds,
+  studioNotesFromBeatNotes, withStudioNotes,
 } from './document.js'
 import { canvasScoreRelativePath, readScoreFile, resolveScoreFilePath, writeJsonAtomic, writeScoreFile } from './score-files.js'
 import { normalizeLanguage, HANZI, isZhLanguage } from './languages.js'
@@ -112,6 +113,51 @@ function canvasBeatNotes(doc) {
   })
 }
 
+/** StudioNote fields owned by the canvas projection; everything else is kept as extension. */
+const CORE_NOTE_FIELDS = new Set(['id', 'start', 'length', 'midi', 'lyric', 'pinyin', 'language', 'groupId'])
+
+/**
+ * Key matching a canvas beat note to the StudioNote it was projected from:
+ * a save of an untouched note has the same start/midi/syllable triple.
+ */
+function canvasNoteKey(start, midi, lyric) {
+  return `${round3(Number(start) || 0)}|${Math.round(Number(midi) || 0)}|${typeof lyric === 'string' ? lyric : ''}`
+}
+
+/**
+ * Rebuild the primary vocal track from canvas beat notes while preserving each
+ * matching StudioNote's original object — `id` and extension fields such as
+ * structured `syllable` specs — so canvas saves never downgrade a StudioDoc.
+ */
+function withMergedCanvasNotes(doc, beatNotes, options = {}) {
+  const base = normalizeScoreDoc(doc, options)
+  const ppq = Number(base.ticksPerBeat) > 0 ? Number(base.ticksPerBeat) : DOC_TICKS_PER_BEAT
+  const converted = studioNotesFromBeatNotes(beatNotes, { ppq })
+  const pool = new Map()
+  for (const note of docNotes(base)) {
+    const key = canvasNoteKey(note.start / ppq, note.midi, note.lyric)
+    const bucket = pool.get(key)
+    if (bucket === undefined) pool.set(key, [note])
+    else bucket.push(note)
+  }
+  const merged = converted.map((fresh) => {
+    const bucket = pool.get(canvasNoteKey(fresh.start / ppq, fresh.midi, fresh.lyric))
+    const old = bucket !== undefined && bucket.length > 0 ? bucket.shift() : undefined
+    if (old === undefined) return fresh
+    const extras = {}
+    for (const [key, value] of Object.entries(old)) {
+      if (!CORE_NOTE_FIELDS.has(key)) extras[key] = value
+    }
+    const oldId = typeof old.id === 'string' && old.id !== '' ? old.id : undefined
+    return {
+      ...extras, // extension fields such as structured syllable specs
+      ...fresh, // normalized start/length/midi/lyric/pinyin/groupId/language
+      ...(oldId === undefined ? {} : { id: oldId }),
+    }
+  })
+  return withStudioNotes(base, merged, options)
+}
+
 /**
  * Attach the non-enumerable live beat-note `notes` array to a canvas state.
  * Canvas code may mutate it in place (`push`, index writes) or assign to it;
@@ -145,7 +191,7 @@ function attachCanvasAccessors(state) {
             ticksPerBeat: DOC_TICKS_PER_BEAT,
             language: state.language ?? 'zh',
           })
-      state.score = withBeatNotes(base, notes, {
+      state.score = withMergedCanvasNotes(base, notes, {
         name: state.title ?? base.name,
         tempo: Number(state.bpm) > 0 ? Number(state.bpm) : base.tempo,
         ...(state.language === undefined ? {} : { language: state.language }),
@@ -168,7 +214,7 @@ function flushCanvasNotes(state) {
         ticksPerBeat: DOC_TICKS_PER_BEAT,
         language: state.language ?? 'zh',
       })
-  state.score = withBeatNotes(base, state._canvasNotes, {
+  state.score = withMergedCanvasNotes(base, state._canvasNotes, {
     name: state.title ?? base.name,
     tempo: Number(state.bpm) > 0 ? Number(state.bpm) : base.tempo,
     ...(state.language === undefined ? {} : { language: state.language }),
@@ -272,7 +318,7 @@ export function readCanvas(session) {
       tempo: Number(parsed.bpm) > 0 ? Number(parsed.bpm) : 90,
       ticksPerBeat: DOC_TICKS_PER_BEAT,
       notes: parsed.notes,
-      language: parsed.language ?? 'zh',
+      language: normalizeLanguage(parsed.language) || 'zh',
     })
     state = {
       ...parsed,
