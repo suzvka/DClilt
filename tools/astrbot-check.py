@@ -521,9 +521,16 @@ async def check(folder, port):
     try:
         caps = await rpc(web, 'capabilities')
         assert caps['version'] == version, caps
-        assert caps['songEditor'] == {'syllableEdits': True, 'annotations': True, 'languages': True}, caps
+        assert caps['songEditor'] == {
+            'syllableEdits': True, 'annotations': True, 'languages': True,
+            'scoreEditor': True, 'canvases': True, 'segmentRender': True,
+        }, caps
         assert caps['writable'] is True, caps
         assert caps['importers'][0]['id'] == 'midi'
+        ops_globals = web.web_rpc.__globals__
+        assert {'score.save', 'canvas.save'} <= ops_globals['WRITE_OPS'], ops_globals['WRITE_OPS']
+        assert {'canvases', 'canvas.get', 'segment.render'} <= ops_globals['UNLOCKED_RPC_OPS'], ops_globals['UNLOCKED_RPC_OPS']
+        assert 'segment.render' in ops_globals['SYNTH_RPC_OPS'], ops_globals['SYNTH_RPC_OPS']
 
         songs = await rpc(web, 'songs')
         assert {entry['id'] for entry in songs['songs']} == {song, seeded['seeded'][0]}, songs
@@ -532,6 +539,26 @@ async def check(folder, port):
         assert len(example['song']['notes']) == 42 and len(example['song']['lines']) == 6, example
         full = await rpc(web, 'song', id=song)
         assert len(full['song']['notes']) == 2 and full['song']['updatedAt'], full
+        score_doc = full['song']['score']
+        assert score_doc['version'] == 2 and score_doc['tracks'][0]['id'] == 'vt_main', score_doc
+        # Whole-document save through the bridge requires expectedUpdatedAt and
+        # reports a stale timestamp as a conflict.
+        saved_score = await rpc(web, 'score.save', id=song, patch={
+            'score': score_doc, 'expectedUpdatedAt': full['song']['updatedAt'], 'title': '整谱保存',
+        })
+        assert saved_score['song']['title'] == '整谱保存', saved_score
+        assert saved_score['song']['updatedAt'] != full['song']['updatedAt'], saved_score
+        proxy.json_payload = {'op': 'score.save', 'id': song, 'patch': {
+            'score': score_doc, 'expectedUpdatedAt': full['song']['updatedAt'],
+        }}
+        stale = await web.web_rpc()
+        assert stale['ok'] is False and stale['error']['code'] == 'conflict', stale
+        # Canvas listing crosses the bridge; an unknown key is a business error.
+        canvases = await rpc(web, 'canvases')
+        assert isinstance(canvases['canvases'], list), canvases
+        proxy.json_payload = {'op': 'canvas.get', 'key': 'no_such_key'}
+        missing_canvas = await web.web_rpc()
+        assert missing_canvas['ok'] is False and missing_canvas['error']['code'] == 'not-found', missing_canvas
         exported = await rpc(web, 'export.midi', id=song)
         assert exported['name'].endswith('.mid'), exported
         assert base64.b64decode(exported['base64'])[:4] == b'MThd', exported
@@ -603,6 +630,19 @@ async def check(folder, port):
         proxy.json_payload = {'op': 'media.clear'}
         denied_clear = await web.web_rpc()
         assert denied_clear['ok'] is False and denied_clear['error']['code'] == 'unauthorized', denied_clear
+        proxy.json_payload = {'op': 'score.save', 'id': song, 'patch': {}}
+        denied_score = await web.web_rpc()
+        assert denied_score['ok'] is False and denied_score['error']['code'] == 'unauthorized', denied_score
+        proxy.json_payload = {'op': 'canvas.save', 'key': 'x', 'patch': {}}
+        denied_canvas = await web.web_rpc()
+        assert denied_canvas['ok'] is False and denied_canvas['error']['code'] == 'unauthorized', denied_canvas
+        # Segment synthesis spends the user's DCsynth quota: anonymous visitors
+        # must not trigger it even though it bypasses self.lock.
+        proxy.json_payload = {'op': 'segment.render', 'body': {}}
+        denied_synth = await web.web_rpc()
+        assert denied_synth['ok'] is False and denied_synth['error']['code'] == 'unauthorized', denied_synth
+        proxy.json_payload = {'op': 'canvases'}
+        assert (await web.web_rpc())['ok'] is True
         proxy.json_payload = {'op': 'media.usage'}
         assert (await web.web_rpc())['ok'] is True
         proxy.json_payload = {'op': 'songs'}
@@ -749,7 +789,7 @@ async def main():
                     'vendor/core/index.js', 'vendor/core/examples.js',
                     'vendor/examples/xiaoxingxing/song.json', 'vendor/examples/xiaoxingxing/source.mid',
                     'views/library/index.html',
-                    'views/library/app.js', 'views/library/svs-panel.js',
+                    'views/library/app.js', 'views/library/svs-panel.js', 'views/library/score-editor.js',
                     '.astrbot-plugin/i18n/zh-CN.json'}
         assert required <= names, sorted(required - names)
         meta = archive.read('metadata.yaml').decode('utf-8')
@@ -770,6 +810,9 @@ async def main():
         assert all({'name', 'description', 'parameters'} <= set(tool) for tool in catalog)
         panel = archive.read('views/library/svs-panel.js').decode('utf-8')
         assert "customElements.define('svs-panel'" in panel
+        assert 'score-editor' in panel, 'svs-panel.js must reference the workbench bundle'
+        editor_bundle = archive.read('views/library/score-editor.js')
+        assert len(editor_bundle) > 1000, 'views/library/score-editor.js bundle must not be empty'
     with tempfile.TemporaryDirectory() as tmp:
         with zipfile.ZipFile(root / 'astrbot_plugin_dclilt.zip') as archive:
             archive.extractall(tmp)

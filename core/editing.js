@@ -21,7 +21,7 @@
  * @module svs/core/editing
  */
 
-import { getSong, updateSong, MAX_INTRO, MAX_TITLE } from './library.js'
+import { getSong, updateSong, withLibraryLock, MAX_INTRO, MAX_TITLE } from './library.js'
 import { applyLanguageEdits, applySyllableEdits, publicSong } from './ingest.js'
 import { ERROR_CODES, svsError } from './errors.js'
 import { normalizeAnnotations, remapAnnotations } from './annotations.js'
@@ -128,16 +128,18 @@ export function editSong(id, patch = {}) {
   if (patch === null || typeof patch !== 'object') {
     throw svsError(ERROR_CODES.INVALID, 'the edit body must be a JSON object')
   }
-  const current = getSong(id)
-  if (current === undefined) {
-    throw svsError(ERROR_CODES.NOT_FOUND, `no song has id ${JSON.stringify(id)}`)
-  }
-  if (patch.expectedUpdatedAt !== undefined && patch.expectedUpdatedAt !== current.updatedAt) {
-    throw svsError(ERROR_CODES.CONFLICT, '曲目已在别处更新。请重新打开后再编辑。', {
-      currentUpdatedAt: current.updatedAt,
-    })
-  }
-  return publicSong(updateSong(id, (record) => applyEdit(record, patch)))
+  return withLibraryLock(() => {
+    const current = getSong(id)
+    if (current === undefined) {
+      throw svsError(ERROR_CODES.NOT_FOUND, `no song has id ${JSON.stringify(id)}`)
+    }
+    if (patch.expectedUpdatedAt !== undefined && patch.expectedUpdatedAt !== current.updatedAt) {
+      throw svsError(ERROR_CODES.CONFLICT, '曲目已在别处更新。请重新打开后再编辑。', {
+        currentUpdatedAt: current.updatedAt,
+      })
+    }
+    return publicSong(updateSong(id, (record) => applyEdit(record, patch)))
+  })
 }
 
 /** @param {any} record */

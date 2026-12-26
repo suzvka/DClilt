@@ -327,5 +327,82 @@ const { parseMidi } = await import('../core/midi.js')
 const exportedMidi = parseMidi(new Uint8Array(exportResponse.body))
 assert.equal(exportedMidi.tracks[0].channels[0].notes.length, song.notes.length)
 
+// Piano workbench routes: whole-score save with optimistic concurrency, canvas
+// listing/read-by-key, the bundled editor asset and segment render validation.
+const callRoute = async (method, url, payload) => {
+  const raw = payload === undefined ? undefined : Buffer.from(JSON.stringify(payload), 'utf8')
+  const req = {
+    method, url, headers: { host: '127.0.0.1:3080' },
+    ...(raw === undefined ? {} : { async *[Symbol.asyncIterator]() { yield raw } }),
+  }
+  const res = {
+    statusCode: 0, headers: {}, body: Buffer.alloc(0),
+    writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers ?? {}) },
+    end(chunk) {
+      this.body = chunk === undefined ? Buffer.alloc(0)
+        : Buffer.isBuffer(chunk) ? chunk
+          : ArrayBuffer.isView(chunk) ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+            : Buffer.from(String(chunk))
+    },
+  }
+  await routes[0].handler(req, res)
+  const json = () => {
+    try { return JSON.parse(res.body.toString('utf8')) } catch { return null }
+  }
+  return { status: res.statusCode, headers: res.headers, bytes: res.body, json }
+}
+
+const capsResponse = await callRoute('GET', '/svs/api/capabilities')
+assert.equal(capsResponse.status, 200)
+assert.equal(capsResponse.json().songEditor.scoreEditor, true)
+assert.equal(capsResponse.json().songEditor.canvases, true)
+assert.equal(capsResponse.json().songEditor.segmentRender, true)
+
+const beforeSave = await callRoute('GET', `/svs/api/songs?id=${song.id}`)
+assert.equal(beforeSave.status, 200)
+const beforeSong = beforeSave.json().song
+assert.equal(beforeSong.score.version, 2)
+const savedScore = await callRoute('PUT', `/svs/api/songs/score?id=${song.id}`, {
+  score: beforeSong.score, expectedUpdatedAt: beforeSong.updatedAt, title: 'Contract Score Edit', language: 'zh',
+})
+assert.equal(savedScore.status, 200)
+assert.equal(savedScore.json().song.title, 'Contract Score Edit')
+assert.notEqual(savedScore.json().song.updatedAt, beforeSong.updatedAt)
+const staleScore = await callRoute('PUT', `/svs/api/songs/score?id=${song.id}`, {
+  score: beforeSong.score, expectedUpdatedAt: beforeSong.updatedAt,
+})
+assert.equal(staleScore.status, 409)
+assert.equal(staleScore.json().code, 'conflict')
+assert.equal(staleScore.json().currentUpdatedAt, savedScore.json().song.updatedAt)
+const afterConflict = await callRoute('GET', `/svs/api/songs?id=${song.id}`)
+assert.equal(afterConflict.json().song.title, 'Contract Score Edit', 'a conflicted save must not overwrite disk')
+const missingExpected = await callRoute('PUT', `/svs/api/songs/score?id=${song.id}`, { score: beforeSong.score })
+assert.equal(missingExpected.status, 400)
+assert.equal(missingExpected.json().code, 'invalid')
+
+const canvasesResponse = await callRoute('GET', '/svs/api/canvases')
+assert.equal(canvasesResponse.status, 200)
+assert.ok(Array.isArray(canvasesResponse.json().canvases))
+const missingCanvas = await callRoute('GET', '/svs/api/canvases?key=no_such_canvas')
+assert.equal(missingCanvas.status, 404)
+const invalidCanvasSave = await callRoute('PUT', '/svs/api/canvases?key=no_such_canvas', { score: beforeSong.score })
+assert.equal(invalidCanvasSave.status, 400)
+assert.equal(invalidCanvasSave.json().code, 'invalid')
+const unknownCanvasSave = await callRoute('PUT', '/svs/api/canvases?key=no_such_canvas', {
+  score: beforeSong.score, expectedUpdatedAt: '2026-01-01T00:00:00.000Z',
+})
+assert.equal(unknownCanvasSave.status, 404)
+assert.equal(unknownCanvasSave.json().code, 'not-found')
+
+const editorAsset = await callRoute('GET', '/svs/web/score-editor.js')
+assert.equal(editorAsset.status, 200)
+assert.equal(editorAsset.headers['content-type'], 'text/javascript; charset=utf-8')
+assert.ok(editorAsset.bytes.byteLength > 1000, 'score-editor.js bundle must be served')
+const unknownAsset = await callRoute('GET', '/svs/web/other.js')
+assert.equal(unknownAsset.status, 404)
+const invalidRender = await callRoute('POST', '/svs/api/editor/render', {})
+assert.equal(invalidRender.status, 400)
+assert.equal(invalidRender.json().code, 'invalid')
+
 console.log(`contract ok: ${tools.length} tools, ${analyzed.candidates.length} candidate row(s)`)
 rmSync(home, { recursive: true, force: true })

@@ -115,6 +115,12 @@ def entries(node='node'):
         if path.is_file():
             built.append(entry(path.relative_to(PLUGIN).as_posix(), path.read_bytes()))
     built.append(entry('views/library/svs-panel.js', (ROOT / 'web/svs-panel.js').read_bytes()))
+    editor_bundle = ROOT / 'web/score-editor.js'
+    if not editor_bundle.is_file():
+        raise FileNotFoundError(
+            'web/score-editor.js is missing; run `npm run build:web` before packaging the AstrBot plugin'
+        )
+    built.append(entry('views/library/score-editor.js', editor_bundle.read_bytes()))
     return built
 
 

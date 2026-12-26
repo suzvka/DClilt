@@ -179,6 +179,13 @@ const CSS = `
 }
 @media(pointer:coarse){.svs-panel button{min-height:42px}}
 @media(prefers-reduced-motion:reduce){.svs-panel *{transition:none!important;animation:none!important}}
+.studio-host{display:block;min-width:0}
+.svs-panel[hidden],.studio-host[hidden]{display:none!important}
+.studio-status{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:24px;border:1px solid var(--svs-border);border-radius:12px;background:var(--svs-layer);color:var(--svs-muted);font-size:13px}
+.studio-status[hidden]{display:none!important}
+.studio-host svs-score-editor{display:block}
+.svs-panel .track-actions{display:flex;align-items:center;gap:2px;flex:none}
+.svs-panel .piano-open{font-size:12px;color:var(--svs-fg);white-space:nowrap;padding:6px 8px}
 
 .svs-panel .preferences,.svs-panel .pref-stack,.svs-panel .pref-field{display:flex;flex-direction:column;gap:12px;min-width:0}
 .svs-panel .preferences{gap:16px;overflow-wrap:anywhere}
@@ -611,6 +618,8 @@ export function httpTransport(base = '') {
       const error = new Error((body && body.error) || `HTTP ${response.status}`)
       error.status = response.status
       error.body = body
+      if (body && typeof body.code === 'string') error.code = body.code
+      if (body && typeof body.currentUpdatedAt === 'string') error.currentUpdatedAt = body.currentUpdatedAt
       throw error
     }
     return body
@@ -619,6 +628,12 @@ export function httpTransport(base = '') {
   const get = (path) => fetch(at(path), { credentials: 'same-origin' }).then(read)
   const post = (path, body) => fetch(at(path), {
     method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }).then(read)
+  const put = (path, body) => fetch(at(path), {
+    method: 'PUT',
     credentials: 'same-origin',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
@@ -642,6 +657,21 @@ export function httpTransport(base = '') {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(patch),
     }).then(read),
+    saveSongScore: (id, patch) => put(`/songs/score?id=${encodeURIComponent(id)}`, patch),
+    listCanvases: () => get('/canvases'),
+    getCanvas: (key) => get(`/canvases?key=${encodeURIComponent(key)}`),
+    saveCanvas: (key, patch) => put(`/canvases?key=${encodeURIComponent(key)}`, patch),
+    renderSegment: async (body, { signal } = {}) => {
+      const response = await fetch(at('/editor/render'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        signal,
+      })
+      if (!response.ok) await read(response)
+      return new Uint8Array(await response.arrayBuffer())
+    },
     deleteSong: (id) => fetch(at(`/songs?id=${encodeURIComponent(id)}`), {
       method: 'DELETE',
       credentials: 'same-origin',
@@ -675,6 +705,19 @@ export class SvsPanel extends HTMLElement {
     this.shadowRoot.append(style)
     this._root = h('div', { class: 'svs-panel' })
     this.shadowRoot.append(this._root)
+    // Persistent host for the lazy-loaded piano workbench. `_render()` clears
+    // `_root` with `replaceChildren()`, which would tear down a React root
+    // mounted inside it, so the studio lives in this sibling that `_render`
+    // never touches.
+    this._studioHost = h('div', { class: 'studio-host', hidden: 'hidden' })
+    this._studioStatus = h('div', { class: 'studio-status', hidden: 'hidden' })
+    this._studioHost.append(this._studioStatus)
+    this.shadowRoot.append(this._studioHost)
+    this._studioEl = null
+    this._studioLoading = false
+    this._studioStatusKind = ''
+    this._studioStatusText = ''
+    this._pendingStudioRef = null
 
     this._explicitTransport = null
     this._transportUsed = null
@@ -713,6 +756,7 @@ export class SvsPanel extends HTMLElement {
     clearTimeout(this._noticeTimer)
     window.removeEventListener('beforeunload', this._beforeUnload)
     this._confirmClose?.(false)
+    this._disposeStudioEl()
   }
 
   /* ------------------------------------------------------------------ state */
@@ -755,6 +799,7 @@ export class SvsPanel extends HTMLElement {
 
   async _load() {
     const transport = this._transportFor()
+    this._disposeStudioEl()
     this._state = this._initialState()
     this._page = 'library'
     this._query = ''
@@ -797,6 +842,7 @@ export class SvsPanel extends HTMLElement {
 
   _dirty() {
     return dirty(this._state.editor) || Boolean(this._state.batch?.trim()) || Boolean(this._state.lineBatch?.trim())
+      || this._studioEl?.hasUnsavedChanges?.() === true
   }
 
   /**
@@ -872,6 +918,9 @@ export class SvsPanel extends HTMLElement {
   }
 
   async _canLeaveEditor() {
+    if (this._page === 'studio' && this._studioEl !== null) {
+      return await this._studioEl.confirmLeave()
+    }
     return !this._dirty() || await this._confirm('有未保存的曲目修改，确定放弃吗？', { confirmLabel: '放弃' })
   }
 
@@ -896,9 +945,116 @@ export class SvsPanel extends HTMLElement {
 
   /* ----------------------------------------------------------------- render */
 
+  async _loadScoreEditorModule() {
+    return import(new URL('./score-editor.js', import.meta.url).href)
+  }
+
+  _setStudioStatus(kind, text) {
+    this._studioStatusKind = kind
+    this._studioStatusText = text
+    this._studioStatus.replaceChildren()
+    this._studioStatus.hidden = text === ''
+    if (text === '') return
+    this._studioStatus.append(h('span', null, text))
+    if (kind === 'error') {
+      this._studioStatus.append(h('button', {
+        type: 'button',
+        onclick: () => { this._setStudioStatus('', ''); void this._ensureStudio() },
+      }, '重试'))
+    }
+  }
+
+  _syncStudioHost() {
+    const onStudio = this._page === 'studio'
+    this._root.hidden = onStudio
+    this._studioHost.hidden = !onStudio
+  }
+
+  _disposeStudioEl() {
+    if (this._studioEl !== null) {
+      this._studioEl.remove()
+      this._studioEl = null
+    }
+    this._pendingStudioRef = null
+    if (this._studioStatus) this._setStudioStatus('', '')
+  }
+
+  async _ensureStudio() {
+    if (this._studioEl !== null) return this._studioEl
+    if (this._studioLoading) return null
+    const transport = this._transportFor()
+    if (transport === null) {
+      this._setStudioStatus('error', '未提供 transport 或 api-base，无法加载乐谱工作台。')
+      return null
+    }
+    this._studioLoading = true
+    this._setStudioStatus('loading', '正在加载乐谱工作台…')
+    try {
+      await this._loadScoreEditorModule()
+    } catch (error) {
+      this._studioLoading = false
+      if (this._page === 'studio') this._setStudioStatus('error', `乐谱工作台加载失败：${messageOf(error)}`)
+      return null
+    }
+    this._studioLoading = false
+    if (this._page !== 'studio') return null
+    if (this._studioEl !== null) return this._studioEl
+    const el = document.createElement('svs-score-editor')
+    el.transport = transport
+    el.writable = this._state.caps?.writable !== false
+    el.songs = this._state.songs
+    el.caps = this._state.caps
+    el.onOpenLineEditor = (songId) => { void this._openLegacyLineEditor(songId) }
+    this._studioHost.append(el)
+    this._studioEl = el
+    this._setStudioStatus('', '')
+    const pending = this._pendingStudioRef
+    this._pendingStudioRef = null
+    if (pending !== null) void el.openDocument(pending)
+    return el
+  }
+
+  async _openStudio(ref) {
+    const state = this._state
+    if (!state.caps || state.caps.songEditor?.scoreEditor !== true) return
+    if (this._page !== 'studio') {
+      if (state.busy || !(await this._canLeaveEditor())) return
+      if (this._page === 'settings') {
+        if (this._settingsDirty() && !(await this._confirm('放弃尚未保存的设置？', { confirmLabel: '放弃' }))) return
+        this._discardSettings()
+      }
+      this._page = 'studio'
+      Object.assign(state, { editor: null, analysis: null, candidateId: null, error: '', notice: '' })
+      this._resetLineTools()
+      this._render()
+    }
+    const el = await this._ensureStudio()
+    if (el === null) {
+      if (ref && this._studioLoading) this._pendingStudioRef = ref
+      return
+    }
+    if (ref) await el.openDocument(ref)
+  }
+
+  async _openLegacyLineEditor(songId) {
+    const state = this._state
+    if (this._page === 'studio') this._disposeStudioEl()
+    this._page = 'library'
+    state.editor = null
+    state.error = ''
+    state.notice = ''
+    this._render()
+    if (typeof songId === 'string' && songId !== '') await this._openSong(songId)
+  }
+
   async _navigate(page) {
     const state = this._state
+    if (page === 'studio') {
+      await this._openStudio(null)
+      return
+    }
     if (state.busy || !(await this._canLeaveEditor())) return
+    if (this._page === 'studio') this._disposeStudioEl()
     if (this._page === 'settings') {
       if (this._settingsDirty() && !(await this._confirm('放弃尚未保存的设置？', { confirmLabel: '放弃' }))) return
       this._discardSettings()
@@ -933,6 +1089,7 @@ export class SvsPanel extends HTMLElement {
     if (!state.config) {
       if (state.error) root.append(h('div', { class: 'err', role: 'alert' }, state.error), h('button', { onclick: () => this._load() }, '重新加载'))
       else root.append(h('div', { class: 'skeleton', role: 'status' }, '正在加载曲库…'))
+      this._syncStudioHost()
       return
     }
     const tab = (page, label) => {
@@ -940,9 +1097,12 @@ export class SvsPanel extends HTMLElement {
       return h('button', { type: 'button', disabled: locked, 'aria-current': current ? 'page' : null,
         onclick: () => { if (!current) this._navigate(page) } }, label)
     }
+    const tabs = [tab('library', '曲库')]
+    if (state.caps?.songEditor?.scoreEditor === true) tabs.push(tab('studio', '乐谱工作台'))
+    tabs.push(tab('settings', '设置'))
     root.append(h('header', { class: 'bar mast' },
       h('strong', { class: 'brand' }, h('span', { class: 'art logo' }, glyph('wave')), 'DClilt'),
-      h('nav', { 'aria-label': 'DClilt' }, tab('library', '曲库'), tab('settings', '设置'))))
+      h('nav', { 'aria-label': 'DClilt' }, ...tabs)))
     if (state.error && !state.editor) root.append(h('div', { class: 'err', role: 'alert' }, state.error))
     if (state.notice) {
       const toast = h('div', { class: 'notice row', role: 'status' }, glyph('check'), state.notice)
@@ -959,10 +1119,11 @@ export class SvsPanel extends HTMLElement {
       const list = root.querySelector('.songs')
       if (list) list.scrollTop = this._listTop
     }
+    this._syncStudioHost()
   }
 
   _renderLibrary() {
-    const { songs, busy } = this._state
+    const { songs, busy, caps } = this._state
     const locked = !!busy
     const add = h('button', { class: 'primary row', disabled: locked, title: '选择文件、确认旋律与分句后保存到曲库', onclick: () => this._navigate('import') }, glyph('plus'), '导入曲谱并分句')
     const count = h('span', { class: 'count', role: 'status' })
@@ -980,6 +1141,7 @@ export class SvsPanel extends HTMLElement {
         song.variants > 0 && `${song.variants} 个变体`].filter(Boolean).join(' · ')
       const more = h('button', { class: 'flat', disabled: locked, 'aria-label': `更多操作：${song.title}`, 'aria-expanded': 'false' }, glyph('more'))
       const canExport = typeof this._transportUsed?.exportSong === 'function'
+      const canPiano = caps?.songEditor?.scoreEditor === true
       const menu = h('div', { class: 'actions', hidden: true },
         h('span', { class: 'hint' }, [song.id, song.line].filter(Boolean).join(' · ')),
         canExport ? h('button', { disabled: locked, onclick: () => this._exportSong(song.id, song.title) }, '导出 MIDI') : null,
@@ -996,7 +1158,14 @@ export class SvsPanel extends HTMLElement {
         h('button', { class: 'open-song', dataset: { song: song.id }, disabled: locked, title: `分句 · ${song.title}`, onclick: () => this._openSong(song.id) },
           h('span', { class: 'art', style: { '--tone': String([253,204,157,337,30,187][hash % 6]) } }, glyph(hash % 2 ? 'wave' : 'notes')),
           h('span', { class: 'track-copy' }, h('strong', null, song.title), h('span', { class: 'hint' }, meta),
-            song.intro ? h('span', { class: 'hint', title: song.intro }, song.intro) : null), glyph('next')), more, menu)
+            song.intro ? h('span', { class: 'hint', title: song.intro }, song.intro) : null), glyph('next')),
+        h('div', { class: 'track-actions' },
+          canPiano ? h('button', {
+            class: 'flat piano-open', disabled: locked, dataset: { piano: song.id },
+            title: `钢琴窗编辑：${song.title}`, 'aria-label': `钢琴窗编辑：${song.title}`,
+            onclick: () => { void this._openStudio({ kind: 'song', id: song.id }) },
+          }, '钢琴窗') : null,
+          more), menu)
     })
     const empty = h('div', { class: 'empty' }, '没有匹配的曲目', h('button', { onclick: () => { search.value = ''; filter(); search.focus() } }, '清空搜索'))
     list.append(...rows, empty)

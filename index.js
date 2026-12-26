@@ -31,6 +31,11 @@ import { toDshParameters, toDshSchema } from './dsh-schema.js'
 import { connectionOf } from './core/providers.js'
 import { probeConnectionUsage } from './core/usage.js'
 import { ERROR_CODES, svsError } from './core/errors.js'
+import { listCanvases } from './core/canvas.js'
+import {
+  SONG_EDITOR_CAPS, loadCanvasDocument, saveCanvasDocument, saveSongScore,
+} from './core/score-workspace.js'
+import { renderEditorSegment } from './core/segment-render.js'
 
 /** Stable Loader identity. */
 export const name = 'dsh-dclilt'
@@ -49,6 +54,7 @@ const STATUS_BY_CODE = {
   'not-found': 404,
   conflict: 409,
   'too-large': 413,
+  busy: 503,
   upstream: 502,
 }
 
@@ -220,6 +226,7 @@ function registerRoutes(ctx, service, webServer) {
       } catch (error) {
         sendJson(res, STATUS_BY_CODE[error?.code] ?? 400, {
           error: messageOf(error),
+          ...(typeof error?.code === 'string' ? { code: error.code } : {}),
           ...(error?.song ? { song: error.song } : {}),
           ...(error?.currentUpdatedAt ? { currentUpdatedAt: error.currentUpdatedAt } : {}),
         })
@@ -248,7 +255,7 @@ async function route(service, req, res) {
   }
 
   if (path === '/api/capabilities' && req.method === 'GET') {
-    sendJson(res, 200, { ...service.capabilities(readConfig().synthProvider), songEditor: { syllableEdits: true, annotations: true, languages: true } })
+    sendJson(res, 200, { ...service.capabilities(readConfig().synthProvider), songEditor: { ...SONG_EDITOR_CAPS } })
     return
   }
 
@@ -300,6 +307,51 @@ async function route(service, req, res) {
   if (path === '/api/preview' && req.method === 'POST') {
     const body = await readJson(req)
     return sendJson(res, 200, preview(service, body))
+  }
+
+  if (path === '/api/canvases') {
+    const key = url.searchParams.get('key')
+    if (req.method === 'GET' && key === null) {
+      sendJson(res, 200, { canvases: listCanvases() })
+      return
+    }
+    if (req.method === 'GET') {
+      sendJson(res, 200, loadCanvasDocument(key))
+      return
+    }
+    if (req.method === 'PUT') {
+      const body = await readJson(req)
+      sendJson(res, 200, saveCanvasDocument(key ?? '', body))
+      return
+    }
+  }
+
+  if (path === '/api/songs/score' && (req.method === 'PUT' || req.method === 'PATCH')) {
+    const body = await readJson(req)
+    sendJson(res, 200, saveSongScore(url.searchParams.get('id') ?? '', body))
+    return
+  }
+
+  if (path === '/api/editor/render' && req.method === 'POST') {
+    const body = await readJson(req)
+    const controller = new AbortController()
+    const onResponseClose = () => {
+      if (!res.writableEnded) controller.abort(new Error('client disconnected'))
+    }
+    res.on?.('close', onResponseClose)
+    try {
+      const rendered = await renderEditorSegment(service, body, { signal: controller.signal })
+      const bytes = Buffer.from(rendered.wav.buffer, rendered.wav.byteOffset, rendered.wav.byteLength)
+      res.writeHead(200, {
+        'content-type': 'audio/wav',
+        'content-length': String(bytes.byteLength),
+        'cache-control': 'no-store',
+      })
+      res.end(bytes)
+    } finally {
+      res.off?.('close', onResponseClose)
+    }
+    return
   }
 
   if (path === '/api/songs/midi' && req.method === 'GET') {
@@ -355,8 +407,10 @@ async function route(service, req, res) {
  * @param {any} res
  * @param {string} name
  */
+const WEB_ASSETS = new Set(['svs-panel.js', 'score-editor.js'])
+
 function serveWebFile(res, name) {
-  if (name !== 'svs-panel.js') {
+  if (!WEB_ASSETS.has(name)) {
     sendJson(res, 404, { error: 'no such asset' })
     return
   }

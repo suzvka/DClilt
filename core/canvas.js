@@ -18,18 +18,22 @@
  * @module svs/core/canvas
  */
 
-import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { freshSongId, svsHome } from './library.js'
 import { buildLines, expandSyllables, resolveRange } from './score.js'
 import { parseNoteTokens } from './compose.js'
 import { MAX_RENDERED_REST_SECONDS, breathSlots } from './compile.js'
 import {
-  DOC_TICKS_PER_BEAT, createScoreDoc, docNotes, hydrateSong, normalizeScoreDoc, scoreDurationSeconds,
-  studioNotesFromBeatNotes, withStudioNotes,
+  DOC_TICKS_PER_BEAT, createScoreDoc, docNotes, hydrateSong, normalizeBreaks, normalizeScoreDoc, scoreDurationSeconds,
+  studioNotesFromBeatNotes, withDocLanguage, withStudioNotes,
 } from './document.js'
-import { canvasScoreRelativePath, readScoreFile, resolveScoreFilePath, writeJsonAtomic, writeScoreFile } from './score-files.js'
+import { ERROR_CODES, svsError } from './errors.js'
+import { withFileLock } from './file-lock.js'
+import {
+  assertPathSegment, canvasScoreRelativePath, readScoreFile, resolveScoreFilePath, writeJsonAtomic, writeScoreFile,
+} from './score-files.js'
 import { normalizeLanguage, HANZI, isZhLanguage } from './languages.js'
 import { pitchName } from './midi.js'
 import { remapAnnotations } from './annotations.js'
@@ -77,6 +81,29 @@ export function sessionKey(session) {
 /** @param {string} session @returns {string} */
 export function canvasPath(session) {
   return join(svsHome(), 'canvas', `${sessionKey(session)}.json`)
+}
+
+/** @param {string} key */
+function canvasFilePathByKey(key) {
+  return join(svsHome(), 'canvas', `${assertPathSegment(key, 'canvas key')}.json`)
+}
+
+/**
+ * Cross-process lock scoped to one canvas key (`key` is the file stem, not a session id).
+ * @param {string} key
+ * @param {() => any} fn
+ */
+export function withCanvasLock(key, fn) {
+  const safeKey = assertPathSegment(key, 'canvas key')
+  return withFileLock(join(svsHome(), 'locks', `canvas-${safeKey}.lock`), fn)
+}
+
+/** Strictly monotonic ISO timestamp (same-millisecond saves must still change the token). */
+function nextTimestamp(previousIso) {
+  const previousMs = typeof previousIso === 'string' ? Date.parse(previousIso) : NaN
+  const nowMs = Date.now()
+  const ms = Number.isFinite(previousMs) && nowMs <= previousMs ? previousMs + 1 : nowMs
+  return new Date(ms).toISOString()
 }
 
 /** @param {object} value */
@@ -293,10 +320,10 @@ export function readCanvas(session) {
   try {
     parsed = JSON.parse(readFileSync(path, 'utf8'))
   } catch (error) {
-    throw new Error(`画布文件无法读取（${path}）：${error instanceof Error ? error.message : String(error)}`)
+    throw new Error(`画布文件无法读取（${sessionKey(normalizeSession(session))}）：${error?.code ?? '读取失败'}`)
   }
   if (parsed === null || typeof parsed !== 'object') {
-    throw new Error(`画布文件格式错误（${path}）`)
+    throw new Error(`画布文件格式错误（${sessionKey(normalizeSession(session))}）`)
   }
   const normalizedSession = normalizeSession(session)
   let state
@@ -331,18 +358,136 @@ export function readCanvas(session) {
       snapshots: [],
     }
   } else {
-    throw new Error(`画布文件缺少乐谱（${path}）`)
+    throw new Error(`画布文件缺少乐谱（${sessionKey(normalizedSession)}）`)
   }
+  return finishCanvasState(state, sessionKey(normalizedSession))
+}
+
+/** Shared tail normalization for a loaded v2 canvas state. */
+function finishCanvasState(state, key) {
   state.breaks = Array.isArray(state.breaks) ? state.breaks : []
   state.snapshots = Array.isArray(state.snapshots) ? state.snapshots : []
   state.sourceNoteOffset = Number.isInteger(state.sourceNoteOffset) && state.sourceNoteOffset > 0 ? state.sourceNoteOffset : 0
   state.language = normalizeLanguage(state.language) || 'zh'
   if (!Array.isArray(state.meter) || state.meter.length !== 2) state.meter = [4, 4]
-  const lines = buildLines(canvasBeatNotes(state.score), state.breaks)
+  const lines = buildLines(canvasBeatNotes(state.score), normalizeBreaks(state.breaks, state.score ? docNotes(state.score).length : 0))
+  state.breaks = breaksFromLines(lines)
   if (!Array.isArray(state.tags) || state.tags.length !== lines.length) {
     state.tags = lines.map(() => '')
   }
+  state.key = key
   return attachCanvasAccessors(state)
+}
+
+function breaksFromLines(lines) {
+  return lines.slice(1).map((line) => line.first)
+}
+
+/**
+ * Read one canvas by its opaque on-disk key (`sessionKey(session)` file stem).
+ * Does NOT pass `key` through `sessionKey` a second time.
+ * @param {string} key
+ * @returns {object | null}
+ */
+export function readCanvasByKey(key) {
+  const safeKey = assertPathSegment(key, 'canvas key')
+  const path = canvasFilePathByKey(safeKey)
+  if (!existsSync(path)) return null
+  let parsed
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf8'))
+  } catch (error) {
+    throw new Error(`画布文件无法读取（${safeKey}）：${error?.code ?? '读取失败'}`)
+  }
+  if (parsed === null || typeof parsed !== 'object' || parsed.version < CANVAS_VERSION || typeof parsed.scorePath !== 'string') {
+    throw svsError(ERROR_CODES.INVALID, `画布 ${safeKey} 尚未迁移到当前格式；请重启 DClilt 完成启动迁移`)
+  }
+  if (parsed.scorePath !== canvasScoreRelativePath(safeKey)) {
+    throw svsError(ERROR_CODES.INVALID, `画布 ${safeKey} 的 scorePath 与 key 不匹配`)
+  }
+  const file = resolveScoreFilePath(svsHome(), parsed.scorePath, 'canvas')
+  const doc = readScoreFile(file, `canvas ${safeKey}`)
+  const session = normalizeSession(parsed.session ?? safeKey)
+  const state = {
+    ...parsed,
+    session,
+    score: doc,
+    title: typeof doc.name === 'string' && doc.name !== '' ? doc.name : (parsed.title ?? '未命名画布'),
+    bpm: Number(doc.tempo) > 0 ? Number(doc.tempo) : (Number(parsed.bpm) > 0 ? Number(parsed.bpm) : 90),
+  }
+  return finishCanvasState(state, safeKey)
+}
+
+/**
+ * Panel-safe summary of a canvas state: never leaks raw `session`, `snapshots` or `score`.
+ * @param {object} state
+ * @param {string} [key]
+ */
+export function canvasSummary(state, key = sessionKey(normalizeSession(state.session))) {
+  const notes = docNotes(state.score)
+  const breaks = normalizeBreaks(state.breaks, notes.length)
+  return {
+    key,
+    title: state.title,
+    bpm: state.bpm,
+    meter: Array.isArray(state.meter) ? [...state.meter] : [4, 4],
+    language: state.language || 'zh',
+    noteCount: notes.length,
+    durationSec: scoreDurationSeconds(state.score),
+    lineCount: buildLines(canvasBeatNotes(state.score), breaks).length,
+    breaks,
+    tags: Array.isArray(state.tags) ? [...state.tags] : [],
+    savedSongId: state.savedSongId ?? null,
+    sourceNoteOffset: Number.isInteger(state.sourceNoteOffset) ? state.sourceNoteOffset : 0,
+    updatedAt: state.updatedAt,
+  }
+}
+
+/** Strip host absolute paths from a message surfaced to panel clients. */
+function withoutHostPaths(message) {
+  return String(message).replace(/(?:[A-Za-z]:[\\/]|\\\\)[^\s）)（(；;，,]*/g, '<路径>')
+}
+
+/**
+ * List every on-disk session canvas summary (newest edit first). Unreadable
+ * files are surfaced with an `error` field instead of hiding them or failing the list.
+ */
+export function listCanvases() {
+  const dir = join(svsHome(), 'canvas')
+  if (!existsSync(dir)) return []
+  let names
+  try {
+    names = readdirSync(dir).filter((name) => name.endsWith('.json') && !name.startsWith('.')).sort()
+  } catch {
+    return []
+  }
+  const out = []
+  for (const name of names) {
+    const key = basename(name, '.json')
+    try {
+      assertPathSegment(key, 'canvas key')
+      const state = readCanvasByKey(key)
+      if (state !== null) out.push(canvasSummary(state, key))
+    } catch (error) {
+      out.push({
+        key,
+        title: key,
+        bpm: 0,
+        meter: [4, 4],
+        language: 'zh',
+        noteCount: 0,
+        durationSec: 0,
+        lineCount: 0,
+        breaks: [],
+        tags: [],
+        savedSongId: null,
+        sourceNoteOffset: 0,
+        updatedAt: '',
+        error: withoutHostPaths(error instanceof Error ? error.message : String(error)),
+      })
+    }
+  }
+  return out.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
 }
 
 /** @param {object} state */
@@ -356,14 +501,39 @@ export function requireCanvas(session) {
 
 /** @param {object} state */
 export function writeCanvas(state) {
-  state.updatedAt = new Date().toISOString()
   const normalizedSession = normalizeSession(state.session)
+  return withCanvasLock(sessionKey(normalizedSession), () => {
+    syncCanvasDocMeta(state)
+    return commitCanvasFiles(state)
+  })
+}
+
+/**
+ * Write an already-populated `state.score` to disk WITHOUT flushing `_canvasNotes`
+ * back over it (used by full-document StudioDoc editors).
+ * Caller must hold `withCanvasLock` (via `writeCanvas` or `updateCanvasByKey`).
+ */
+function commitCanvasFiles(state) {
+  const normalizedSession = normalizeSession(state.session)
+  const key = typeof state.key === 'string' && state.key !== ''
+    ? assertPathSegment(state.key, 'canvas key')
+    : sessionKey(normalizedSession)
+  state.key = key
   state.session = normalizedSession
   state.version = CANVAS_VERSION
-  state.scorePath = canvasScoreRelativePath(sessionKey(normalizedSession))
-  const doc = syncCanvasDocMeta(state)
+  state.scorePath = canvasScoreRelativePath(key)
+  const title = typeof state.title === 'string' && state.title.trim() !== ''
+    ? state.title.trim().slice(0, MAX_TITLE)
+    : (typeof state.score?.name === 'string' && state.score.name.trim() !== '' ? state.score.name.trim() : '未命名画布')
+  const tempo = Number(state.bpm) > 0 ? Number(state.bpm) : (Number(state.score?.tempo) > 0 ? Number(state.score.tempo) : 90)
+  const language = normalizeLanguage(state.language) || 'zh'
+  state.title = title
+  state.bpm = tempo
+  state.language = language
+  state.score = withDocLanguage({ ...state.score, name: title, tempo }, language)
+  state.updatedAt = nextTimestamp(state.updatedAt)
   const scoreFile = resolveScoreFilePath(svsHome(), state.scorePath, 'canvas')
-  writeScoreFile(scoreFile, doc, `canvas ${normalizedSession}`)
+  writeScoreFile(scoreFile, state.score, `canvas ${normalizedSession}`)
   const path = canvasPath(normalizedSession)
   const manifest = {
     version: CANVAS_VERSION,
@@ -381,7 +551,31 @@ export function writeCanvas(state) {
     updatedAt: state.updatedAt,
   }
   writeJsonAtomic(path, manifest)
+  if (Object.getOwnPropertyDescriptor(state, 'notes') !== undefined) {
+    state._canvasNotes = canvasBeatNotes(state.score)
+  }
   return state
+}
+
+/**
+ * Atomic canvas transaction by on-disk `key`: reads fresh state under the
+ * per-canvas cross-process lock, applies `mutator` in memory (which may throw
+ * to abort with zero writes), then persists `state.score` directly.
+ *
+ * @param {string} key
+ * @param {(state: object) => void} mutator
+ * @returns {object} The committed state.
+ */
+export function updateCanvasByKey(key, mutator) {
+  const safeKey = assertPathSegment(key, 'canvas key')
+  return withCanvasLock(safeKey, () => {
+    const state = readCanvasByKey(safeKey)
+    if (state === null) {
+      throw svsError(ERROR_CODES.NOT_FOUND, `画布 ${safeKey} 不存在`)
+    }
+    mutator(state)
+    return commitCanvasFiles(state)
+  })
 }
 
 /**

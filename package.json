@@ -1,6 +1,6 @@
 {
   "name": "dsh-dclilt",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "SVS singing for chat agents: learn a MIDI score into a local song library, then let an agent inspect, edit and sing it. DeepSeek Harness is one adapter; the core is host-neutral.",
   "keywords": [
     "svs",
@@ -43,6 +43,7 @@
     "./core/errors": "./core/errors.js",
     "./core/settings": "./core/settings.js",
     "./web/svs-panel": "./web/svs-panel.js",
+    "./web/score-editor": "./web/score-editor.js",
     "./dsh-schema": "./dsh-schema.js",
     "./package.json": "./package.json"
   },
@@ -69,6 +70,7 @@
   ],
   "scripts": {
     "test": "node tools/selftest.mjs",
+    "build:web": "node tools/build-web.mjs",
     "sync:version": "node tools/sync-version.mjs",
     "check:version": "node tools/sync-version.mjs --check",
     "check:astrbot": "python tools/astrbot-check.py",
@@ -87,5 +89,12 @@
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": { "platform": "web" }
   },
-  "engines": { "node": ">=22.19", "dsh": ">=0.2.0-rc.2 <0.4.0-0" }
+  "engines": { "node": ">=22.19", "dsh": ">=0.2.0-rc.2 <0.4.0-0" },
+  "devDependencies": {
+    "esbuild": "^0.25.12",
+    "konva": "^10.10.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-konva": "^19.3.2"
+  }
 }

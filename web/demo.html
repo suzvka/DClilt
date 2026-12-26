@@ -111,10 +111,122 @@
       function song(id, title, notes, breaks, annotations = []) {
         const now = new Date().toISOString()
         return {
-          id, title, intro: '', notes, annotations, ...metadata(notes), createdAt: now, updatedAt: now,
+          id, title, intro: '', language: 'zh', notes, annotations, ...metadata(notes), createdAt: now, updatedAt: now,
+          score: toStudioDoc(notes, title, 120, 'zh'),
           lines: buildLines(notes, breaks ?? segment(notes, 1.5)),
           segmentation: breaks ? { mode: 'manual' } : { mode: 'gap', gapBeats: 1.5 },
         }
+      }
+
+      const DEMO_SYLLABLES = ['wan', 'feng', 'qing', 'guo', 'xing', 'guang', 'luo', 'zai', 'chuang', 'qian', 'yuan', 'fang', 'chuan', 'lai', 'ge', 'sheng']
+
+      function sortDocNotes(notes) {
+        return [...notes].sort((a, b) => a.start - b.start || String(a.id).localeCompare(String(b.id)))
+      }
+
+      function toStudioDoc(noteList, title, bpm = 120, language = 'zh') {
+        const lang = language || 'zh'
+        return {
+          version: 2, name: title, tempo: bpm, ticksPerBeat: 1000,
+          tracks: [{
+            id: 'vt_main', kind: 'vocal', name: '主唱', language: lang,
+            curves: { stepTick: 62.5, curves: [] },
+            notes: noteList.map((note, index) => ({
+              id: `n${index + 1}`,
+              start: Math.round(note.start * 1000),
+              length: Math.max(1, Math.round(note.dur * 1000)),
+              midi: note.midi,
+              lyric: note.syllable ? DEMO_SYLLABLES[index % DEMO_SYLLABLES.length] : 'la',
+              pinyin: '',
+              groupId: `g${index + 1}`,
+              ...(note.language ? { language: note.language } : {}),
+            })),
+          }],
+        }
+      }
+
+      function docToBeatNotes(doc) {
+        const tracks = Array.isArray(doc?.tracks) ? doc.tracks : []
+        const track = tracks.find((item) => item.id === 'vt_main') ?? tracks.find((item) => item.kind === 'vocal') ?? tracks[0]
+        const ppq = Number(doc?.ticksPerBeat) > 0 ? Number(doc.ticksPerBeat) : 1000
+        return sortDocNotes(track?.notes ?? []).map((note) => ({
+          midi: note.midi, pitch: pitchName(note.midi),
+          start: note.start / ppq, dur: note.length / ppq,
+          syllable: note.lyric || '', ...(note.language ? { language: note.language } : {}),
+        }))
+      }
+
+      function docDurationSec(doc) {
+        const notes = sortDocNotes(doc?.tracks?.[0]?.notes ?? [])
+        const last = notes.at(-1)
+        if (!last) return 0
+        const ppq = Number(doc?.ticksPerBeat) > 0 ? Number(doc.ticksPerBeat) : 1000
+        const tempo = Number(doc?.tempo) > 0 ? Number(doc.tempo) : 120
+        return ((last.start + last.length) / ppq) * (60 / tempo)
+      }
+
+      function nextIso(previous) {
+        const prev = Date.parse(previous ?? '')
+        const now = Date.now()
+        return new Date(Number.isFinite(prev) && now <= prev ? prev + 1 : now).toISOString()
+      }
+
+      function canvasFixture(key, title, noteList, breaks, tags, savedSongId, updatedAt) {
+        return { key, title, language: 'zh', breaks, tags, savedSongId, updatedAt, score: toStudioDoc(noteList, title, 100, 'zh') }
+      }
+
+      function canvasSummary(canvas) {
+        const notes = docToBeatNotes(canvas.score)
+        return {
+          key: canvas.key, title: canvas.title, bpm: canvas.score.tempo, meter: [4, 4],
+          language: canvas.language || 'zh', noteCount: notes.length,
+          durationSec: docDurationSec(canvas.score),
+          lineCount: buildLines(notes, canvas.breaks).length,
+          breaks: [...canvas.breaks], tags: [...canvas.tags],
+          savedSongId: canvas.savedSongId ?? null, sourceNoteOffset: 0, updatedAt: canvas.updatedAt,
+        }
+      }
+
+      function encodeMonoWav(samples, sampleRate) {
+        const buffer = new ArrayBuffer(44 + samples.length * 2)
+        const view = new DataView(buffer)
+        const text = (offset, value) => { for (let i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i)) }
+        text(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true); text(8, 'WAVE')
+        text(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true)
+        view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 2, true)
+        view.setUint16(32, 2, true); view.setUint16(34, 16, true)
+        text(36, 'data'); view.setUint32(40, samples.length * 2, true)
+        for (let i = 0; i < samples.length; i++) {
+          const clamped = Math.max(-1, Math.min(1, samples[i]))
+          view.setInt16(44 + i * 2, Math.round(clamped * 0x7fff), true)
+        }
+        return new Uint8Array(buffer)
+      }
+
+      function synthSegmentWav(segment, config) {
+        const sampleRate = 22050
+        const seconds = Math.max(0.05, Number(segment?.endSec ?? 0) - Number(segment?.startSec ?? 0))
+        const total = Math.round(seconds * sampleRate)
+        const samples = new Float32Array(total)
+        const bpm = Number(config?.bpm) > 0 ? Number(config.bpm) : 120
+        const ppq = Number(config?.ticksPerBeat) > 0 ? Number(config.ticksPerBeat) : 1000
+        const secPerTick = 60 / bpm / ppq
+        const startTick = Number(segment?.startTick ?? 0)
+        for (const note of segment?.notes ?? []) {
+          if (note.rest === true) continue
+          const from = Math.max(0, Math.round((note.startTick - startTick) * secPerTick * sampleRate))
+          const to = Math.min(total, Math.round((note.endTick - startTick) * secPerTick * sampleRate))
+          if (to <= from) continue
+          const freq = 440 * 2 ** ((note.midi - 69) / 12)
+          const span = Math.max(1, to - from)
+          const fade = Math.min(Math.round(0.01 * sampleRate), Math.floor(span / 4))
+          for (let i = from; i < to; i++) {
+            const k = i - from
+            const env = Math.min(1, k / Math.max(1, fade), (span - k) / Math.max(1, fade))
+            samples[i] += Math.sin((2 * Math.PI * freq * k) / sampleRate) * 0.2 * env
+          }
+        }
+        return encodeMonoWav(samples, sampleRate)
       }
 
       const store = {
@@ -139,13 +251,17 @@
           song('sq_train', '末班列车驶过静静的山谷 · Winter Session — Midnight Express', melody('车窗映出那片遥远的山谷和一排排亮起的灯火 ______ 晨雾散去')),
           song('sq_echo', '夏日回响', melody('蝉鸣在树梢 微风带来花香 你在桥的那头 轻轻挥手'), [5, 11, 17]),
         ],
+        canvases: [
+          canvasFixture('a1b2c3d4e5f6', '会话草稿 · 晚风片段', melody('晚风轻轻 吹过').slice(0, 6), [4], ['verse', 'chorus'], 'sq_demo', '2026-12-25T10:00:00.000Z'),
+          canvasFixture('f6e5d4c3b2a1', '即兴哼唱草稿', melody('星光落在窗前').slice(0, 4), [], ['verse'], null, '2026-12-24T08:30:00.000Z'),
+        ],
       }
 
       const caps = {
         importers: [{ id: 'midi', label: 'MIDI', extensions: ['.mid', '.midi'] }],
         operations: [],
         synths: [{ id: 'dcsynth', label: 'DCSVS' }],
-        songEditor: { syllableEdits: true, annotations: true },
+        songEditor: { syllableEdits: true, annotations: true, languages: true, scoreEditor: true, canvases: true, segmentRender: true },
       }
 
       const summary = (song) => ({
@@ -211,7 +327,7 @@
         if (typeof patch.title === 'string') song.title = patch.title
         if (typeof patch.intro === 'string') song.intro = patch.intro
         if (typeof patch.tempo === 'number') song.bpm = patch.tempo
-        song.updatedAt = new Date().toISOString()
+        song.updatedAt = nextIso(song.updatedAt)
         return song
       }
 
@@ -276,6 +392,65 @@
           if (patch.expectedUpdatedAt !== song.updatedAt) throw new Error('曲目已更改，请重新打开')
           applyPatch(song, patch)
           return { song: summary(song) }
+        },
+        async saveSongScore(id, patch) {
+          record('saveSongScore', id)
+          const entry = store.songs.find((item) => item.id === id)
+          if (!entry) { const err = new Error('曲目不存在'); err.status = 404; err.code = 'not-found'; throw err }
+          if (patch?.expectedUpdatedAt !== entry.updatedAt) {
+            const err = new Error('曲目已在别处更新，请重新加载或下载当前乐谱备份')
+            err.status = 409; err.code = 'conflict'; err.currentUpdatedAt = entry.updatedAt; throw err
+          }
+          const doc = clone(patch.score)
+          entry.score = doc
+          entry.title = typeof patch.title === 'string' && patch.title.trim() !== '' ? patch.title.trim() : (doc.name ?? entry.title)
+          doc.name = entry.title
+          if (typeof patch.language === 'string') entry.language = patch.language
+          if (doc.tracks?.[0]) doc.tracks[0].language = entry.language ?? 'zh'
+          entry.bpm = doc.tempo
+          entry.notes = docToBeatNotes(doc)
+          const keepBreaks = [...new Set(entry.lines.slice(1).map((line) => line.first))]
+            .filter((index) => index > 0 && index < entry.notes.length).sort((a, b) => a - b)
+          entry.lines = buildLines(entry.notes, keepBreaks)
+          entry.segmentation = { mode: 'manual' }
+          entry.durationSec = docDurationSec(doc)
+          entry.updatedAt = nextIso(entry.updatedAt)
+          return { song: clone(entry) }
+        },
+        async listCanvases() {
+          record('listCanvases')
+          return { canvases: store.canvases.map((canvas) => canvasSummary(canvas)) }
+        },
+        async getCanvas(key) {
+          record('getCanvas', key)
+          const canvas = store.canvases.find((item) => item.key === key)
+          if (!canvas) { const err = new Error('画布不存在'); err.status = 404; err.code = 'not-found'; throw err }
+          return { canvas: canvasSummary(canvas), score: clone(canvas.score), updatedAt: canvas.updatedAt }
+        },
+        async saveCanvas(key, patch) {
+          record('saveCanvas', key)
+          const canvas = store.canvases.find((item) => item.key === key)
+          if (!canvas) { const err = new Error('画布不存在'); err.status = 404; err.code = 'not-found'; throw err }
+          if (patch?.expectedUpdatedAt !== canvas.updatedAt) {
+            const err = new Error('画布已在别处更新（可能刚被 Agent 修改），请加载最新版或下载当前乐谱备份')
+            err.status = 409; err.code = 'conflict'; err.currentUpdatedAt = canvas.updatedAt; throw err
+          }
+          const doc = clone(patch.score)
+          canvas.score = doc
+          canvas.title = typeof patch.title === 'string' && patch.title.trim() !== '' ? patch.title.trim() : canvas.title
+          doc.name = canvas.title
+          if (typeof patch.language === 'string') canvas.language = patch.language
+          if (doc.tracks?.[0]) doc.tracks[0].language = canvas.language ?? 'zh'
+          const noteCount = doc.tracks?.[0]?.notes?.length ?? 0
+          canvas.breaks = [...new Set(canvas.breaks)].filter((index) => Number.isInteger(index) && index > 0 && index < noteCount).sort((a, b) => a - b)
+          canvas.updatedAt = nextIso(canvas.updatedAt)
+          return { canvas: canvasSummary(canvas), score: clone(doc), updatedAt: canvas.updatedAt }
+        },
+        async renderSegment(body, { signal } = {}) {
+          const { segment, config } = body ?? {}
+          record('renderSegment', `${segment?.notes?.length ?? 0} 音符`)
+          if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+          return synthSegmentWav(segment, config)
         },
         async deleteSong(id) {
           record('deleteSong', id)

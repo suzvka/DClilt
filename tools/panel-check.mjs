@@ -35,6 +35,40 @@ window.confirm = () => {
   throw new Error('the panel must not depend on window.confirm (blocked in sandboxed iframes)')
 }
 
+// Lightweight stub registered before <svs-panel> loads the workbench module:
+// happy-dom cannot initialise Konva canvases, and the panel only needs the
+// element contract (openDocument / hasUnsavedChanges / confirmLeave).
+const editorElements = []
+class StubScoreEditor extends HTMLElement {
+  constructor() {
+    super()
+    editorElements.push(this)
+    this.openCalls = []
+    this.confirmCalls = 0
+    this.confirmResult = true
+    this.dirty = false
+    this.transport = null
+    this.writable = true
+    this.songs = []
+    this.caps = null
+    this.onOpenLineEditor = null
+  }
+  openDocument(ref) {
+    this.openCalls.push(ref)
+    return Promise.resolve(true)
+  }
+  hasUnsavedChanges() {
+    return this.dirty
+  }
+  confirmLeave() {
+    this.confirmCalls += 1
+    return Promise.resolve(this.confirmResult)
+  }
+}
+if (customElements.get('svs-score-editor') === undefined) {
+  customElements.define('svs-score-editor', StubScoreEditor)
+}
+
 const waitFor = async (predicate, label) => {
   const end = Date.now() + 3000
   while (Date.now() < end) {
@@ -138,7 +172,10 @@ const transport = {
       importers: [{ id: 'midi', label: 'MIDI', extensions: ['.mid'] }],
       operations: [],
       synths: [{ id: 'dcsynth', label: 'DCSVS', selected: true }],
-      songEditor: { syllableEdits: true, annotations: true, languages: true },
+      songEditor: {
+        syllableEdits: true, annotations: true, languages: true,
+        scoreEditor: true, canvases: true, segmentRender: true,
+      },
     }
   },
   async listSongs() {
@@ -448,7 +485,7 @@ try {
   assert.equal(song.notes[0].language, 'zh')
   assert.equal(song.notes[3].language, undefined)
 
-  click(root.querySelector('nav button[aria-current]') ? root.querySelector('nav button:not([aria-current])') : root.querySelector('nav button'))
+  click([...root.querySelectorAll('nav button')].find((node) => node.textContent === '设置'))
   await waitFor(() => root.querySelector('.preferences'), 'settings page')
   const meters = await waitFor(() => {
     const nodes = [...root.querySelectorAll('.pref-meter')]
@@ -538,6 +575,56 @@ try {
   assert.equal(createdBody.language, 'en')
   assert.deepEqual(createdBody.languageEdits, [0, 1, 2, 3].map((index) => ({ index, language: 'zh' })))
   await waitFor(() => root.querySelector('.editor') === null, 'editor closes after create')
+
+  // ---- Piano-roll workbench hosting (stubbed <svs-score-editor>) --------
+  panel._loadScoreEditorModule = async () => ({})
+  const navButton = (label) => [...root.querySelectorAll('nav button')].find((node) => node.textContent === label)
+  const studioTab = navButton('乐谱工作台')
+  assert.ok(studioTab, 'workbench tab is visible when scoreEditor capability is on')
+  click(studioTab)
+  const studioHost = panel.shadowRoot.querySelector('.studio-host')
+  const studioEl = await waitFor(() => studioHost.querySelector('svs-score-editor'), 'studio element mounts in persistent host')
+  const panelRoot = studioHost.previousElementSibling
+  assert.equal(panelRoot.hidden, true, 'library root hides while studio is active')
+  assert.equal(studioHost.hidden, false, 'studio host is visible while studio is active')
+  assert.equal(studioEl.transport, transport)
+  assert.equal(studioEl.writable, true)
+  assert.ok(Array.isArray(studioEl.songs) && studioEl.songs.length === 1, 'song summaries are passed to the studio')
+
+  // A notice/toast re-render clears `_root` via replaceChildren(); the studio
+  // lives in a sibling container and must keep the exact same element reference.
+  panel._state.notice = '后台刷新'
+  panel._render()
+  assert.equal(studioHost.querySelector('svs-score-editor'), studioEl, 'studio element survives panel re-render')
+  assert.equal(studioHost.hidden, false)
+  assert.equal(panelRoot.hidden, true)
+
+  // Leaving studio cleans up the element so React unmounts and audio stops.
+  click(navButton('曲库'))
+  await waitFor(() => panelRoot.hidden === false && studioHost.hidden === true, 'back to library hides studio host')
+  assert.equal(studioHost.querySelector('svs-score-editor'), null, 'studio element is disposed when leaving cleanly')
+
+  // Each library row exposes a 「钢琴窗」 button that opens the song in studio.
+  click(await waitFor(() => root.querySelector('.piano-open'), 'piano button on library rows'))
+  const studioEl2 = await waitFor(() => studioHost.querySelector('svs-score-editor'), 'piano button mounts studio')
+  await waitFor(() => studioEl2.openCalls.length === 1, 'piano button opens the song document')
+  assert.deepEqual(studioEl2.openCalls[0], { kind: 'song', id: song.id })
+
+  // Unsaved workbench changes consult the studio's own confirmLeave() dialog
+  // (never window.confirm) before switching pages.
+  studioEl2.dirty = true
+  studioEl2.confirmResult = false
+  click(navButton('设置'))
+  await waitFor(() => studioEl2.confirmCalls === 1, 'leaving studio asks confirmLeave')
+  await new Promise((done) => setTimeout(done, 10))
+  assert.equal(studioHost.querySelector('svs-score-editor'), studioEl2, 'cancelled leave keeps the studio mounted')
+  assert.equal(studioHost.hidden, false)
+  studioEl2.confirmResult = true
+  click(navButton('设置'))
+  await waitFor(() => studioEl2.confirmCalls === 2, 'second leave attempt asks again')
+  await waitFor(() => root.querySelector('.preferences') !== null && studioHost.hidden === true, 'accepted leave switches to settings')
+  assert.equal(studioHost.querySelector('svs-score-editor'), null, 'accepted leave disposes the studio')
+  assert.equal(panel._dirty(), false, 'disposed studio no longer reports unsaved changes')
 
   // Optional transport methods: omitting them hides the matching controls.
   const mountSettings = async (methods) => {

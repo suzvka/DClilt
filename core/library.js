@@ -26,6 +26,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, s
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { ensureSongDocument, hydrateSong, persistedSong } from './document.js'
+import { withFileLock } from './file-lock.js'
 import { builtinProvider, normalizeConfig } from './providers.js'
 import {
   STORAGE_VERSION, readScoreFile, resolveScoreFilePath, writeJsonAtomic, writeScoreFile,
@@ -141,6 +142,22 @@ function manifestPath() {
   return join(svsHome(), 'library.json')
 }
 
+/** Cross-process lock path for `library.json` + `scores/*.osr` mutations. */
+export function libraryLockPath() {
+  return join(svsHome(), 'locks', 'library.lock')
+}
+
+/**
+ * Serialize a synchronous library read-modify-write section across processes.
+ * Re-entrant inside one process for synchronous callbacks (`putSong`, `editSong`).
+ * @template T
+ * @param {() => T} fn
+ * @returns {T}
+ */
+export function withLibraryLock(fn) {
+  return withFileLock(libraryLockPath(), fn)
+}
+
 /**
  * Read the raw song manifest without loading any `.osr` score files.
  * @returns {{ version: number, songs: object[] }}
@@ -196,6 +213,10 @@ export function readLibrary() {
  * @param {{ version?: number, songs: object[] }} library
  */
 export function writeLibrary(library) {
+  return withLibraryLock(() => writeLibraryLocked(library))
+}
+
+function writeLibraryLocked(library) {
   ensureDir()
   const songs = Array.isArray(library?.songs) ? library.songs : []
   const persisted = songs.map((song) => {
@@ -450,6 +471,11 @@ export function requireSong(ref) {
  * @param {object} song
  */
 export function putSong(song) {
+  return withLibraryLock(() => putSongLocked(song))
+}
+
+/** Unlocked inner implementation; callers already hold the library lock. */
+function putSongLocked(song) {
   ensureSongDocument(song)
   hydrateSong(song)
   const file = resolveScoreFilePath(svsHome(), song.scorePath, 'scores')
@@ -523,6 +549,10 @@ export function freshSongId() {
  * @returns {boolean} Whether a song was removed.
  */
 export function removeSong(id) {
+  return withLibraryLock(() => removeSongLocked(id))
+}
+
+function removeSongLocked(id) {
   const manifest = readManifest()
   const before = manifest.songs.length
   const target = manifest.songs.find((song) => song?.id === id)

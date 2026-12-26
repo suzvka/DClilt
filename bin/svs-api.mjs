@@ -12,8 +12,9 @@
  * and exits 0 for handled failures, so a chat-side adapter (AstrBot's Python
  * plugin, a shell script) can map the code instead of parsing stderr.
  *
- * Ops: capabilities, songs, song, edit, delete, analyze, preview, create,
- * export.midi, config.get, config.save, voicebanks, usage, media.usage, media.clear.
+ * Ops: capabilities, songs, song, edit, score.save, canvases, canvas.get, canvas.save,
+ * segment.render, delete, analyze, preview, create, export.midi, config.get, config.save,
+ * voicebanks, usage, media.usage, media.clear.
  */
 import { readFileSync } from 'node:fs'
 import { analyze, learn, preview, publicSong } from '../core/ingest.js'
@@ -27,6 +28,11 @@ import { clearMedia, getSong, listSongs, mediaUsage, readConfig, removeSong } fr
 import { publicConfig, saveSettings } from '../core/settings.js'
 import { connectionOf } from '../core/providers.js'
 import { probeConnectionUsage } from '../core/usage.js'
+import { listCanvases } from '../core/canvas.js'
+import {
+  SONG_EDITOR_CAPS, loadCanvasDocument, saveCanvasDocument, saveSongScore,
+} from '../core/score-workspace.js'
+import { renderEditorSegment } from '../core/segment-render.js'
 
 async function stdinText() {
   if (process.stdin.isTTY) return ''
@@ -42,12 +48,15 @@ function requireString(value, name) {
   return value
 }
 
+/** Overall bound for one segment render through the stateless bridge (Python waits 120s). */
+const SEGMENT_RENDER_TIMEOUT_MS = 100_000
+
 async function dispatch(svs, request) {
   switch (request.op) {
     case 'capabilities': {
       return {
         ...svs.service.capabilities(readConfig().synthProvider),
-        songEditor: { syllableEdits: true, annotations: true, languages: true },
+        songEditor: { ...SONG_EDITOR_CAPS },
       }
     }
     case 'songs':
@@ -71,6 +80,33 @@ async function dispatch(svs, request) {
     }
     case 'preview':
       return preview(svs.service, request.body ?? {})
+    case 'canvases':
+      return { canvases: listCanvases() }
+    case 'canvas.get':
+      return loadCanvasDocument(requireString(request.key, 'key'))
+    case 'canvas.save':
+      return saveCanvasDocument(requireString(request.key, 'key'), request.patch ?? {})
+    case 'score.save':
+      return saveSongScore(requireString(request.id, 'id'), request.patch ?? {})
+    case 'segment.render': {
+      const body = request.body ?? {}
+      let rendered
+      try {
+        rendered = await renderEditorSegment(svs.service, body, {
+          signal: AbortSignal.timeout(SEGMENT_RENDER_TIMEOUT_MS),
+        })
+      } catch (error) {
+        if (error?.name === 'TimeoutError' || error?.code === 'ABORT_ERR') {
+          throw svsError(ERROR_CODES.UPSTREAM, `单段合成超时（超过 ${Math.round(SEGMENT_RENDER_TIMEOUT_MS / 1000)} 秒），请稍后重试。`)
+        }
+        throw error
+      }
+      return {
+        base64: Buffer.from(rendered.wav.buffer, rendered.wav.byteOffset, rendered.wav.byteLength).toString('base64'),
+        sampleRate: rendered.sampleRate,
+        seconds: rendered.seconds,
+      }
+    }
     case 'create':
       return learn(svs.service, request.body ?? {})
     case 'export.midi': {
@@ -120,7 +156,7 @@ for (let index = 0; index < argv.length; index++) {
 }
 
 /** Ops that only read state: they skip quarantine retries at startup. */
-const READ_ONLY_OPS = new Set(['capabilities', 'songs', 'song', 'export.midi', 'config.get', 'voicebanks', 'usage', 'media.usage'])
+const READ_ONLY_OPS = new Set(['capabilities', 'songs', 'song', 'export.midi', 'config.get', 'voicebanks', 'usage', 'media.usage', 'canvases', 'canvas.get', 'segment.render'])
 
 let svs
 try {

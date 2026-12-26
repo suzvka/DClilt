@@ -2091,6 +2091,356 @@ try {
     assert.equal(summary.notes, 0)
   })
 
+  console.log('\npiano workbench core')
+  const workspace = await import('../core/score-workspace.js')
+  const segmentRender = await import('../core/segment-render.js')
+  const fileLock = await import('../core/file-lock.js')
+  const docModel = await import('../web/editor-src/doc-model.js')
+  const editorBackendModule = await import('../web/editor-src/backend.js')
+  const { decodeWav: decodeWavPcm } = await import('../core/wav.js')
+  const { emptyCurves: omniEmptyCurves, defaultCurveStep: omniDefaultCurveStep } = await import('@yungui/omni-score')
+
+  await check('file-lock supports reentrant sync sections and times out on a live foreign lock', () => {
+    const lockPath = join(tempHome, 'locks', 'unit-test.lock')
+    const nested = fileLock.withFileLock(lockPath, () => fileLock.withFileLock(lockPath, () => 42))
+    assert.equal(nested, 42)
+    writeFileSync(lockPath, JSON.stringify({ pid: 99999999, token: 'other', at: Date.now() }), 'utf8')
+    try {
+      assert.throws(
+        () => fileLock.withFileLock(lockPath, () => 'nope', { timeoutMs: 80, staleMs: 60_000 }),
+        (error) => error.code === 'busy' && /写锁超时/.test(error.message) && !error.message.includes(lockPath),
+      )
+    } finally {
+      rmSync(lockPath, { force: true })
+    }
+  })
+
+  await check('canvas list and read-by-key never re-hash key or leak session/snapshots', () => {
+    const sessionA = 'piano-ws-session-A'
+    const sessionB = '中文会话:群:99887766'
+    const keys = [canvasModule.sessionKey(sessionA), canvasModule.sessionKey(sessionB)]
+    try {
+      for (const [session, title] of [[sessionA, '甲画布'], [sessionB, '乙画布']]) {
+        const state = canvasModule.createCanvas({ session, title, bpm: 95 })
+        state.notes = [0, 1, 2, 3].map((i) => ({ midi: 60 + i, start: i, dur: 1, syllable: `s${i}` }))
+        state.breaks = [2]
+        state.tags = ['主歌', '副歌']
+        canvasModule.writeCanvas(state)
+      }
+      const listed = canvasModule.listCanvases().filter((item) => keys.includes(item.key))
+      assert.equal(listed.length, 2)
+      for (const item of listed) {
+        assert.ok(!('session' in item) && !('snapshots' in item) && !('score' in item))
+        assert.equal(item.noteCount, 4)
+      }
+      const loaded = canvasModule.readCanvasByKey(keys[1])
+      assert.equal(loaded.key, keys[1])
+      assert.equal(loaded.title, '乙画布')
+      assert.throws(() => canvasModule.readCanvasByKey('../escape'), (error) => error.code === 'invalid')
+      assert.equal(canvasModule.readCanvasByKey('no_such_canvas_key'), null)
+
+      writeFileSync(join(migrationRoot, 'canvas', 'corrupt_canvas.json'), '{broken json', 'utf8')
+      keys.push('corrupt_canvas')
+      const withBroken = canvasModule.listCanvases().find((item) => item.key === 'corrupt_canvas')
+      assert.ok(withBroken && typeof withBroken.error === 'string' && withBroken.error !== '')
+      assert.ok(!withBroken.error.includes(migrationRoot), 'canvas list errors must not leak host paths')
+    } finally {
+      for (const key of keys) {
+        rmSync(join(migrationRoot, 'canvas', `${key}.json`), { force: true })
+        rmSync(join(migrationRoot, 'canvas', `${key}.osr`), { force: true })
+      }
+    }
+  })
+
+  await check('saveCanvasDocument writes StudioDoc directly, remaps breaks/tags by note id and rejects stale saves atomically', () => {
+    const session = 'piano-ws-canvas-save'
+    const key = canvasModule.sessionKey(session)
+    try {
+      const state = canvasModule.createCanvas({ session, title: '草稿', bpm: 90 })
+      state.notes = [0, 1, 2, 3].map((i) => ({ midi: 60 + i, start: i, dur: 1, syllable: `w${i}`, groupId: `g${i}` }))
+      state.breaks = [2]
+      state.tags = ['A', 'B']
+      canvasModule.writeCanvas(state)
+
+      const view = workspace.loadCanvasDocument(key)
+      assert.ok(!('session' in view.canvas) && !('snapshots' in view.canvas))
+      const doc = structuredClone(view.score)
+      doc.tracks[0].notes[2].midi = 79
+      // Insert a note just before old line 2's first note (index 2, tick 2000).
+      doc.tracks[0].notes.push({ id: 'inserted_before_p2', start: 1500, length: 500, midi: 61, lyric: 'na', pinyin: '', groupId: 'inserted_before_p2' })
+      doc.tracks.push({ id: 'extra-vocal', kind: 'vocal', name: '副轨', notes: [], curves: omniEmptyCurves(omniDefaultCurveStep(1000)) })
+      const saved = workspace.saveCanvasDocument(key, { score: doc, expectedUpdatedAt: view.updatedAt, title: '钢琴窗新标题' })
+      assert.equal(saved.canvas.title, '钢琴窗新标题')
+      assert.equal(saved.canvas.noteCount, 5)
+      assert.equal(saved.score.tracks.length, 1)
+      assert.equal(saved.score.tracks[0].id, 'vt_main')
+      // Sorted notes: old 0 (1000), ins(1500), old1(2000), old2(3000, midi 79) -> n3 at index 2? Let's compute exact below.
+      const disk = canvasModule.readCanvasByKey(key)
+      const diskNotes = disk.score.tracks[0].notes
+      assert.equal(diskNotes.find((n) => n.id === 'inserted_before_p2')?.midi, 61)
+      assert.equal(diskNotes.some((n) => n.midi === 79), true, 'edited pitch must not be clobbered by _canvasNotes')
+      const idOfOldIndex2 = view.score.tracks[0].notes[2].id
+      const newIndexOfOldLine2 = diskNotes.findIndex((n) => n.id === idOfOldIndex2)
+      assert.deepEqual(saved.canvas.breaks, [newIndexOfOldLine2])
+      assert.deepEqual(saved.canvas.tags, ['A', 'B'])
+
+      // Stale expectedUpdatedAt -> conflict, bytes untouched on disk.
+      const osrPath = join(migrationRoot, 'canvas', `${key}.osr`)
+      const jsonPath = join(migrationRoot, 'canvas', `${key}.json`)
+      const beforeOsr = readFileSync(osrPath, 'utf8')
+      const beforeJson = readFileSync(jsonPath, 'utf8')
+      assert.throws(
+        () => workspace.saveCanvasDocument(key, { score: doc, expectedUpdatedAt: view.updatedAt }),
+        (error) => error.code === 'conflict',
+      )
+      assert.throws(
+        () => workspace.saveCanvasDocument(key, { score: doc }),
+        (error) => error.code === 'invalid',
+      )
+      assert.equal(readFileSync(osrPath, 'utf8'), beforeOsr)
+      assert.equal(readFileSync(jsonPath, 'utf8'), beforeJson)
+
+      // Legacy writeCanvas interleaving still works after full-doc save.
+      const reopened = canvasModule.readCanvas(session)
+      reopened.title = '工具再改一次'
+      canvasModule.writeCanvas(reopened)
+      assert.equal(canvasModule.readCanvasByKey(key).title, '工具再改一次')
+    } finally {
+      rmSync(join(migrationRoot, 'canvas', `${key}.json`), { force: true })
+      rmSync(join(migrationRoot, 'canvas', `${key}.osr`), { force: true })
+    }
+  })
+
+  await check('saveSongScore persists full doc, strips extra tracks and remaps breaks/annotations by surviving note id', async () => {
+      const docModule = await import('../core/document.js')
+      const scoreDoc = docModule.createScoreDoc({
+        name: '整谱编辑曲', tempo: 120, language: 'zh',
+        notes: [0, 1, 2, 3, 4].map((i) => ({ id: `keep_n${i}`, start: i * 1000, length: 1000, midi: 60 + i, lyric: `yin${i}` })),
+      })
+      scoreDoc.tracks[0].notes[2].groupId = 'melisma-keep'
+      scoreDoc.tracks.push({ id: 'harmony', kind: 'vocal', name: '和声', notes: [], curves: omniEmptyCurves(omniDefaultCurveStep(1000)) })
+      const now = new Date().toISOString()
+      const id = 'sq_piano_ws_test'
+      library.putSong({
+        id, title: '整谱编辑曲', intro: '简介', language: 'zh', score: scoreDoc, breaks: [2],
+        annotations: [{ id: 'an_ws0001', line: 2, kind: 'sing', text: '第二行提示' }], meter: [4, 4],
+        createdAt: now, updatedAt: now, manual: {}, formatVersion: 8, scorePath: `scores/${id}.osr`,
+      })
+      try {
+        const current = library.getSong(id)
+        const nextDoc = structuredClone(current.score)
+        // Unsorted input + delete old line-2 anchor n3 (index 2): next surviving in old line is n4.
+        nextDoc.tracks[0].notes = [...nextDoc.tracks[0].notes].reverse().filter((n) => n.id !== 'n3')
+        nextDoc.tracks[0].notes[0].language = 'en'
+        nextDoc.tracks.push({ id: 'audio1', kind: 'audio', name: '伴奏', clips: [] })
+        const saved = workspace.saveSongScore(id, {
+          score: nextDoc, expectedUpdatedAt: current.updatedAt, title: '整谱编辑曲·改',
+        })
+        assert.equal(saved.song.noteCount, 4)
+        assert.equal(saved.song.title, '整谱编辑曲·改')
+        assert.equal(saved.song.score.tracks.length, 1)
+        assert.equal(saved.song.score.tracks[0].id, 'vt_main')
+        const storedNotes = saved.song.score.tracks[0].notes
+        assert.deepEqual(storedNotes.map((n) => n.id), ['n1', 'n2', 'n4', 'n5'], 'notes sorted by start')
+        assert.equal(saved.song.breaks.length, 1)
+        assert.ok(saved.song.breaks[0] >= 1 && saved.song.breaks[0] < storedNotes.length)
+        assert.equal(saved.song.annotations.length, 1)
+        assert.equal(saved.song.annotations[0].text, '第二行提示')
+        assert.equal(saved.song.annotations[0].line, 2, 'annotation follows surviving line into new line 2')
+
+        assert.throws(
+          () => workspace.saveSongScore(id, { score: nextDoc, expectedUpdatedAt: current.updatedAt }),
+          (error) => error.code === 'conflict',
+        )
+      } finally {
+        library.removeSong(id)
+      }
+  })
+
+  await check('normalizeSingleTrackDoc sorts before "-" melisma grouping; save without language keeps non zh/en codes', async () => {
+    const unsorted = {
+      version: 2, name: 'melisma-order', tempo: 120, ticksPerBeat: 1000,
+      tracks: [{
+        id: 'vt_main', kind: 'vocal',
+        notes: [
+          { id: 'tail', start: 500, length: 500, midi: 62, lyric: '-' },
+          { id: 'c1', start: 0, length: 500, midi: 60, lyric: 'a' },
+          { id: 'c2', start: 1000, length: 500, midi: 64, lyric: 'b' },
+        ],
+      }],
+    }
+    const normalized = workspace.normalizeSingleTrackDoc(unsorted, { title: 'melisma-order', language: 'ja' })
+    const notes = normalized.tracks[0].notes
+    assert.deepEqual(notes.map((n) => n.id), ['c1', 'tail', 'c2'])
+    assert.equal(notes[1].groupId, notes[0].groupId, '"-" inherits the group of its carrier after sorting')
+
+    const docModule = await import('../core/document.js')
+    const id = 'sq_piano_lang_keep'
+    const now = new Date().toISOString()
+    const jaScore = docModule.createScoreDoc({
+      name: '日本語', tempo: 120, language: 'ja',
+      notes: [{ id: 'j1', start: 0, length: 1000, midi: 60, lyric: 'a' }],
+    })
+    library.putSong({
+      id, title: '日本語', intro: '', language: 'ja', score: jaScore, breaks: [], annotations: [],
+      createdAt: now, updatedAt: now, manual: {}, formatVersion: 8, scorePath: `scores/${id}.osr`,
+    })
+    try {
+      const current = library.getSong(id)
+      const nextDoc = structuredClone(current.score)
+      nextDoc.tracks[0].notes[0].midi = 61
+      const saved = workspace.saveSongScore(id, { score: nextDoc, expectedUpdatedAt: current.updatedAt, title: '日本語·改' })
+      assert.equal(saved.song.language, 'ja', 'omitting patch.language must keep the stored language')
+      assert.equal(saved.song.score.tracks[0].language, 'ja')
+    } finally {
+      library.removeSong(id)
+    }
+  })
+
+  await check('renderEditorSegment maps syllables/melisma/rests/languages and fits exact PCM length with disk-style cache', async () => {
+    const { SvsService } = await import('../core/service.js')
+    const local = new SvsService()
+    let calls = 0
+    let lastRequest = null
+    const fake = {
+      id: 'dcsynth', label: 'fake',
+      capabilities: () => ({ pcm: true }),
+      cacheKey: () => 'fake-voice-1',
+      synthesize: async (request) => {
+        calls += 1
+        lastRequest = request
+        // Deliberately wrong length (8000 samples) to exercise exact fitting.
+        return { bytes: encodeWav(new Float32Array(8000).fill(0.1), 8000), format: 'wav' }
+      },
+    }
+    local.registerSynth(fake)
+    const previousProvider = library.readConfig().synthProvider
+    library.writeConfig({ synthProvider: 'dcsynth' })
+    const memCache = new Map()
+    const cache = { get: (k) => memCache.get(k), set: (k, v) => memCache.set(k, v) }
+    try {
+      const segment = {
+        index: 0, startTick: 1000, endTick: 4000, startSec: 1, endSec: 3, headPadSeconds: 0.1, tailPadSeconds: 0.1,
+        notes: [
+          { id: 'n1', startTick: 1000, endTick: 1500, startSec: 0, durSec: 0.25, midi: 60, lyric: 'hang', pinyin: '', groupId: 'g1', rest: false },
+          { id: 'n2', startTick: 1500, endTick: 2000, startSec: 0.25, durSec: 0.25, midi: 62, lyric: '', pinyin: '', groupId: 'g1', rest: false },
+          { id: 'gap', startTick: 2000, endTick: 2500, startSec: 0.5, durSec: 0.25, midi: 62, lyric: '', pinyin: '', groupId: 'gap:2000', rest: true, synthetic: true },
+          { id: 'n3', startTick: 2500, endTick: 3000, startSec: 0.75, durSec: 0.25, midi: 64, lyric: 'hello', pinyin: '', groupId: 'g2', rest: false },
+          { id: 'ap', startTick: 3000, endTick: 3500, startSec: 1.25, durSec: 0.25, midi: 64, lyric: 'AP', pinyin: '', groupId: 'g3', rest: false },
+          { id: 'n4', startTick: 3500, endTick: 4000, startSec: 1.5, durSec: 0.25, midi: 65, lyric: 'tian', pinyin: '', groupId: 'g4', rest: false },
+        ],
+      }
+      const payload = {
+        members: [['n1', 'n2'], ['gap'], ['n3'], ['ap'], ['n4']],
+        syllables: [
+          { lyric: 'hang', pinyin: 'hang', phonemes: ['hang'], language: 'zh', unknown: false },
+          { lyric: '', pinyin: '', phonemes: ['SP'], language: 'zh', unknown: false },
+          { lyric: 'hello', pinyin: 'hello', phonemes: ['hello'], language: 'zh', unknown: false },
+          { lyric: 'AP', pinyin: 'AP', phonemes: ['AP'], language: 'zh', unknown: false },
+          { lyric: 'tian', pinyin: 'tian', phonemes: ['tian'], language: 'zh', unknown: false },
+        ],
+      }
+      const config = { bpm: 120, ticksPerBeat: 1000, language: 'zh', noteLanguages: { n3: 'en' } }
+      const result = await segmentRender.renderEditorSegment(local, { segment, payload, config }, { retries: 0, cache })
+      assert.equal(calls, 1)
+      assert.deepEqual(lastRequest.notes.map((n) => n.syllable), ['hang', '-', 'SP', 'hello', 'AP', 'tian'])
+      assert.equal(lastRequest.notes[3].language, 'en')
+      assert.equal(lastRequest.notes[0].language, 'zh')
+      assert.equal(lastRequest.notes[1].language, 'zh', 'melisma tails carry their carrier language')
+      const decoded = decodeWavPcm(result.wav)
+      assert.equal(decoded.sampleRate, 8000)
+      assert.equal(decoded.samples.length, Math.round((segment.endSec - segment.startSec) * 8000))
+
+      await segmentRender.renderEditorSegment(local, { segment, payload, config }, { retries: 0, cache })
+      assert.equal(calls, 1, 'identical segment must hit cache without calling synth again')
+
+      // Hanzi syllable refused before provider call.
+      const badSeg = structuredClone(segment)
+      badSeg.notes = [{ id: 'bad', startTick: 1000, endTick: 2000, startSec: 0, durSec: 0.5, midi: 60, lyric: '行', pinyin: '', groupId: 'g9', rest: false }]
+      const badPayload = { members: [['bad']], syllables: [{ lyric: '行', pinyin: '', phonemes: ['SP'], unknown: false }] }
+      await assert.rejects(
+        segmentRender.renderEditorSegment(local, { segment: badSeg, payload: badPayload, config }, { retries: 0, cache }),
+        (error) => error.code === 'invalid',
+      )
+      assert.equal(calls, 1, 'invalid syllable must not spend a synthesis call')
+    } finally {
+      library.writeConfig({ synthProvider: previousProvider })
+    }
+  })
+
+  await check('piano doc-model converges lyric/pinyin fields and strips phoneme specs; browser backend decodes WAV', async () => {
+    const prev = docModel.prepareEditorDoc({
+      version: 2, name: 'x', tempo: 100, ticksPerBeat: 1000,
+      tracks: [{
+        id: 'other_vocal', kind: 'vocal', name: '轨',
+        notes: [
+          { id: 'a', start: 0, length: 1000, midi: 60, lyric: '行', pinyin: 'hang', groupId: 'ga', syllable: { phonemes: ['x', 'ing'] } },
+          { id: 'b', start: 1000, length: 1000, midi: 62, lyric: 'le', pinyin: '', groupId: 'gb' },
+        ],
+        curves: { stepTick: 62.5, curves: [] },
+      }],
+    }, { title: 'x', language: 'zh' })
+    assert.equal(prev.tracks[0].id, 'vt_main')
+    assert.equal(prev.tracks[0].notes[0].lyric, 'hang', 'Hanzi display lyric falls back to confirmed pinyin cache')
+    assert.equal(prev.tracks[0].notes[0].syllable, undefined)
+
+    const editedPinyin = structuredClone(prev)
+    editedPinyin.tracks[0].notes[0].pinyin = 'xing'
+    const committed = docModel.transformCommitDoc(prev, editedPinyin)
+    assert.equal(committed.tracks[0].notes[0].lyric, 'xing')
+    assert.equal(committed.tracks[0].notes[0].pinyin, '')
+    const stripped = docModel.transformCommitDoc(committed, {
+      ...committed,
+      tracks: [{ ...committed.tracks[0], notes: committed.tracks[0].notes.map((n) => ({ ...n, syllable: { phonemes: ['fake'] } })) }],
+    })
+    assert.equal(stripped.tracks[0].notes[0].syllable, undefined)
+
+    assert.equal(editorBackendModule.resolveDcliltSyllable('hang', '', 'zh').unknown, false)
+    assert.equal(editorBackendModule.resolveDcliltSyllable('行', '', 'zh').unknown, true)
+    assert.equal(editorBackendModule.resolveDcliltSyllable('-', '', 'zh').unknown, true)
+
+    const wavBytes = encodeWav(new Float32Array(4410).fill(0.25), 44100)
+    const backend = editorBackendModule.createEditorBackend({
+      renderSegment: async () => wavBytes,
+    })
+    const out = await backend.renderSegment({ segment: {}, payload: {}, config: {} })
+    assert.equal(out.sampleRate, 44100)
+    assert.equal(out.samples.length, 4410)
+    assert.equal(editorBackendModule.resolveDcliltSyllable.length >= 2, true)
+  })
+
+  await check('svs-api.mjs bridges canvases, score.save and optimistic conflicts', async () => {
+    const bridgeDir = join(tempHome, 'api-bridge-test')
+    const run = (op) => {
+      const proc = spawnSync(process.execPath, [join(root, 'bin', 'svs-api.mjs'), '--data-dir', bridgeDir], {
+        input: JSON.stringify(op), encoding: 'utf8', timeout: 30_000,
+      })
+      assert.equal(proc.status, 0, proc.stderr)
+      return JSON.parse(proc.stdout)
+    }
+    try {
+      const caps = run({ op: 'capabilities' })
+      assert.equal(caps.ok, true)
+      assert.equal(caps.value.songEditor.scoreEditor, true)
+      const list = run({ op: 'songs' })
+      const firstId = list.value.songs[0].id
+      const got = run({ op: 'song', id: firstId }).value.song
+      const score = structuredClone(got.score)
+      score.tracks[0].notes[0].midi = 70
+      const saved = run({ op: 'score.save', id: firstId, patch: { score, expectedUpdatedAt: got.updatedAt, title: `${got.title}-桥` } })
+      assert.equal(saved.ok, true, JSON.stringify(saved))
+      assert.equal(saved.value.song.score.tracks[0].notes[0].midi, 70)
+      const stale = run({ op: 'score.save', id: firstId, patch: { score, expectedUpdatedAt: got.updatedAt } })
+      assert.equal(stale.ok, false)
+      assert.equal(stale.error.code, 'conflict')
+      assert.equal(run({ op: 'canvases' }).value.canvases.length >= 0, true)
+      assert.equal(run({ op: 'canvas.save', key: 'nope_key', patch: {} }).error.code, 'invalid')
+      assert.equal(run({ op: 'canvas.get', key: 'missing_key_1' }).error.code, 'not-found')
+    } finally {
+      rmSync(bridgeDir, { recursive: true, force: true })
+    }
+  })
+
   console.log('\ncommand parsing')
   console.log('\nannotations')
   await check('normalizeAnnotations validates line, kind, text and ids', () => {
@@ -4179,6 +4529,93 @@ try {
     assert.match(res.headers['content-type'], /javascript/)
     assert.match(res.body, /customElements\.define\('svs-panel'/)
     assert.equal((await call(undefined, '/svs/web/nope.js', 'GET')).status, 404)
+  })
+  await check('serves the piano editor bundle and exposes workbench HTTP endpoints with 409 and WAV responses', async () => {
+    assert.ok(existsSync(join(root, 'web', 'score-editor.js')), 'web/score-editor.js must be built (npm run build:web)')
+    const bundleRes = fakeResponse()
+    await routes[0].handler({ method: 'GET', url: '/svs/web/score-editor.js', headers: { host: '127.0.0.1:3080' } }, bundleRes)
+    assert.equal(bundleRes.statusCode, 200)
+    assert.match(bundleRes.headers['content-type'], /javascript/)
+
+    const caps = await call(undefined, '/svs/api/capabilities', 'GET')
+    assert.equal(caps.json.songEditor.scoreEditor, true)
+    assert.equal(caps.json.songEditor.canvases, true)
+    assert.equal(caps.json.songEditor.segmentRender, true)
+
+    const session = 'piano-http-route-session'
+    const key = canvasModule.sessionKey(session)
+    const target = library.copySong(song.id, { title: 'HTTP 整谱目标' })
+    try {
+      const c = canvasModule.createCanvas({ session, title: 'HTTP画布', bpm: 100 })
+      c.notes = [
+        { midi: 60, start: 0, dur: 1, syllable: 'la' },
+        { midi: 62, start: 1, dur: 1, syllable: 'le' },
+      ]
+      canvasModule.writeCanvas(c)
+
+      const list = await call(undefined, '/svs/api/canvases', 'GET')
+      assert.equal(list.status, 200)
+      const summary = list.json.canvases.find((item) => item.key === key)
+      assert.ok(summary && !('session' in summary))
+
+      const got = await call(undefined, `/svs/api/canvases?key=${encodeURIComponent(key)}`, 'GET')
+      assert.equal(got.status, 200)
+      assert.ok(!('session' in got.json.canvas))
+      const edited = structuredClone(got.json.score)
+      edited.tracks[0].notes[1].midi = 71
+      const put = await call(JSON.stringify({ score: edited, expectedUpdatedAt: got.json.updatedAt, title: 'HTTP画布改' }), `/svs/api/canvases?key=${encodeURIComponent(key)}`, 'PUT')
+      assert.equal(put.status, 200, JSON.stringify(put.json))
+      assert.equal(put.json.canvas.title, 'HTTP画布改')
+      const stale = await call(JSON.stringify({ score: edited, expectedUpdatedAt: got.json.updatedAt }), `/svs/api/canvases?key=${encodeURIComponent(key)}`, 'PUT')
+      assert.equal(stale.status, 409)
+      assert.equal(typeof stale.json.currentUpdatedAt, 'string')
+      assert.equal((await call(undefined, '/svs/api/canvases?key=..%2Fescape', 'GET')).status, 400)
+      assert.equal((await call(undefined, '/svs/api/canvases?key=missing_99', 'GET')).status, 404)
+
+      const fullScore = structuredClone(target.score)
+      fullScore.tracks[0].notes[0].midi = 72
+      const songSave = await call(JSON.stringify({ score: fullScore, expectedUpdatedAt: target.updatedAt, title: 'HTTP整谱已存' }), `/svs/api/songs/score?id=${encodeURIComponent(target.id)}`, 'PUT')
+      assert.equal(songSave.status, 200, JSON.stringify(songSave.json))
+      assert.equal(songSave.json.song.title, 'HTTP整谱已存')
+      assert.equal(songSave.json.song.notes[0].midi, 72)
+      assert.equal((await call(JSON.stringify({ score: fullScore, expectedUpdatedAt: target.updatedAt }), `/svs/api/songs/score?id=${encodeURIComponent(target.id)}`, 'PUT')).status, 409)
+
+      const previousProvider = library.readConfig().synthProvider
+      const disposeSynth = published.registerSynth({
+        id: 'piano-http-synth', label: 'piano http synth',
+        capabilities: () => ({ pcm: true }),
+        cacheKey: () => 'piano-http-synth-v1',
+        synthesize: async () => ({ bytes: encodeWav(new Float32Array(1000), 8000), format: 'wav' }),
+      })
+      library.writeConfig({ synthProvider: 'piano-http-synth' })
+      try {
+        const rawRes = {
+          statusCode: 0, headers: {}, raw: null,
+          writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers ?? {}) },
+          end(payload) { this.raw = payload === undefined ? null : (Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload))) },
+        }
+        await routes[0].handler(fakeRequest(JSON.stringify({
+          segment: {
+            startSec: 0, endSec: 0.5, startTick: 0, endTick: 500,
+            notes: [{ id: 'q1', startTick: 0, endTick: 500, startSec: 0, durSec: 0.5, midi: 60, lyric: 'la', pinyin: '', groupId: 'q1', rest: false }],
+          },
+          payload: { members: [['q1']], syllables: [{ lyric: 'la', pinyin: 'la', phonemes: ['la'], unknown: false }] },
+          config: { bpm: 120, ticksPerBeat: 1000, language: 'zh' },
+        }), '/svs/api/editor/render', 'POST'), rawRes)
+        assert.equal(rawRes.statusCode, 200, String(rawRes.raw))
+        assert.equal(rawRes.headers['content-type'], 'audio/wav')
+        const { decodeWav: decWav } = await import('../core/wav.js')
+        const decoded = decWav(new Uint8Array(rawRes.raw))
+        assert.equal(decoded.samples.length, 4000, '0.5s at 8000Hz fitted exactly')
+      } finally {
+        library.writeConfig({ synthProvider: previousProvider })
+        disposeSynth()
+      }
+    } finally {
+      rmSync(join(migrationRoot, 'canvas', `${key}.json`), { force: true })
+      rmSync(join(migrationRoot, 'canvas', `${key}.osr`), { force: true })
+      library.removeSong(target.id)
+    }
   })
 
   console.log('\ncore editing and settings')

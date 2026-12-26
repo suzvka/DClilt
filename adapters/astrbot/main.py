@@ -62,12 +62,20 @@ CLI = ROOT / 'vendor' / 'bin' / 'svs.mjs'
 API = ROOT / 'vendor' / 'bin' / 'svs-api.mjs'
 SEED = ROOT / 'vendor' / 'bin' / 'seed.mjs'
 
-WRITE_OPS = frozenset({'edit', 'delete', 'create', 'config.save', 'media.clear'})
+WRITE_OPS = frozenset({'edit', 'score.save', 'canvas.save', 'delete', 'create', 'config.save', 'media.clear'})
+
+# Ops that spend external synthesis quota without mutating the library: they
+# still require a logged-in dashboard user (or allow_writes), but skip self.lock
+# so omni-score's multi-lane prewarm queue is not serialized by Python.
+SYNTH_RPC_OPS = frozenset({'segment.render'})
 
 # Web RPC ops that only read the library or ask external services. They skip the
-# lock so a slow quota probe cannot hold up edits or the song list.
+# lock so a slow quota probe or segment render cannot hold up library edits.
+# `canvases` / `canvas.get` are public read-only like `songs` / `song`; writes
+# (`canvas.save`, `score.save`) and `segment.render` still require login.
 UNLOCKED_RPC_OPS = frozenset({
     'capabilities', 'songs', 'song', 'export.midi', 'config.get', 'voicebanks', 'usage', 'media.usage',
+    'canvases', 'canvas.get', 'segment.render',
 })
 
 # `svs` commands that never write the library. They skip the lock so a model's
@@ -440,6 +448,8 @@ class SingingPlugin(Star):
             raise BridgeError('找不到 Node.js，请检查插件配置 node_path。', 'node-missing') from exc
         self.active.add(proc)
         try:
+            # `segment.render` is bounded to 100s inside bin/svs-api.mjs, so this
+            # 120s wait stays a safety net instead of racing the provider timeout.
             out, err = await asyncio.wait_for(proc.communicate(payload), 120)
         except asyncio.TimeoutError as exc:
             raise BridgeError('SVS 桥接超时。', 'timeout') from exc
@@ -466,7 +476,11 @@ class SingingPlugin(Star):
     async def _rpc(self, op, payload):
         if op == 'capabilities':
             value = dict(await self._api('capabilities') or {})
-            value['songEditor'] = {'syllableEdits': True, 'annotations': True, 'languages': True}
+            value['songEditor'] = {
+                **(value.get('songEditor') or {}),
+                'syllableEdits': True, 'annotations': True, 'languages': True,
+                'scoreEditor': True, 'canvases': True, 'segmentRender': True,
+            }
             value['writable'] = self._can_write()
             return value
         if op == 'songs':
@@ -481,6 +495,16 @@ class SingingPlugin(Star):
             return await self._api('delete', id=payload.get('id'))
         if op == 'preview':
             return await self._api('preview', body=payload.get('body') or {})
+        if op == 'canvases':
+            return await self._api('canvases')
+        if op == 'canvas.get':
+            return await self._api('canvas.get', key=payload.get('key'))
+        if op == 'canvas.save':
+            return await self._api('canvas.save', key=payload.get('key'), patch=payload.get('patch') or {})
+        if op == 'score.save':
+            return await self._api('score.save', id=payload.get('id'), patch=payload.get('patch') or {})
+        if op == 'segment.render':
+            return await self._api('segment.render', body=payload.get('body') or {})
         if op == 'create':
             return await self._api('create', body=payload.get('body') or {})
         if op == 'config.get':
@@ -510,7 +534,9 @@ class SingingPlugin(Star):
             op = payload.get('op')
             if not isinstance(op, str) or op == '':
                 raise BridgeError('缺少 op。', 'invalid')
-            if op in WRITE_OPS and not self._can_write():
+            if (op in WRITE_OPS or op in SYNTH_RPC_OPS) and not self._can_write():
+                if op in SYNTH_RPC_OPS:
+                    raise BridgeError('需要登录 AstrBot WebUI（或开启 allow_writes）后才能发起合成试听。', 'unauthorized')
                 raise BridgeError('需要登录 AstrBot WebUI（或开启 allow_writes）后才能修改曲库。', 'unauthorized')
             if op in UNLOCKED_RPC_OPS:
                 value = await self._rpc(op, payload)

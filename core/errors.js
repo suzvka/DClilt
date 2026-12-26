@@ -17,6 +17,8 @@ export const ERROR_CODES = Object.freeze({
   CONFLICT: 'conflict',
   /** The payload exceeds a configured limit. */
   TOO_LARGE: 'too-large',
+  /** Another writer holds a lock and the wait timed out; retry later. */
+  BUSY: 'busy',
   /** A remote service answered badly. */
   UPSTREAM: 'upstream',
 })

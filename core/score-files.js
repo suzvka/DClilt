@@ -91,14 +91,14 @@ export function readScoreFile(filePath, label) {
     text = readFileSync(filePath, 'utf8')
   } catch (error) {
     if (error?.code === 'ENOENT') {
-      throw svsError(ERROR_CODES.NOT_FOUND, `${label}: 乐谱文件不存在（${filePath}）；若搬迁后的乐谱丢失，可从 backups/ 备份重新恢复`)
+      throw svsError(ERROR_CODES.NOT_FOUND, `${label}: 乐谱文件不存在；若搬迁后的乐谱丢失，可从 backups/ 备份重新恢复`)
     }
-    throw svsError(ERROR_CODES.INVALID, `${label}: 无法读取乐谱文件（${filePath}）：${error instanceof Error ? error.message : String(error)}`)
+    throw svsError(ERROR_CODES.INVALID, `${label}: 无法读取乐谱文件（${error?.code ?? '读取失败'}）`)
   }
   try {
     return deserializeOsr(text)
   } catch (error) {
-    throw svsError(ERROR_CODES.INVALID, `${label}: 乐谱文件损坏（${filePath}）：${error instanceof Error ? error.message : String(error)}`)
+    throw svsError(ERROR_CODES.INVALID, `${label}: 乐谱文件损坏：${error instanceof Error ? error.message : String(error)}`)
   }
 }
 

@@ -19,7 +19,9 @@ function unwrap(result) {
   if (result !== null && typeof result === 'object' && 'ok' in result) {
     if (result.ok !== true) {
       const error = result.error ?? {}
-      throw new Error(error.message || 'SVS 请求失败')
+      const failure = new Error(error.message || 'SVS 请求失败')
+      failure.code = typeof error.code === 'string' ? error.code : 'internal'
+      throw failure
     }
     return result.value
   }
@@ -27,6 +29,20 @@ function unwrap(result) {
 }
 
 const rpc = (op, fields = {}) => bridge.apiPost('rpc', { op, ...fields }).then(unwrap)
+
+function base64Bytes(value) {
+  const binary = atob(value ?? '')
+  const bytes = new Uint8Array(binary.length)
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
+  return bytes
+}
+
+function abortError(signal) {
+  if (signal?.reason instanceof Error) return signal.reason
+  const error = new Error('Aborted')
+  error.name = 'AbortError'
+  return error
+}
 
 function showReadOnly(writable) {
   if (writable) {
@@ -52,10 +68,38 @@ const transport = {
   deleteSong: (id) => rpc('delete', { id }),
   exportSong: async (id) => {
     const value = await rpc('export.midi', { id })
-    const binary = atob(value?.base64 ?? '')
-    const bytes = new Uint8Array(binary.length)
-    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
-    return bytes
+    return base64Bytes(value?.base64)
+  },
+  listCanvases: () => rpc('canvases'),
+  getCanvas: (key) => rpc('canvas.get', { key }),
+  saveCanvas: (key, patch) => rpc('canvas.save', { key, patch }),
+  saveSongScore: (id, patch) => rpc('score.save', { id, patch }),
+  renderSegment: async (body, options = {}) => {
+    const signal = options?.signal
+    if (signal?.aborted) throw abortError(signal)
+    const pending = rpc('segment.render', { body })
+    if (!signal) {
+      const value = await pending
+      return base64Bytes(value?.base64)
+    }
+    // `apiPost` cannot abort the underlying HTTP request, but resolving the
+    // caller as soon as omni-score aborts lets the render queue discard the
+    // stale segment immediately instead of keeping the lane busy.
+    const value = await new Promise((resolve, reject) => {
+      const onAbort = () => reject(abortError(signal))
+      signal.addEventListener('abort', onAbort, { once: true })
+      pending.then(
+        (result) => {
+          signal.removeEventListener('abort', onAbort)
+          resolve(result)
+        },
+        (error) => {
+          signal.removeEventListener('abort', onAbort)
+          reject(error)
+        },
+      )
+    })
+    return base64Bytes(value?.base64)
   },
   getConfig: () => rpc('config.get'),
   saveConfig: (patch) => rpc('config.save', { patch }),

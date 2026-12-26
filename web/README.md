@@ -11,9 +11,10 @@ the file and load it as a module.
 ```
 
 `api-base` uses the HTTP shape served by the dsh adapter: `/songs`,
-`/songs/midi`, `/config`, `/analyze`, `/preview`, `/dcsynth/voicebanks` and
-`/capabilities`. The DSH host serves the component itself at
-`/svs/web/svs-panel.js`.
+`/songs/score`, `/songs/midi`, `/canvases`, `/editor/render`, `/config`,
+`/analyze`, `/preview`, `/dcsynth/voicebanks` and `/capabilities`. The DSH host
+serves the component itself at `/svs/web/svs-panel.js` and the prebuilt piano
+workbench bundle at `/svs/web/score-editor.js`.
 
 A base with different routes supplies a transport instead of an `api-base`:
 
@@ -35,6 +36,12 @@ panel.transport = {
   providerUsage: async (providerId) => usage,
   mediaUsage: async () => ({ count, bytes }),
   clearMediaCache: async () => ({ removed, freedBytes }),
+  // Piano workbench (additive; omit any to hide/disable the matching feature)
+  listCanvases: async () => ({ canvases }),
+  getCanvas: async (key) => ({ canvas, score, updatedAt }),
+  saveCanvas: async (key, patch) => ({ canvas, score, updatedAt }),
+  saveSongScore: async (id, patch) => ({ song }),
+  renderSegment: async (body, { signal } = {}) => wavBytes,
 }
 ```
 
@@ -45,6 +52,62 @@ Omitting `providerUsage` hides the quota meter; omitting `mediaUsage` or
 `clearMediaCache` hides the cache usage summary or the 清理缓存 button.
 Tokens never round-trip: `getConfig`/`saveConfig` return
 `dcsynthTokenConfigured`, not the credential.
+
+## Piano workbench transport
+
+When `capabilities.songEditor` carries `scoreEditor: true`, `<svs-panel>` shows
+a **乐谱工作台** tab and a **钢琴窗** action on every song row. It lazy-loads
+`./score-editor.js` next to `svs-panel.js` and mounts `<svs-score-editor>` in a
+persistent sibling container (never inside the subtree `_render()` replaces).
+The workbench only edits the single primary vocal track (`vt_main`) of a
+StudioDoc v2 document and never touches DCsynth credentials.
+
+| Method | Request | Response |
+|---|---|---|
+| `listCanvases()` | — | `{ canvases: [{ key, title, bpm, meter, language, noteCount, durationSec, lineCount, breaks, tags, savedSongId, sourceNoteOffset, updatedAt, error? }] }` sorted newest first; never includes `session`, `snapshots` or `score` |
+| `getCanvas(key)` | opaque `key` | `{ canvas, score, updatedAt }` (404/`not-found` if absent) |
+| `saveCanvas(key, patch)` | `{ score, expectedUpdatedAt, title?, language?, breaks? }` | `{ canvas, score, updatedAt }` |
+| `saveSongScore(id, patch)` | `{ score, expectedUpdatedAt, title?, language? }` | `{ song }` (full `songView` with the new `updatedAt`) |
+| `renderSegment(body, { signal }?)` | `{ segment, payload, config }` | WAV bytes as `Uint8Array` (`audio/wav` over HTTP, base64 over the AstrBot bridge) |
+
+- **Canvas `key` vs `session`**: the canvas directory stores `<key>.json` and
+  `<key>.osr`, where `key = sessionKey(session)` (a hash). The workbench only
+  ever uses the opaque `key`; it never sees or sends raw session ids.
+- **Optimistic concurrency**: `saveCanvas` / `saveSongScore` require a non-empty
+  `expectedUpdatedAt`. A stale value must fail with `status: 409` and/or
+  `code: 'conflict'` (plus `currentUpdatedAt`); the workbench shows a conflict
+  bar offering 加载最新版 and 下载当前 `.osr` 备份 instead of retrying blindly.
+- **Direct `.osr` save**: the workbench sends `score` directly as a normalized
+  single-track StudioDoc v2 — it must never be round-tripped through legacy
+  `beatNotes`/`withMergedCanvasNotes` helpers (which would clobber note ids and
+  extension fields). `breaks` / `tags` / `annotations` are remapped server-side
+  by surviving note ids unless explicit `breaks` are supplied.
+- **Segment render**: the server re-validates every request, maps each segment
+  back to DCsynth wire notes (group carrier syllable, `-` for melisma tails,
+  `SP`/`AP` for rests, per-note language overrides) and returns a WAV fitted to
+  exactly `Math.round((endSec - startSec) * sampleRate)` samples. The render
+  config forwards the source's real `meter` (`canvas.meter`, or `song.meter` /
+  `score.meter`, falling back to `[4, 4]`). `signal` is honoured: the HTTP
+  transport passes it to `fetch`; the AstrBot page bridge rejects immediately on
+  abort (the stateless `svs-api.mjs` bridge bounds one render to 100 s, below
+  the Python plugin's 120 s wait, and maps the timeout to `upstream`).
+- **Language and title preservation**: `language` is only sent to
+  `saveSongScore` / `saveCanvas` when the user actually changed it; any valid
+  language code stored on the source (`ja`, `zh-cn`, …) is kept as-is instead of
+  being collapsed to `zh`, and unknown codes are appended to the dropdown as
+  `原语言 (code)`.
+- **Read-only hosts**: when `writable` is false the workbench disables editing
+  tools, MIDI import and playback (a click on 播放 reports that synthesis is
+  unavailable), overlays the piano roll so notes cannot be edited locally, and
+  leaves `.mid` / `.osr` export available. The editor also suspends automatic
+  segment prewarming so a read-only visitor never triggers rejected renders.
+- **AstrBot access**: `canvases` / `canvas.get` are public read-only in the
+  AstrBot WebUI like `songs` / `song`; `score.save`, `canvas.save` and
+  `segment.render` require a logged-in user (or `allow_writes`).
+- **Leaving with unsaved changes**: the workbench draws its own in-element
+  dialog (放弃更改并切换 / 先保存再切换 / 取消); `window.confirm` is never used
+  because sandboxed AstrBot iframes ignore it. `<svs-panel>` calls
+  `hasUnsavedChanges()` / `confirmLeave()` on the element before switching tabs.
 
 ## The patch it sends
 
@@ -108,9 +171,16 @@ Python plugin forwards those calls to `bin/svs-api.mjs`; see
 ## Development
 
 ```sh
+npm run build:web                 # bundle web/editor-src/ -> web/score-editor.js
 node tools/serve-web.mjs          # demo at http://127.0.0.1:4310/
-node tools/panel-check.mjs        # drive the element with happy-dom
+node tools/panel-check.mjs <dir>  # drive the element with happy-dom
 ```
+
+`web/score-editor.js` is generated from `web/editor-src/` (React 19, Konva,
+`@yungui/omni-score/react` and `omni-score/style.css` bundled into one ESM file).
+It is committed so both npm and the AstrBot plugin zip ship a ready-to-serve
+bundle without running npm at install time. Re-run `npm run build:web` after
+changing anything under `web/editor-src/`.
 
 ### Local preview
 
@@ -128,3 +198,4 @@ without file names, request bodies or configuration values.
 | Import | Select a test `.mid` or `.midi` file. The mock ignores file contents and always offers a lead with lyrics and a lower harmony without lyrics. Choose a track, change the transposition or boundaries, save and reopen. The new song appears first. This exercises the UI without testing MIDI parsing. |
 | Configuration | Select a sample voicebank and save. Try setting and clearing a dummy token. Check that the debug list shows only `saveConfig` for each settings write. |
 | Empty state | Delete the sample songs, then reload to restore the fixtures. |
+| Piano workbench | Open the **乐谱工作台** tab or a song row's **钢琴窗** button. In the sidebar switch between 曲库曲目 and 会话画布 (use 刷新 after background edits), search both lists, and open a canvas draft. Draw/move/resize notes, edit the lyric / pinyin override fields (1 syllable per note), merge/split melisma groups, change BPM and 默认语言, then press 播放 to hear sine-wave segments synthesized on demand. Save, reopen and check the result survives. To exercise a conflict, edit a song title, then in DevTools run `document.getElementById('panel')._studioEl` … or modify the fixture's `updatedAt` via the debug console and save; the conflict bar offers 下载当前 `.osr` 备份 and 加载最新版. Switch documents with unsaved changes to see the in-element 3-way dialog (放弃 / 先保存 / 取消). Check both light and dark themes and the 390 px width. |
