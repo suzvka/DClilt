@@ -1139,7 +1139,7 @@ function canvasEditTool() {
   return {
     name: 'svs_canvas_edit',
     description: `编辑当前会话画布草稿，四种改法（改完回显变更行的源文本，最多 64 行，并附小节分界、行拍区间、音起始拍与音域）：
-1) 字符串替换（首选）：传 oldString + newString，或用 edits: [{oldString, newString, replaceAll?}] 一次批量多处。oldString 默认须在源文本中唯一：重复的旋律片段请多带相邻音符/词上下文；要一次改所有相同片段传 replaceAll: true。改一行内的音高/时值/R 不影响其它行的 @起拍；可跨行替换整行来增删/移动乐句（删行让 newString 为空）；改完各行间不得重叠（第 i 行末音结束拍 ≤ 第 i+1 行 @起拍），否则报错且整批不写入。改词时「词」token 数须等于该行非 R 音符数；同一行内未改的词（含删除/插入拖音 "-" 后位置移动的未改字）自动保留拼音缓存，新增词需试唱时补 syllableLines 拼音或用 syllableLines 写入。
+1) 字符串替换（首选）：传 oldString + newString，或用 edits: [{oldString, newString, replaceAll?}] 一次批量多处。oldString 默认须在源文本中唯一：重复的旋律片段请多带相邻音符/词上下文；要一次改所有相同片段传 replaceAll: true。改一行内的音高/时值/R 不影响其它行的 @起拍；可跨行替换整行来增删/移动乐句（删行让 newString 为空）；改完各行间不得重叠（第 i 行末音结束拍 ≤ 第 i+1 行 @起拍），否则报错且整批不写入。改词时「词」token 数须等于该行非 R 音符数；同一行内未改的词（含删除/插入拖音 "-" 后位置移动的未改字）自动保留拼音缓存，新增词需在试唱时给 svs_sing 传 syllableLines 补拼音，或用本工具的 syllableLines 直接写入。
 2) 区间数值变换（不传 oldString/edits 时）：range（如 "5..8"、"p5..p8"，省略=全曲）+ transpose（±24 半音整数）和/或 shift（±64 拍）——只动 range 内行，不顺移其它行、不重新切句。
 3) 只改某行读音（syllableLines）：syllableLines: [{line, syllables, language?}]，按行给已确认的演唱音节（zh 无声调拼音、en 英文音节），不看谱也能改发音；不改原词、不改音符位置；与字符串/数值改法互斥，可与 bpm/title 同用。
 4) 可选 bpm（30–300）、title 改元数据。

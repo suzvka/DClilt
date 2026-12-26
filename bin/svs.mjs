@@ -12,7 +12,7 @@ import { publicConfig, saveSettings } from '../core/settings.js'
 /**
  * Local convenience for `svs sing ID --syllables "wan feng ..."`: split one
  * flat whitespace-separated sequence across the song's lines so the tool gets
- * the standard `lines` shape.
+ * the standard `syllableLines` shape.
  */
 function linesFromFlatSyllables(service, { songId, variantId, range }, raw) {
   const song = requireSong(songId)
