@@ -1545,12 +1545,7 @@ try {
   })
 
   console.log('\nlibrary')
-  const sha = library.putSource(midi)
   library.putSong(song)
-  await check('stores sources by content hash', () => {
-    assert.match(sha, /^[0-9a-f]{64}$/)
-    assert.equal(library.readSource(sha).byteLength, midi.byteLength)
-  })
   await check('round-trips a song', () => {
     assert.equal(library.getSong(song.id).title, 'Test Song')
     assert.equal(library.listSongs().length, 1)
@@ -1642,6 +1637,43 @@ try {
     const result = migrations.runStartupMigrations()
     assert.equal(result.skipped, true)
     assert.equal(existsSync(join(migrationRoot, 'migration-report.json')), false)
+  })
+  await check('startup unlinks legacy source.sha256 and removes sources/ only on writable starts', () => {
+    const id = 'sq_lgunlink'
+    legacyIds.add(id)
+    const template = JSON.parse(originalLibraryText).songs[0]
+    const legacySourceSha = 'c'.repeat(64)
+    const record = {
+      ...template,
+      id,
+      scorePath: `scores/${id}.osr`,
+      source: { ...template.source, name: 'legacy.mid', sha256: legacySourceSha },
+    }
+    const legacySources = join(migrationRoot, 'sources')
+    try {
+      writeFileSync(join(migrationRoot, 'scores', `${id}.osr`), readFileSync(join(migrationRoot, template.scorePath)))
+      writeFileSync(migrationLibraryPath, JSON.stringify({ version: 8, songs: [record] }), 'utf8')
+      mkdirSync(legacySources, { recursive: true })
+      writeFileSync(join(legacySources, `${legacySourceSha}.mid`), Buffer.from('legacy-midi'))
+      const before = readFileSync(migrationLibraryPath, 'utf8')
+      const readonly = migrations.runStartupMigrations({ retryQuarantine: false })
+      assert.equal(readonly.skipped, true, 'read-only start leaves legacy source cleanup untouched')
+      assert.equal(existsSync(legacySources), true)
+      assert.equal(readFileSync(migrationLibraryPath, 'utf8'), before)
+
+      const cleaned = migrations.runStartupMigrations()
+      assert.notEqual(cleaned.skipped, true)
+      assert.equal(existsSync(legacySources), false)
+      const manifest = JSON.parse(readFileSync(migrationLibraryPath, 'utf8'))
+      assert.equal(manifest.songs.length, 1)
+      assert.equal(manifest.songs[0].source.sha256, undefined)
+      assert.equal(manifest.songs[0].source.name, 'legacy.mid')
+      assert.equal(library.getSong(id).title, record.title)
+      assert.equal(migrations.runStartupMigrations().skipped, true, 'cleanup is a one-time no-op afterwards')
+    } finally {
+      rmSync(legacySources, { recursive: true, force: true })
+      cleanupMigrationArtifacts()
+    }
   })
   await check('migrates a version-1 library to 1-based lines and v8 storage', () => {
     legacyIds.add('sq_lgv1')
@@ -4649,30 +4681,20 @@ try {
     assert.match(output, /Deleted/)
     assert.equal(library.getSong(copyId), undefined)
   })
-  await check('svs song retime reports the canonical bpm and only repairs with --from-source', async () => {
-    const sha = library.putSource(SLOW_MIDI)
+  await check('svs song retime only reports the canonical score bpm', async () => {
     const slow = service.import(SLOW_MIDI, { name: 'slow.mid' }).imported
     const wrong = score.buildSong({
-      id: 'sq_retime', title: 'Slow', source: { sha256: sha, name: 'slow.mid', bytes: SLOW_MIDI.byteLength, importer: 'midi' },
+      id: 'sq_retime', title: 'Slow', source: { name: 'slow.mid', importer: 'midi' },
       imported: slow, candidateId: 't1c0', phraseGapBeats: 1.5,
     }).song
     wrong.score = { ...wrong.score, tempo: 120 }
     library.putSong(wrong)
     const report = await run('song retime sq_retime')
     assert.match(report, /uses 120 BPM/)
-    assert.match(report, /--from-source/)
     assert.equal(library.getSong('sq_retime').bpm, 120, 'reporting does not rewrite the score')
-    const output = await run('song retime sq_retime --from-source')
-    assert.match(output, /120 → 54 BPM/)
-    const fixed = library.getSong('sq_retime')
-    assert.equal(fixed.bpm, 54)
-    assert.equal(fixed.score.tempo, 54)
-    // 14 beats at 54 BPM; the wrong 120 would have said 7s.
-    assert.equal(fixed.durationSec, 15.6)
-    assert.equal(fixed.tempo.toBpm, 54)
-    assert.equal(fixed.manual.tempo, true)
+    library.updateSong('sq_retime', (record) => { record.score = { ...record.score, tempo: 54 } })
+    assert.equal(library.getSong('sq_retime').bpm, 54)
     assert.match(await run('song retime sq_retime'), /uses 54 BPM/)
-    await assert.rejects(() => run('song retime sq_retime --from-source'), /tempo was set by an edit/)
     library.removeSong('sq_retime')
   })
 
@@ -5043,6 +5065,39 @@ try {
     assert.equal(json.song.score.version, 2)
     assert.equal(json.song.score.ticksPerBeat, 1000)
     assert.equal(vocalNotesOf(json.song.score).length, 12)
+  })
+  await check('learned songs never reference MIDI bytes and upload handles expire', async () => {
+    const rawManifest = JSON.parse(readFileSync(join(tempHome, 'svs', 'library.json'), 'utf8'))
+    const learned = rawManifest.songs.find((entry) => entry.title === 'Route Song')
+    assert.equal(learned.source.sha256, undefined, 'manifest stores no source sha256 pointer')
+    assert.equal(learned.source.name, 'test.mid')
+    assert.equal(existsSync(join(tempHome, 'svs', 'sources')), false)
+
+    const analyzed = await call(midi, '/svs/api/analyze?name=ephemeral.mid')
+    const sha = analyzed.json.sha256
+    const cachedFile = join(tempHome, 'svs', 'import-cache', `${sha}.bin`)
+    assert.equal(existsSync(cachedFile), true, 'transient upload bytes live in import-cache/')
+
+    // Read-side expiry refuses a stale handle even without another analyze.
+    const old = new Date(Date.now() - 25 * 60 * 60 * 1000)
+    utimesSync(cachedFile, old, old)
+    const stalePreview = await call(JSON.stringify({ sha256: sha, candidateId: 't1c0' }), '/svs/api/preview')
+    assert.equal(stalePreview.status, 404)
+    assert.match(stalePreview.json.error, /no longer in the transient import cache/)
+
+    // Evicted handle cannot learn, while the already learned song still loads and exports MIDI.
+    const analyzed2 = await call(midi, '/svs/api/analyze?name=ephemeral2.mid')
+    const cached2 = join(tempHome, 'svs', 'import-cache', `${analyzed2.json.sha256}.bin`)
+    utimesSync(cached2, old, old)
+    await call(midi, '/svs/api/analyze?name=prune-trigger.mid')
+    assert.equal(existsSync(cached2), false, 'analyze prunes expired cache entries')
+    const staleLearn = await call(JSON.stringify({ sha256: analyzed2.json.sha256, candidateId: 't1c0', title: 'Too Late' }), '/svs/api/songs')
+    assert.equal(staleLearn.status, 404)
+    const storedLearned = library.getSong(learned.id)
+    assert.equal(storedLearned.bpm, 120)
+    const { songMidi } = await import('../core/export/midi-exporter.js')
+    const exportedMidi = songMidi(storedLearned)
+    assert.equal(Buffer.from(exportedMidi.subarray(0, 4)).toString('ascii'), 'MThd', 'MIDI export works purely from the .osr score')
   })
   await check('a second import of the same line is refused', async () => {
     const analyzed = await call(midi, '/svs/api/analyze?name=test.mid')
@@ -7228,8 +7283,21 @@ try {
     assert.equal(vocalNotesOf(osr).length, 42)
     assert.equal(vocalNotesOf(osr)[0].lyric, '呐')
     assert.equal(vocalNotesOf(osr)[0].pinyin, 'na', 'placeholder lyric carries its confirmed syllable')
-    assert.equal(stored.source.sha256, '4d1b0c0b18bb232515e019ff055e410f932031cac4bfce3aa37b74dbfe5cc4d7')
-    assert.equal(existsSync(join(freshLibrary, 'sources', `${stored.source.sha256}.mid`)), true)
+    assert.deepEqual(
+      vocalNotesOf(osr).map((note) => note.midi),
+      [
+        60, 60, 67, 67, 69, 69, 67,
+        65, 65, 64, 64, 62, 62, 60,
+        67, 67, 65, 65, 64, 64, 62,
+        67, 67, 65, 65, 64, 64, 62,
+        60, 60, 67, 67, 69, 69, 67,
+        65, 65, 64, 64, 62, 62, 60,
+      ],
+    )
+    assert.equal(stored.source, undefined, 'handwritten example carries no source MIDI reference')
+    assert.equal(existsSync(join(root, 'examples', 'xiaoxingxing', 'source.mid')), false)
+    assert.equal(existsSync(join(freshLibrary, 'sources')), false)
+    assert.equal(existsSync(join(freshLibrary, 'import-cache')), false)
   })
   await check('an existing library is never reseeded', () => {
     cli('song', 'delete', '小星星', '--yes', '--json')

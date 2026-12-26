@@ -79,6 +79,15 @@ function isMigratedRecord(record) {
   return isObject(record) && record.formatVersion === LIBRARY_VERSION && typeof record.scorePath === 'string'
 }
 
+function hasSourceSha(record) {
+  return isObject(record) && isObject(record.source) && typeof record.source.sha256 === 'string'
+}
+
+function withoutSourceSha(source) {
+  const { sha256: _dropped, ...origin } = source
+  return origin
+}
+
 /**
  * Try to take the cross-process migration lock (`.migration.lock`), waiting up
  * to LOCK_WAIT_MS. Returns the release function, or null when another process
@@ -290,6 +299,7 @@ export function convertLegacySongRecord(rawSong, sourceVersion = 7) {
   delete record.bpm
   delete record.lines
   delete record.phrases
+  if (isObject(record.source)) record.source = withoutSourceSha(record.source)
   return { record, doc }
 }
 
@@ -434,6 +444,7 @@ function quickNeedsWork(root, { retryQuarantine = true } = {}) {
     try {
       if (existsSync(quarantineDir) && readdirSync(quarantineDir).some((name) => name.endsWith('.json'))) return true
     } catch { return true }
+    if (existsSync(join(root, 'sources'))) return true
   }
   const libraryPath = join(root, 'library.json')
   if (existsSync(libraryPath)) {
@@ -442,6 +453,7 @@ function quickNeedsWork(root, { retryQuarantine = true } = {}) {
       if (!isObject(parsed) || !Array.isArray(parsed.songs)) return true
       if (parsed.version !== LIBRARY_VERSION) return true
       if (parsed.songs.some((song) => !isMigratedRecord(song))) return true
+      if (retryQuarantine && parsed.songs.some(hasSourceSha)) return true
     } catch {
       return true
     }
@@ -563,8 +575,9 @@ function runMigrationsUnderLock(root) {
   if (manifestWritable) {
     const hasUnmigrated = songs.some((song) => !isMigratedRecord(song))
     const needsMigrate = hasUnmigrated || oldVersion < LIBRARY_VERSION
+    const needsUnlink = songs.some(hasSourceSha)
     let backupOk = true
-    if (needsMigrate) {
+    if (needsMigrate || needsUnlink) {
       report.fromVersion = oldVersion
       try {
         report.backup = backupLibraryBaseline(root, oldVersion)
@@ -581,12 +594,12 @@ function runMigrationsUnderLock(root) {
       const activeIds = new Set()
       const failedByFile = new Map()
       const migratedNow = []
-      if (needsMigrate) libraryChanged = true
+      if (needsMigrate || needsUnlink) libraryChanged = true
 
       for (const raw of songs) {
         if (isMigratedRecord(raw)) {
           if (typeof raw.id === 'string' && !activeIds.has(raw.id)) {
-            active.push(raw)
+            active.push(hasSourceSha(raw) ? { ...raw, source: withoutSourceSha(raw.source) } : raw)
             activeIds.add(raw.id)
           }
           continue
@@ -665,6 +678,11 @@ function runMigrationsUnderLock(root) {
         } catch (error) {
           report.libraryError = `写入迁移后的 library.json 失败，已保留原文件：${error instanceof Error ? error.message : String(error)}`
         }
+      }
+      // Remove the legacy source-MIDI archive only after the manifest no longer
+      // carries `source.sha256` pointers to it.
+      if (typeof report.libraryError !== 'string' && existsSync(join(root, 'sources'))) {
+        try { rmSync(join(root, 'sources'), { recursive: true, force: true }) } catch { /* retried on next writable start */ }
       }
     }
   } else {

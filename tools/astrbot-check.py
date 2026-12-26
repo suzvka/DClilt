@@ -792,11 +792,12 @@ async def main():
                     'catalog.json', 'skills/compose/SKILL.md', 'vendor/skills/compose/SKILL.md',
                     'vendor/bin/svs.mjs', 'vendor/bin/svs-api.mjs', 'vendor/bin/seed.mjs',
                     'vendor/core/index.js', 'vendor/core/examples.js',
-                    'vendor/examples/xiaoxingxing/song.json', 'vendor/examples/xiaoxingxing/source.mid',
+                    'vendor/examples/xiaoxingxing/song.json', 'vendor/examples/xiaoxingxing/score.osr',
                     'views/library/index.html',
                     'views/library/app.js', 'views/library/svs-panel.js', 'views/library/score-editor.js',
                     '.astrbot-plugin/i18n/zh-CN.json'}
         assert required <= names, sorted(required - names)
+        assert 'vendor/examples/xiaoxingxing/source.mid' not in names
         meta = archive.read('metadata.yaml').decode('utf-8')
         assert f'name: {PLUGIN_NAME}' in meta and 'astrbot_version:' in meta, meta
         meta_version = re.search(r'^version:\s*["\']?([^"\'\s#]+)', meta, re.M).group(1)

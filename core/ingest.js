@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto'
-import { getSong, putSong, putSource, readSource, readConfig, MAX_TITLE, MAX_INTRO } from './library.js'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { getSong, putSong, readConfig, svsHome, MAX_TITLE, MAX_INTRO } from './library.js'
 import { buildLines, breaksOf, buildSong, segmentLines, withDefaultLyrics } from './score.js'
 import { beatNotesOfDoc, docNotes, withStudioNotes } from './document.js'
 import { annotationCount, normalizeAnnotations } from './annotations.js'
@@ -10,6 +12,78 @@ function songIdOf(sha256, candidateId, transpose) {
   return `sq_${createHash('sha256').update(`${sha256}:${candidateId}:${transpose}`).digest('hex').slice(0, 10)}`
 }
 
+// Transient upload cache for the two-step analyze -> preview/learn handshake.
+// Songs never reference these files: an entry only needs to outlive the user's
+// choice of candidate, not the imported song. Idle entries expire after a day
+// and the cache is capped, oldest-last-used first.
+const IMPORT_CACHE_TTL_MS = 24 * 60 * 60 * 1000
+const IMPORT_CACHE_LIMIT_BYTES = 64 * 1024 * 1024
+const IMPORT_CACHE_FILE = /^[0-9a-f]{64}\.bin$/
+
+function importCacheDir() {
+  return join(svsHome(), 'import-cache')
+}
+
+function pruneImportCache(dir, now = Date.now()) {
+  let entries
+  try {
+    entries = readdirSync(dir)
+      .filter((name) => IMPORT_CACHE_FILE.test(name))
+      .map((name) => {
+        const path = join(dir, name)
+        try {
+          const stat = statSync(path)
+          return { path, mtimeMs: stat.mtimeMs, size: stat.size }
+        } catch { return null }
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs)
+  } catch { return }
+  let total = entries.reduce((sum, entry) => sum + entry.size, 0)
+  for (const entry of entries) {
+    if (now - entry.mtimeMs <= IMPORT_CACHE_TTL_MS && total <= IMPORT_CACHE_LIMIT_BYTES) continue
+    try {
+      rmSync(entry.path, { force: true })
+      total -= entry.size
+    } catch { /* best-effort cache cleanup */ }
+  }
+}
+
+function cacheImportBytes(bytes) {
+  const sha256 = createHash('sha256').update(bytes).digest('hex')
+  const dir = importCacheDir()
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, `${sha256}.bin`)
+  if (!existsSync(file)) writeFileSync(file, bytes)
+  pruneImportCache(dir)
+  return sha256
+}
+
+/**
+ * Read transient upload bytes by the `sha256` handle returned from `analyze`.
+ * Returns `undefined` once the entry has been evicted or never existed.
+ *
+ * @param {string} sha256
+ * @returns {Uint8Array | undefined}
+ */
+export function readCachedImport(sha256) {
+  if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) return undefined
+  const file = join(importCacheDir(), `${sha256}.bin`)
+  try {
+    const now = Date.now()
+    const stat = statSync(file)
+    if (now - stat.mtimeMs > IMPORT_CACHE_TTL_MS) {
+      try { rmSync(file, { force: true }) } catch { /* best-effort cleanup */ }
+      return undefined
+    }
+    const bytes = readFileSync(file)
+    try { const date = new Date(now); utimesSync(file, date, date) } catch { /* best-effort LRU touch */ }
+    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  } catch {
+    return undefined
+  }
+}
+
 export function analyze(service, bytes, name, importerId, cache = true) {
   // One cap for every byte-based caller: the panel upload, the bridge and the
   // model-facing verb all end up here, and no importer may face unbounded input.
@@ -18,8 +92,9 @@ export function analyze(service, bytes, name, importerId, cache = true) {
     throw svsError(ERROR_CODES.TOO_LARGE, `a score file is at most ${limit} bytes, but this one is ${bytes.byteLength}`)
   }
   const { importer, imported } = service.import(bytes, { name, ...(importerId === undefined ? {} : { importerId }) })
-  const sha256 = createHash('sha256').update(bytes).digest('hex')
-  if (cache) putSource(bytes)
+  const sha256 = cache
+    ? cacheImportBytes(bytes)
+    : createHash('sha256').update(bytes).digest('hex')
   return {
     sha256,
     bytes: bytes.byteLength,
@@ -35,8 +110,8 @@ export function preview(service, body) {
   const { sha256, candidateId } = body
   if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) { throw svsError(ERROR_CODES.INVALID, 'sha256 must be the hash returned by analyze') }
   if (typeof candidateId !== 'string' || candidateId === '') { throw svsError(ERROR_CODES.INVALID, 'candidateId is required') }
-  const bytes = readStoredSource(sha256)
-  if (bytes === undefined) { throw svsError(ERROR_CODES.NOT_FOUND, 'that upload is not in the source cache; upload the file again') }
+  const bytes = readCachedImport(sha256)
+  if (bytes === undefined) { throw svsError(ERROR_CODES.NOT_FOUND, 'that upload is no longer in the transient import cache; upload the file again') }
   const config = readConfig()
   const { imported } = service.import(bytes, {
     name: typeof body.name === 'string' ? body.name : 'preview',
@@ -84,8 +159,8 @@ export function learn(service, body) {
   }
   if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) { throw svsError(ERROR_CODES.INVALID, 'sha256 must be the hash returned by analyze') }
   if (typeof candidateId !== 'string' || candidateId === '') { throw svsError(ERROR_CODES.INVALID, 'candidateId is required') }
-  const bytes = readStoredSource(sha256)
-  if (bytes === undefined) { throw svsError(ERROR_CODES.NOT_FOUND, 'that upload is not in the source cache; upload the file again') }
+  const bytes = readCachedImport(sha256)
+  if (bytes === undefined) { throw svsError(ERROR_CODES.NOT_FOUND, 'that upload is no longer in the transient import cache; upload the file again') }
   let songLanguage
   if (body.language !== undefined && body.language !== null && body.language !== '') {
     try {
@@ -107,7 +182,7 @@ export function learn(service, body) {
     title: typeof title === 'string' && title.trim() !== '' ? title.trim().slice(0, MAX_TITLE) : 'Untitled',
     intro: typeof body.intro === 'string' ? body.intro.slice(0, MAX_INTRO) : '',
     ...(songLanguage === undefined ? {} : { language: songLanguage }),
-    source: { sha256, name: typeof body.name === 'string' ? body.name : '', bytes: bytes.byteLength, importer: importer.id },
+    source: { name: typeof body.name === 'string' ? body.name : '', importer: importer.id },
     imported,
     candidateId,
     transpose: Number(transpose) || 0,
@@ -247,17 +322,5 @@ function publicLine(line) {
     low: line.low,
     high: line.high,
     lyric: line.lyric,
-  }
-}
-
-/**
- * @param {string} sha256
- * @returns {Uint8Array | undefined}
- */
-function readStoredSource(sha256) {
-  try {
-    return readSource(sha256)
-  } catch {
-    return undefined
   }
 }

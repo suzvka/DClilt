@@ -120,7 +120,11 @@ export function buildSong({ id, title, source, imported, candidateId, transpose 
       title,
       intro,
       language: songLanguage,
-      source: { ...source, format: imported.format },
+      source: {
+        ...(typeof source?.name === 'string' ? { name: source.name } : {}),
+        format: imported.format,
+        ...(typeof source?.importer === 'string' ? { importer: source.importer } : {}),
+      },
       candidate: { id: candidate.id, label: candidate.label },
       score,
       meter: imported.meta.meter,

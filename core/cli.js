@@ -25,12 +25,12 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename } from 'node:path'
 import { isRetryableError } from './errors.js'
-import { findMedia, readConfig, readSource } from './library.js'
+import { findMedia, readConfig } from './library.js'
 import {
   addVariant, copySong, findVariant, listSongs, removeSong, requireSong, updateSong, MAX_INTRO, MAX_TITLE,
 } from './library.js'
 import { readUsage, renderUsage } from './usage.js'
-import { analyze, learn } from './ingest.js'
+import { analyze, learn, readCachedImport } from './ingest.js'
 import { applyOps, durationSeconds, notesOfLine, parseLines, splitSyllables, breakPositionsAtGaps, buildLines } from './score.js'
 import { compose, composeSummary, renderComposed } from './compose.js'
 import { DEFAULT_LANGUAGE, normalizeLanguage, parseLanguageCode } from './languages.js'
@@ -219,7 +219,7 @@ export async function runArgv(tokens, input, { service, jobs, mediaUrl } = {}) {
       case 'language': return { output: songLanguageCommand(rest, flags) }
       case 'copy': return { output: songCopy(rest[0], flags) }
       case 'breaks': return { output: songBreaks(rest, flags) }
-      case 'retime': return { output: songRetime(rest[0], flags, service) }
+      case 'retime': return { output: songRetime(rest[0]) }
       case 'delete': return { output: songDelete(rest[0], flags) }
       default: throw new Error(`unknown "song" command${verb === undefined ? '' : ` ${JSON.stringify(verb)}`}; try "svs help"`)
     }
@@ -589,7 +589,9 @@ function songShow(id, flags) {
   return [
     `${song.title} (${song.id})`,
     `  lines: ${song.lines.length}   notes: ${song.notes.length}   duration: ${song.durationSec.toFixed(1)}s   bpm: ${song.bpm}   meter: ${song.meter.join('/')}   language: ${normalizeLanguage(song.language) || DEFAULT_LANGUAGE}`,
-    `  source: ${song.source?.name ?? '?'} (${song.source?.format ?? '?'}, line ${song.candidate?.label ?? '?'})`,
+    song.source
+      ? `  source: ${song.source.name ?? '?'} (${song.source.format ?? '?'}, line ${song.candidate?.label ?? '?'})`
+      : '  source: authored score (no source MIDI)',
     `  segmentation: ${song.segmentation?.mode ?? 'gap'}${segmentationDetail(song.segmentation)}`,
     `  created: ${song.createdAt}   updated: ${song.updatedAt}`,
     `  intro: ${song.intro === '' ? '(none)' : song.intro}`,
@@ -856,48 +858,15 @@ function songCopy(id, flags) {
 }
 
 /**
- * Read a song's canonical tempo, or repair a legacy import from its original
- * score file when asked with `--from-source`.
- *
- * MIDI is an import format, not the stored document, so the source file must
- * never overwrite the canonical tempo implicitly: without `--from-source` this
- * only reports what the score says, and a song whose tempo was set by an edit
- * (`manual.tempo`) refuses source repair outright.
+ * Report a song's canonical tempo. Tempo lives in the StudioDoc score, so it is
+ * changed by editing the score (`tempo` edit), never re-read from a source file.
  *
  * @param {string | undefined} id
- * @param {Map<string, any>} flags
- * @param {import('./service.js').SvsService} service
  */
-function songRetime(id, flags, service) {
-  const target = needId(id, 'song retime <id> [--from-source]')
+function songRetime(id) {
+  const target = needId(id, 'song retime <id>')
   const song = requireSong(target)
-  if (flags.get('from-source') !== true) {
-    return `${target} uses ${song.bpm} BPM (${song.durationSec}s); pass --from-source to repair a legacy import from its original score file.`
-  }
-  if (song.manual?.tempo === true) {
-    throw new Error(`refusing to retime ${target} from its source file: its tempo was set by an edit; change it on the score instead`)
-  }
-  const sha = song.source?.sha256
-  if (typeof sha !== 'string' || sha === '') throw new Error(`${target} has no stored source, so its tempo cannot be re-derived; import the file again`)
-  let bytes
-  try {
-    bytes = readSource(sha)
-  } catch {
-    throw new Error(`the source of ${target} is missing from the library; upload the file again`)
-  }
-  const { imported } = service.import(bytes, { name: song.source?.name ?? 'source' })
-  const bpm = Math.max(1, Math.round(imported.meta.bpm))
-  const before = song.bpm
-  const updated = updateSong(target, (record) => {
-    record.score = { ...record.score, tempo: bpm }
-    record.meter = imported.meta.meter
-    record.durationSec = durationSeconds(record.notes, bpm)
-    record.tempo = { at: new Date().toISOString(), fromBpm: before, toBpm: bpm }
-    record.manual = { ...(record.manual ?? {}), tempo: true }
-  })
-  return before === bpm
-    ? `${target} already uses ${bpm} BPM (${updated.durationSec}s).`
-    : `Retimed ${target}: ${before} → ${bpm} BPM, ${updated.durationSec}s.`
+  return `${target} uses ${song.bpm} BPM (${song.durationSec}s); change tempo by editing the score.`
 }
 
 /**
@@ -1248,11 +1217,9 @@ function importLearn(args, flags, service) {
  */
 function readScoreBytes(spec) {
   if (/^[0-9a-f]{64}$/.test(spec)) {
-    try {
-      return { bytes: readSource(spec), name: 'upload' }
-    } catch {
-      throw new Error(`no upload ${spec} is in the source cache; analyze the file path first`)
-    }
+    const bytes = readCachedImport(spec)
+    if (bytes !== undefined) return { bytes, name: 'upload' }
+    throw new Error(`no upload ${spec} is in the transient import cache; analyze the file path again`)
   }
   let stat
   try {
@@ -1636,7 +1603,7 @@ export function helpText() {
     'svs import analyze <file|sha256> | learn <sha256> <candId> [--title T] [--name F] [--transpose N]',
     'svs song brief <id|歌名> [--variant v2]（演唱前看这一屏：每行歌词/音符数/静音/标注 + range 与每行音节数）',
     'svs song list [--limit N] | show <id> | rename <id> <title> | intro <id> [<txt>（省略=清空）] | language <id> [<code>] | copy <id> [--title T]',
-    '         breaks <id> [<note>,...] [--gap B | --none] [--dry-run] | retime <id> [--from-source]（查看 bpm；显式从旧导入源谱修复一次） | delete <id> --yes',
+    '         breaks <id> [<note>,...] [--gap B | --none] [--dry-run] | retime <id>（查看 bpm） | delete <id> --yes',
     'svs lyrics show <id> [--lines 1,3-5] [--variant v2] | update <id>（读 stdin 块）',
     'svs notes show <id> [--lines 1,3-5] [--variant v2] [--full]（音高视图；演唱不需要，--full 加 midi/start/dur）',
     'svs annotations show <id> [--lines 1,3-5] | add <id> --line <n> [--kind sing|section|general] <text>',

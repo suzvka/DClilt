@@ -8,15 +8,15 @@
  * library.json         song manifest (atomic rewrite); each record holds host
  *                      metadata, line breaks and `scorePath` (library version 8)
  * scores/<id>.osr      omni-score StudioDoc v2 per song, referenced relatively
- * sources/<sha>.mid    immutable uploaded score bytes, content-addressed
  * media/<id>.<ext>     rendered audio cache keyed by job id (or content hash),
  *                      pruned oldest-first past `mediaCacheLimitMB`
  * ```
  *
- * Storing the original bytes content-addressed is what makes `pipelineVersion`
- * meaningful. The score file itself is format-neutral (`StudioDoc` v2), so
- * lines, beat notes and bpm are projections derived on read and never
- * persisted in the manifest.
+ * The score file itself is format-neutral and self-contained (`StudioDoc` v2),
+ * so lines, beat notes and bpm are projections derived on read and never
+ * persisted in the manifest. The library never retains or references original
+ * import files; transient upload bytes for the analyze→learn handshake live in
+ * `import-cache/` managed by `ingest.js`.
  *
  * @module svs/core/library
  */
@@ -234,27 +234,6 @@ function writeLibraryLocked(library) {
     return persistedSong(song)
   })
   writeManifest(persisted)
-}
-
-/**
- * Store score bytes by content hash.
- * @param {Uint8Array} bytes
- * @returns {string} sha256 hex.
- */
-export function putSource(bytes) {
-  const dir = ensureDir('sources')
-  const sha = createHash('sha256').update(bytes).digest('hex')
-  const path = join(dir, `${sha}.mid`)
-  if (!existsSync(path)) writeFileSync(path, bytes)
-  return sha
-}
-
-/**
- * @param {string} sha
- * @returns {Uint8Array}
- */
-export function readSource(sha) {
-  return readFileSync(join(svsHome(), 'sources', `${sha}.mid`))
 }
 
 const MEDIA_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,47}$/i
@@ -506,7 +485,7 @@ export function updateSong(id, mutate) {
 
 /**
  * Duplicate a song under a fresh id. Everything travels with it — notes,
- * lines, lyrics, variants, source reference — because a copy is a new
+ * lines, lyrics, variants, origin label — because a copy is a new
  * document, not a re-import.
  * @param {string} id
  * @param {{ title?: string, intro?: string }} [overrides]
@@ -589,19 +568,4 @@ export function addVariant(songId, variant) {
 export function findVariant(song, id) {
   if (id === undefined) return undefined
   return (song.variants ?? []).find((variant) => variant.id === id)
-}
-
-/** Delete every stored score whose bytes are no longer referenced by a song. */
-export function pruneSources() {
-  const referenced = new Set(readManifest().songs.map((song) => song.source?.sha256).filter(Boolean))
-  const dir = join(svsHome(), 'sources')
-  if (!existsSync(dir)) return 0
-  let removed = 0
-  for (const name of readdirSync(dir)) {
-    const sha = name.replace(/\.mid$/, '')
-    if (referenced.has(sha)) continue
-    rmSync(join(dir, name), { force: true })
-    removed++
-  }
-  return removed
 }

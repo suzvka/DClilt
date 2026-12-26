@@ -588,6 +588,10 @@ export function persistedSong(song) {
   delete copy.lines
   delete copy.phrases
   delete copy.score
+  if (copy.source !== null && typeof copy.source === 'object' && 'sha256' in copy.source) {
+    const { sha256: _dropped, ...origin } = copy.source
+    copy.source = origin
+  }
   const hasScore = song.score !== null && typeof song.score === 'object'
   if (hasScore || Number.isInteger(song.noteCount)) {
     copy.noteCount = hasScore ? docNotes(song.score).length : song.noteCount

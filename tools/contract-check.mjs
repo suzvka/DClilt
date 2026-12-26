@@ -59,7 +59,6 @@ const { buildSong } = await import('../core/score.js')
 const library = await import('../core/library.js')
 const { apply } = await import('../index.js')
 
-const sha = library.putSource(midi)
 const tools = []
 const routes = []
 const provided = new Map()
@@ -81,7 +80,7 @@ const { imported } = service.import(midi, { name: 'contract.mid' })
 const song = buildSong({
   id: 'sq_contract',
   title: 'Contract Song',
-  source: { sha256: sha, name: 'contract.mid', bytes: midi.byteLength, importer: 'midi' },
+  source: { name: 'contract.mid', importer: 'midi' },
   imported,
   candidateId: imported.candidates[0].id,
   transpose: 0,
