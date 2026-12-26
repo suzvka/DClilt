@@ -131,6 +131,10 @@
  *   `pcm` says the provider returns mono 16-bit PCM WAV, so a request may be
  *   rendered one segment at a time and joined.
  * @property {(request: SynthesisRequest, signal: AbortSignal) => Promise<SynthesisResult>} synthesize
+ * @property {(request: SynthesisRequest, signal?: AbortSignal) => Promise<number[]>} [predictDurations]
+ *   Predict per-phoneme durations in seconds for a request carrying
+ *   `phonemeState` (same order and length as `phonemeState.phonemes`, rests
+ *   included). Absent means this service cannot predict phoneme durations.
  * @property {(request: SynthesisRequest) => string} [cacheKey] Identity of the
  *   render inputs the provider resolves from its own settings (endpoint, engine,
  *   voicebank, speaker). Two requests with the same request, provider and
@@ -242,6 +246,9 @@ export function assertSynth(provider) {
   requireText(provider.id, 'synth.id')
   requireText(provider.label, 'synth.label')
   if (typeof provider.synthesize !== 'function') throw new TypeError(`synth ${provider.id}: synthesize must be a function`)
+  if (provider.predictDurations !== undefined && typeof provider.predictDurations !== 'function') {
+    throw new TypeError(`synth ${provider.id}: predictDurations must be a function when present`)
+  }
   if (provider.cacheKey !== undefined && typeof provider.cacheKey !== 'function') {
     throw new TypeError(`synth ${provider.id}: cacheKey must be a function when present`)
   }

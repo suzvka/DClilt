@@ -6,10 +6,15 @@
  * `TrackBar` (which can delete `vt_main`), multi-track MIDI import and a
  * `CurveLane` that DClilt's minimal DCsynth `/synth` provider cannot honour.
  */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { PianoOverview, PianoRoll, getStudioPlayer, useScoreEditor } from '@yungui/omni-score/react'
-import { readMidi } from '@yungui/omni-score'
-import { transformCommitDoc } from './doc-model.js'
+import { applySyllableUnits, readMidi } from '@yungui/omni-score'
+import { transformCommitDoc, pendingDurationPredictions } from './doc-model.js'
+import { parsePhonemeTokens } from './lexicon.js'
+
+/** Debounce before auto-predicting (shorter than omni-score's 1s prewarm so
+ * the first render already uses the predicted edit layer). */
+const AUTO_PREDICT_DELAY_MS = 400
 
 const SNAP_OPTIONS = [
   { value: 1, label: '1/1 拍' },
@@ -76,6 +81,9 @@ export function EditorSession({
     backend,
     initialDoc,
     language,
+    // Non-empty voiceId triggers backend.prepareVoice (voicebank lexicon load);
+    // the host ignores the value and uses the active connection's singer.
+    voiceId: 'active',
     renderConfig,
     transformCommit: transformCommitDoc,
     storagePrefix: 'dclilt-score',
@@ -85,6 +93,42 @@ export function EditorSession({
     suspendAutoPrewarm: writable === false,
   })
   studioRef.current = studio
+
+  // ---- automatic duration prediction (omni-score three-layer edit) ----------
+  // Segments whose syllables resolve to real phoneme tokens but lack a valid
+  // edit layer (`syllable.automation`) are predicted automatically. Results go
+  // through omni-score's `predictPhonemes` → `applyAutomationDurations`, so the
+  // raw layer stays derived and `syllable.user` boundary offsets keep winning.
+  const [predicting, setPredicting] = useState(false)
+  const predictRef = useRef(studio.predictPhonemes)
+  predictRef.current = studio.predictPhonemes
+  const autoPredict = writable !== false
+    && typeof backend?.predictDurations === 'function'
+    && studio.canRender
+  const pendingPredict = useMemo(
+    () => (autoPredict ? pendingDurationPredictions(studio.doc, studio.views) : { key: '', carrierIds: [] }),
+    [autoPredict, studio.doc, studio.views],
+  )
+  const pendingCarrierIdsRef = useRef(pendingPredict.carrierIds)
+  pendingCarrierIdsRef.current = pendingPredict.carrierIds
+  /** Pending-set keys already attempted in this session. Kept across the
+   * pending set emptying so undo can restore the pre-prediction doc without
+   * re-triggering a prediction loop (manual right-click prediction remains). */
+  const predictedKeysRef = useRef(new Set())
+  useEffect(() => {
+    if (!autoPredict || pendingPredict.key === '' || predicting) return undefined
+    if (predictedKeysRef.current.has(pendingPredict.key)) return undefined
+    const key = pendingPredict.key
+    const timer = window.setTimeout(() => {
+      if (predictedKeysRef.current.has(key)) return
+      predictedKeysRef.current.add(key)
+      setPredicting(true)
+      Promise.resolve(predictRef.current?.(pendingCarrierIdsRef.current))
+        .catch(() => {})
+        .finally(() => setPredicting(false))
+    }, AUTO_PREDICT_DELAY_MS)
+    return () => window.clearTimeout(timer)
+  }, [autoPredict, pendingPredict.key, predicting])
 
   // Unmount (switching documents or leaving the workbench) stops playback and
   // background segment rendering.
@@ -124,14 +168,83 @@ export function EditorSession({
     if (target.tagName === 'SELECT' || target.closest('button')) rollRef.current?.focus()
   }
 
+  // ---- phoneme sequence editor (selected syllable group) -------------------
+  const selectedGroup = useMemo(() => {
+    if (!studio.selection || studio.selection.size === 0) return null
+    for (const id of studio.selection) {
+      const group = studio.groupByNote.get(id)
+      if (group) return group
+    }
+    return null
+  }, [studio.selection, studio.groupByNote])
+  const groupKey = selectedGroup
+    ? `${selectedGroup.ids.join('|')}:${selectedGroup.phonemes.join(' ')}:${selectedGroup.unknown ? 'u' : 'k'}`
+    : ''
+  const selectedGroupRef = useRef(selectedGroup)
+  selectedGroupRef.current = selectedGroup
+  const [phonemeDraft, setPhonemeDraft] = useState('')
+  useEffect(() => {
+    const group = selectedGroupRef.current
+    setPhonemeDraft(group ? group.phonemes.join(' ') : '')
+  }, [groupKey])
+  const selectedGroupHasSpec = useMemo(() => {
+    if (!selectedGroup) return false
+    const ids = new Set(selectedGroup.ids)
+    return (studio.doc?.tracks ?? []).some((track) => track.id === studio.activeTrackId
+      && Array.isArray(track.notes)
+      && track.notes.some((note) => ids.has(note.id) && note.syllable !== undefined))
+  }, [selectedGroup, studio.doc, studio.activeTrackId])
+  const normalizeLang = (value) => (typeof value === 'string' ? value.trim().toLowerCase() : '')
+  const groupLanguage = (() => {
+    const carrier = selectedGroup ? studio.notes.find((note) => note.id === selectedGroup.ids[0]) : null
+    return normalizeLang(carrier?.language) || normalizeLang(studio.activeVocal?.language) || normalizeLang(language) || 'zh'
+  })()
+  const phonemeEditable = writable && selectedGroup !== null && !selectedGroup.synthetic && !selectedGroup.rest
+  const applyPhonemes = () => {
+    if (!phonemeEditable) return
+    try {
+      const tokens = typeof backend?.parsePhonemes === 'function'
+        ? backend.parsePhonemes(phonemeDraft, groupLanguage)
+        : parsePhonemeTokens(phonemeDraft, groupLanguage, null)
+      const next = applySyllableUnits(studio.doc, [{
+        noteIds: selectedGroup.ids,
+        phonemes: tokens,
+        language: groupLanguage,
+      }], studio.activeTrackId)
+      if (next !== studio.doc) studio.commit(next)
+      studio.setError('')
+    } catch (error) {
+      studio.setError(error instanceof Error ? error.message : String(error))
+    }
+  }
+  const resetPhonemes = () => {
+    if (!writable || !selectedGroup || !selectedGroupHasSpec) return
+    const ids = new Set(selectedGroup.ids)
+    const next = {
+      ...studio.doc,
+      tracks: studio.doc.tracks.map((track) => {
+        if (track.id !== studio.activeTrackId || !Array.isArray(track.notes)) return track
+        return {
+          ...track,
+          notes: track.notes.map((note) => {
+            if (!ids.has(note.id) || note.syllable === undefined) return note
+            const { syllable: _spec, ...rest } = note
+            return rest
+          }),
+        }
+      }),
+    }
+    studio.commit(next)
+    studio.setError('')
+  }
+
   const releaseSelection = (event) => {
     if (!studio.selection.size && !studio.editing) return
     const target = event.target
     if (!(target instanceof Element)) return
     if (rollRef.current?.contains(target)) return
     if (target.closest('[data-keep-selection]')) return
-    studio.setSelection(new Set())
-    studio.setEditing(null)
+    studio.resetFocus()
   }
 
   const playToggle = () => {
@@ -197,9 +310,17 @@ export function EditorSession({
         />
         {studio.paused && !studio.rendering ? <span className="pe-mono pe-dim">已暂停</span> : null}
         {studio.rendering ? <span className="pe-status">{studio.progress || '渲染中…'}</span> : null}
+        {predicting ? <span className="pe-status">时长预测中…</span> : null}
         {studio.awaitingSegment !== null ? <span className="pe-status">等待段 {studio.awaitingSegment + 1}</span> : null}
         {studio.playbackMissingCount > 0 ? <span className="pe-status">补齐 {studio.playbackMissingCount} 段</span> : null}
-        <span className="pe-status pe-count">{studio.notes.length} 音符 · {studio.unknownLyrics.length ? `${studio.unknownLyrics.length} 未解析` : '音节就绪'}</span>
+        {studio.resolverReady && studio.lexicon?.text && !studio.lexicon?.busy
+          ? <span className="pe-status pe-dim" title="声库词典状态">{studio.lexicon.text}</span>
+          : null}
+        <span className="pe-status pe-count">
+          {studio.notes.length} 音符 · {!studio.resolverReady
+            ? (studio.lexicon?.text || '词典加载中…')
+            : studio.unknownLyrics.length ? `${studio.unknownLyrics.length} 未解析` : '音素就绪'}
+        </span>
       </div>
 
       <div className="pe-bar pe-tools" data-keep-selection>
@@ -270,6 +391,56 @@ export function EditorSession({
         <button type="button" className="pe-btn" onClick={() => midiInputRef.current?.click()} disabled={!writable} title="把单轨 MIDI 导入主唱轨（替换当前乐谱内容）">导入 .mid</button>
         <button type="button" className="pe-btn" onClick={studio.exportMidi} title="导出当前主唱轨 MIDI">导出 .mid</button>
         <button type="button" className="pe-btn" onClick={onDownloadOsr} title="下载当前乐谱的 .osr 文件">下载 .osr</button>
+      </div>
+
+      <div className="pe-bar pe-phonemes" data-keep-selection>
+        <label className="pe-field pe-phoneme-field">
+          <span>音素序列</span>
+          <input
+            type="text"
+            className="pe-phoneme-input"
+            aria-label="音素序列"
+            placeholder={selectedGroup
+              ? (selectedGroup.rest ? '休止音符固定为 SP' : '空格分隔 token，如 zh/h zh/ang')
+              : '选中音符或拖音组后编辑音素序列'}
+            value={phonemeDraft}
+            disabled={!phonemeEditable}
+            onChange={(event) => setPhonemeDraft(event.target.value)}
+            onKeyDown={(event) => {
+              event.stopPropagation()
+              if (event.key === 'Enter') applyPhonemes()
+            }}
+            spellCheck={false}
+          />
+        </label>
+        <button
+          type="button"
+          className="pe-btn"
+          onClick={applyPhonemes}
+          disabled={!phonemeEditable || phonemeDraft.trim() === ''}
+          title="把音素序列写入选中音符组（成为显式音素）"
+        >
+          应用音素
+        </button>
+        <button
+          type="button"
+          className="pe-btn"
+          onClick={resetPhonemes}
+          disabled={!writable || !selectedGroup || !selectedGroupHasSpec}
+          title="清除显式音素，按歌词/发音覆写重新自动解析"
+        >
+          重置为自动
+        </button>
+        {selectedGroup ? (
+          <span className="pe-mono pe-dim">
+            {selectedGroup.rest
+              ? '休止组'
+              : `歌词「${selectedGroup.lyric || selectedGroup.pinyin || '—'}」${selectedGroup.unknown ? ' · 未解析' : ` · ${selectedGroup.phonemes.length} 音素`}`}
+            {selectedGroupHasSpec ? ' · 显式音素' : ''}
+          </span>
+        ) : (
+          <span className="pe-mono pe-dim">选中一个音符或拖音组后可查看与编辑音素序列</span>
+        )}
       </div>
 
       {studio.activeVocal ? <PianoOverview studio={studio} /> : null}

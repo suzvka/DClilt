@@ -10,6 +10,7 @@
  *   el.songs = songSummaries
  *   el.caps = capabilities
  *   el.onOpenLineEditor = (songId) => { ... }
+ *   el.onBack = () => { ... }            // optional: shows the 「返回曲库」 button
  *   host.append(el)
  *   el.openDocument({ kind: 'song', id })   // or { kind: 'canvas', key }
  *
@@ -117,6 +118,10 @@ const SHADOW_CSS = `
 .pe-field{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#94a3b8}
 .pe-field select,.pe-field input{background:#0b1018;color:#e6edf6;border:1px solid #303a4a;border-radius:6px;padding:2px 6px;font-size:12px;min-height:26px}
 .pe-field select:disabled,.pe-field input:disabled{opacity:.5}
+.pe-phonemes{gap:6px}
+.pe-phoneme-field{flex:1;min-width:240px}
+.pe-field input.pe-phoneme-input{flex:1;min-width:200px;font-family:ui-monospace,'JetBrains Mono',monospace;letter-spacing:.02em}
+.pe-phoneme-input::placeholder{color:#5b6779}
 .pe-canvas{position:relative;flex:1;min-height:0;display:flex;flex-direction:column;border:1px solid rgba(148,163,184,.22);border-radius:10px;overflow:hidden;background:#12161c}
 .pe-roll-wrap{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
 .pe-lock{position:absolute;inset:0;z-index:4;display:grid;place-items:center;background:rgba(15,23,42,.18);color:#cbd5e1;font-size:12px;cursor:not-allowed;user-select:none}
@@ -143,7 +148,7 @@ export class SvsScoreEditor extends HTMLElement {
   constructor() {
     super()
     this.attachShadow({ mode: 'open' })
-    this._props = { transport: null, writable: true, songs: [], caps: null, onOpenLineEditor: null }
+    this._props = { transport: null, writable: true, songs: [], caps: null, onOpenLineEditor: null, onBack: null }
     this._root = null
     this._appRef = null
     this._pendingRef = null
@@ -168,6 +173,9 @@ export class SvsScoreEditor extends HTMLElement {
 
   set onOpenLineEditor(fn) { this._update({ onOpenLineEditor: typeof fn === 'function' ? fn : null }) }
   get onOpenLineEditor() { return this._props.onOpenLineEditor }
+
+  set onBack(fn) { this._update({ onBack: typeof fn === 'function' ? fn : null }) }
+  get onBack() { return this._props.onBack }
 
   _update(patch) {
     this._props = { ...this._props, ...patch }

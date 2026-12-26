@@ -77,7 +77,7 @@
     "build:astrbot": "python tools/package-astrbot.py"
   },
   "dependencies": {
-    "@yungui/omni-score": "^0.2.1"
+    "@yungui/omni-score": "^0.2.2"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": "*"
@@ -93,6 +93,7 @@
   "devDependencies": {
     "esbuild": "^0.25.12",
     "konva": "^10.10.0",
+    "pinyin-pro": "^3.29.5",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-konva": "^19.3.2"

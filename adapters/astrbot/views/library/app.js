@@ -44,6 +44,29 @@ function abortError(signal) {
   return error
 }
 
+/**
+ * `apiPost` cannot abort the underlying HTTP request, but resolving the
+ * caller as soon as omni-score aborts lets the render queue (and duration
+ * prediction) discard stale work immediately instead of keeping the lane busy.
+ */
+function withAbort(pending, signal) {
+  if (!signal) return pending
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortError(signal))
+    signal.addEventListener('abort', onAbort, { once: true })
+    pending.then(
+      (result) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(result)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
 function showReadOnly(writable) {
   if (writable) {
     notice.hidden = true
@@ -77,33 +100,19 @@ const transport = {
   renderSegment: async (body, options = {}) => {
     const signal = options?.signal
     if (signal?.aborted) throw abortError(signal)
-    const pending = rpc('segment.render', { body })
-    if (!signal) {
-      const value = await pending
-      return base64Bytes(value?.base64)
-    }
-    // `apiPost` cannot abort the underlying HTTP request, but resolving the
-    // caller as soon as omni-score aborts lets the render queue discard the
-    // stale segment immediately instead of keeping the lane busy.
-    const value = await new Promise((resolve, reject) => {
-      const onAbort = () => reject(abortError(signal))
-      signal.addEventListener('abort', onAbort, { once: true })
-      pending.then(
-        (result) => {
-          signal.removeEventListener('abort', onAbort)
-          resolve(result)
-        },
-        (error) => {
-          signal.removeEventListener('abort', onAbort)
-          reject(error)
-        },
-      )
-    })
+    const value = await withAbort(rpc('segment.render', { body }), signal)
     return base64Bytes(value?.base64)
+  },
+  predictDurations: async (body, options = {}) => {
+    const signal = options?.signal
+    if (signal?.aborted) throw abortError(signal)
+    const value = await withAbort(rpc('segment.predict', { body }), signal)
+    return Array.isArray(value?.durations) ? value.durations : null
   },
   getConfig: () => rpc('config.get'),
   saveConfig: (patch) => rpc('config.save', { patch }),
   listVoicebanks: (providerId) => rpc('voicebanks', providerId ? { providerId } : {}),
+  getLexicon: (language) => rpc('lexicon', { language }),
   providerUsage: (providerId) => rpc('usage', providerId ? { providerId } : {}),
   mediaUsage: () => rpc('media.usage'),
   clearMediaCache: () => rpc('media.clear'),

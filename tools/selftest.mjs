@@ -2394,36 +2394,85 @@ try {
     }
   })
 
-  await check('piano doc-model converges lyric/pinyin fields and strips phoneme specs; browser backend decodes WAV', async () => {
+  await check('renderEditorSegment crops phrase SP pads before fitting segment body samples', async () => {
+    const { SvsService } = await import('../core/service.js')
+    const local = new SvsService()
+    // 边距 0.1s 静音 + 0.5s 有声体 + 0.1s 尾边距静音（0.7s @ 8kHz = 5600 samples）
+    const padded = new Float32Array(5600)
+    padded.fill(0.5, 800, 4800)
+    const fake = {
+      id: 'edge-crop-synth', label: 'edge-crop',
+      capabilities: () => ({ pcm: true }),
+      cacheKey: () => 'edge-crop-v1',
+      synthesize: async () => ({ bytes: encodeWav(padded, 8000), format: 'wav' }),
+    }
+    local.registerSynth(fake)
+    const previousProvider = library.readConfig().synthProvider
+    library.writeConfig({ synthProvider: 'edge-crop-synth' })
+    const memCache = new Map()
+    const cache = { get: (k) => memCache.get(k), set: (k, v) => memCache.set(k, v) }
+    try {
+      const segment = {
+        index: 0, startTick: 1000, endTick: 1500, startSec: 1, endSec: 1.5, headPadSeconds: 0.1, tailPadSeconds: 0.1,
+        notes: [{ id: 'e1', startTick: 1000, endTick: 1500, startSec: 0, durSec: 0.5, midi: 60, lyric: 'da', pinyin: 'da', groupId: 'ge', rest: false }],
+      }
+      const payload = {
+        members: [['e1']],
+        syllables: [{ lyric: 'da', pinyin: 'da', phonemes: ['zh/d', 'zh/a'], language: 'zh', unknown: false }],
+        effective: [0.1, 0.4],
+        headPadSeconds: 0.1,
+        tailPadSeconds: 0.1,
+      }
+      const result = await segmentRender.renderEditorSegment(local, { segment, payload, config: { bpm: 120, ticksPerBeat: 1000, language: 'zh' } }, { retries: 0, cache })
+      const decoded = decodeWavPcm(result.wav)
+      assert.equal(decoded.samples.length, 4000, '返回段体 0.5s @ 8kHz，而非未裁边距的前 0.5s')
+      for (let i = 0; i < decoded.samples.length; i += 1) {
+        assert.ok(Math.abs(decoded.samples[i] - 0.5) < 1e-3, `sample ${i} should be body signal after cropping both SP pads`)
+      }
+    } finally {
+      library.writeConfig({ synthProvider: previousProvider })
+    }
+  })
+
+  await check('piano doc-model keeps Hanzi lyric, pinyin override and explicit phoneme specs; browser backend decodes WAV', async () => {
     const prev = docModel.prepareEditorDoc({
       version: 2, name: 'x', tempo: 100, ticksPerBeat: 1000,
       tracks: [{
         id: 'other_vocal', kind: 'vocal', name: '轨',
         notes: [
-          { id: 'a', start: 0, length: 1000, midi: 60, lyric: '行', pinyin: 'hang', groupId: 'ga', syllable: { phonemes: ['x', 'ing'] } },
+          { id: 'a', start: 0, length: 1000, midi: 60, lyric: '行', pinyin: 'hang', groupId: 'ga', syllable: { phonemes: ['zh/x', 'zh/ing'], language: 'zh' } },
           { id: 'b', start: 1000, length: 1000, midi: 62, lyric: 'le', pinyin: '', groupId: 'gb' },
         ],
         curves: { stepTick: 62.5, curves: [] },
       }],
     }, { title: 'x', language: 'zh' })
     assert.equal(prev.tracks[0].id, 'vt_main')
-    assert.equal(prev.tracks[0].notes[0].lyric, 'hang', 'Hanzi display lyric falls back to confirmed pinyin cache')
-    assert.equal(prev.tracks[0].notes[0].syllable, undefined)
+    assert.equal(prev.tracks[0].notes[0].lyric, '行', 'Hanzi display lyric is kept verbatim')
+    assert.equal(prev.tracks[0].notes[0].pinyin, 'hang', 'pronunciation override is kept')
+    assert.deepEqual(prev.tracks[0].notes[0].syllable, { phonemes: ['zh/x', 'zh/ing'], language: 'zh' })
 
     const editedPinyin = structuredClone(prev)
     editedPinyin.tracks[0].notes[0].pinyin = 'xing'
     const committed = docModel.transformCommitDoc(prev, editedPinyin)
-    assert.equal(committed.tracks[0].notes[0].lyric, 'xing')
-    assert.equal(committed.tracks[0].notes[0].pinyin, '')
-    const stripped = docModel.transformCommitDoc(committed, {
+    assert.equal(committed.tracks[0].notes[0].lyric, '行', 'editing pinyin override must not overwrite the Hanzi lyric')
+    assert.equal(committed.tracks[0].notes[0].pinyin, 'xing')
+    assert.deepEqual(committed.tracks[0].notes[0].syllable, { phonemes: ['zh/x', 'zh/ing'], language: 'zh' }, 'explicit phoneme spec survives commits')
+    const withSpec = docModel.transformCommitDoc(committed, {
       ...committed,
-      tracks: [{ ...committed.tracks[0], notes: committed.tracks[0].notes.map((n) => ({ ...n, syllable: { phonemes: ['fake'] } })) }],
+      tracks: [{ ...committed.tracks[0], notes: committed.tracks[0].notes.map((n) => (n.id === 'b' ? { ...n, syllable: { phonemes: ['zh/l', 'zh/e'], language: 'zh' } } : n)) }],
     })
-    assert.equal(stripped.tracks[0].notes[0].syllable, undefined)
+    assert.deepEqual(withSpec.tracks[0].notes[1].syllable, { phonemes: ['zh/l', 'zh/e'], language: 'zh' }, 'new explicit specs are kept')
+    const saved = docModel.singleTrackSaveDoc(withSpec, { title: 'x2', language: 'zh' })
+    assert.equal(saved.tracks[0].notes[0].lyric, '行')
+    assert.equal(saved.tracks[0].notes[0].pinyin, 'xing')
+    assert.deepEqual(saved.tracks[0].notes[0].syllable.phonemes, ['zh/x', 'zh/ing'])
+    assert.deepEqual(saved.tracks[0].notes[1].syllable.phonemes, ['zh/l', 'zh/e'])
 
     assert.equal(editorBackendModule.resolveDcliltSyllable('hang', '', 'zh').unknown, false)
     assert.equal(editorBackendModule.resolveDcliltSyllable('行', '', 'zh').unknown, true)
+    assert.equal(editorBackendModule.resolveDcliltSyllable('行', 'hang', 'zh').pinyin, 'hang')
     assert.equal(editorBackendModule.resolveDcliltSyllable('-', '', 'zh').unknown, true)
+    assert.deepEqual(editorBackendModule.resolveDcliltSyllable('sp', '', 'zh').tokens, ['SP'])
 
     const wavBytes = encodeWav(new Float32Array(4410).fill(0.25), 44100)
     let renderBody = null
@@ -2435,13 +2484,331 @@ try {
         return wavBytes
       },
     })
+    assert.equal(backend.prepareVoice, undefined, 'hosts without getLexicon keep the legacy resolver (no prepareVoice)')
     const abort = new AbortController()
-    const out = await backend.renderSegment({ segment: {}, payload: {}, config: {}, signal: abort.signal })
+    const out = await backend.renderSegment({
+      segment: { startSec: 0, endSec: 1, startTick: 0, headPadSeconds: 0.1, tailPadSeconds: 0.1, notes: [{ id: 'n1', startTick: 0, endTick: 1000, startSec: 0, durSec: 1, midi: 60, lyric: '行', pinyin: 'hang', rest: false, groupId: 'g1' }] },
+      payload: { members: [['n1']], syllables: [{ lyric: '行', pinyin: 'hang', phonemes: ['hang'], language: 'zh', unknown: false }], effective: [0.5], headPadSeconds: 0.1, tailPadSeconds: 0.1 },
+      config: { bpm: 120, ticksPerBeat: 1000, language: 'zh' },
+      signal: abort.signal,
+    })
     assert.equal(renderBody.signal, undefined, 'render body must stay structured-cloneable (AstrBot bridge postMessage)')
     assert.equal(renderOptions.signal, abort.signal, 'signal travels in the options argument only')
+    assert.deepEqual(renderBody.payload.effective, [0.5], 'planned phoneme durations travel to the server')
+    assert.equal(renderBody.segment.headPadSeconds, 0.1)
+    assert.equal(renderBody.payload.tailPadSeconds, 0.1)
+    assert.equal(renderBody.segment.notes[0].durSec, 1, 'note seconds travel for phrase SP layout')
     assert.equal(out.sampleRate, 44100)
     assert.equal(out.samples.length, 4410)
     assert.equal(editorBackendModule.resolveDcliltSyllable.length >= 2, true)
+
+    const baseSegment = { startSec: 0, endSec: 1, startTick: 0, notes: [{ id: 'n1', startTick: 0, endTick: 1000, midi: 60, lyric: '行', pinyin: 'hang', rest: false, groupId: 'g1' }] }
+    const basePayload = { members: [['n1']], syllables: [{ lyric: '行', pinyin: 'hang', phonemes: ['hang'], language: 'zh', unknown: false }], effective: [0.5] }
+    const baseConfig = { bpm: 120, ticksPerBeat: 1000, language: 'zh', noteLanguages: {} }
+    const fp = backend.fingerprint({ segment: baseSegment, payload: basePayload, config: baseConfig })
+    const pitchSegment = { ...baseSegment, notes: [{ ...baseSegment.notes[0], midi: 65 }] }
+    assert.notEqual(backend.fingerprint({ segment: pitchSegment, payload: basePayload, config: baseConfig }), fp, 'pitch edit must change the segment fingerprint')
+    const movedSegment = { ...baseSegment, notes: [{ ...baseSegment.notes[0], startTick: 250, endTick: 1250 }] }
+    assert.notEqual(backend.fingerprint({ segment: movedSegment, payload: basePayload, config: baseConfig }), fp, 'timing edit must change the segment fingerprint')
+    assert.equal(backend.fingerprint({ segment: baseSegment, payload: basePayload, config: baseConfig }), fp, 'unchanged segment keeps a stable fingerprint')
+  })
+
+  await check('lexicon resolver maps Hanzi via pinyin-pro and lexicon table; phoneme drafts normalize tokens', async () => {
+    const lexiconModel = await import('../web/editor-src/lexicon.js')
+    const table = {
+      hang: ['zh/h', 'zh/ang'],
+      xing: ['zh/x', 'zh/ing'],
+      dong: ['zh/d', 'zh/ong'],
+      hi: ['en/hh', 'en/ay'],
+    }
+    let converted = null
+    const resolveZh = lexiconModel.createLexiconResolver(table, (lyric) => { converted = lyric; return 'hang' }, 'zh')
+    assert.deepEqual(resolveZh('行', ''), { pinyin: 'hang', tokens: ['zh/h', 'zh/ang'], unknown: false })
+    assert.equal(converted, '行')
+    assert.deepEqual(resolveZh('行', 'xing'), { pinyin: 'xing', tokens: ['zh/x', 'zh/ing'], unknown: false }, 'pinyin override wins')
+    assert.deepEqual(resolveZh('hang', ''), { pinyin: 'hang', tokens: ['zh/h', 'zh/ang'], unknown: false })
+    assert.deepEqual(resolveZh('行', 'nope'), { pinyin: 'nope', tokens: [], unknown: true })
+    assert.deepEqual(resolveZh('SP', ''), { pinyin: 'SP', tokens: ['SP'], unknown: false })
+    assert.deepEqual(resolveZh('AP', ''), { pinyin: 'AP', tokens: ['AP'], unknown: false })
+    const resolveEn = lexiconModel.createLexiconResolver(table, null, 'en')
+    assert.deepEqual(resolveEn('Hi', ''), { pinyin: 'hi', tokens: ['en/hh', 'en/ay'], unknown: false })
+    assert.equal(lexiconModel.normalizePinyin('Lü4'), 'lv')
+
+    const vocab = ['zh/h', 'zh/ang', 'zh/x', 'zh/ing', 'SP']
+    assert.deepEqual(lexiconModel.parsePhonemeTokens('h ang', 'zh', vocab), ['zh/h', 'zh/ang'])
+    assert.deepEqual(lexiconModel.parsePhonemeTokens('zh/h sp', 'zh', vocab), ['zh/h', 'SP'])
+    assert.deepEqual(lexiconModel.parsePhonemeTokens('h ang', 'zh', null), ['zh/h', 'zh/ang'])
+    assert.throws(() => lexiconModel.parsePhonemeTokens('', 'zh', vocab), /不能为空/)
+    assert.throws(() => lexiconModel.parsePhonemeTokens('zzz', 'zh', vocab), /不在当前 zh 词典/)
+    assert.throws(() => lexiconModel.parsePhonemeTokens('zh/', 'zh', vocab), /不合法/)
+  })
+
+  await check('browser backend prepareVoice loads the lexicon, resolves real phonemes and degrades safely', async () => {
+    const reports = []
+    let preparedCount = 0
+    const transport = {
+      getLexicon: async (language) => {
+        assert.equal(language, 'zh')
+        return {
+          singer: 'bank', language: 'zh', entries: 3,
+          table: { hang: ['zh/h', 'zh/ang'], xing: ['zh/x', 'zh/ing'], dong: ['zh/d', 'zh/ong'] },
+          tokens: ['zh/ang', 'zh/d', 'zh/h', 'zh/ing', 'zh/ong', 'zh/x'],
+        }
+      },
+    }
+    const backend = editorBackendModule.createEditorBackend(transport, {
+      getLanguage: () => 'zh',
+      onVoicePrepared: () => { preparedCount += 1 },
+    })
+    assert.equal(typeof backend.prepareVoice, 'function')
+    assert.equal(backend.resolveSyllable('行', '').unknown, true, 'before prepareVoice the lexicon is not ready')
+    await backend.prepareVoice('active', 'zh', (status) => reports.push(status))
+    assert.equal(reports[0].busy, true)
+    assert.equal(reports[reports.length - 1].ready, true)
+    assert.equal(reports[reports.length - 1].entries, 3)
+    assert.equal(preparedCount, 1)
+    assert.deepEqual(backend.resolveSyllable('行', ''), { pinyin: 'xing', tokens: ['zh/x', 'zh/ing'], unknown: false })
+    assert.deepEqual(backend.resolveSyllable('行', 'hang'), { pinyin: 'hang', tokens: ['zh/h', 'zh/ang'], unknown: false })
+    assert.deepEqual(backend.resolveSyllable('东', ''), { pinyin: 'dong', tokens: ['zh/d', 'zh/ong'], unknown: false })
+    assert.deepEqual(backend.parsePhonemes('h ang', 'zh'), ['zh/h', 'zh/ang'])
+    assert.equal(backend.pinyinCandidates('行').includes('hang'), true)
+
+    const degradedReports = []
+    const degrading = editorBackendModule.createEditorBackend({
+      getLexicon: async () => { throw new Error('HTTP 502') },
+    }, { getLanguage: () => 'zh' })
+    await degrading.prepareVoice('active', 'zh', (status) => degradedReports.push(status))
+    assert.equal(degradedReports[degradedReports.length - 1].ready, true, 'lexicon failure must not block rendering')
+    assert.match(degradedReports[degradedReports.length - 1].text, /已退回音节解析/)
+    assert.deepEqual(degrading.resolveSyllable('行', 'hang'), { pinyin: 'hang', tokens: ['hang'], unknown: false })
+  })
+
+  await check('DCsynth duration op posts score facts to /v1/{engine} and returns phonemeDurations', async () => {
+    const originalFetch = globalThis.fetch
+    let seen = null
+    try {
+      globalThis.fetch = async (url, init) => {
+        seen = { url: String(url), auth: init.headers.authorization, accept: init.headers.accept, body: JSON.parse(init.body) }
+        return new Response(`${JSON.stringify({ type: 'progress', stage: 'duration' })}\n${JSON.stringify({ type: 'result', task: { state: { phonemeDurations: [0.1, 0.2, 0.3] } } })}\n`, { headers: { 'content-type': 'application/x-ndjson' } })
+      }
+      const provider = createDcsynthSynth(() => ({
+        dcsynthBaseUrl: 'https://example.test', dcsynthSinger: 'bank', dcsynthToken: 'test', dcsynthSpeaker: 'soft', dcsynthEngine: 'diffsinger',
+      }))
+      const state = {
+        version: 1,
+        phonemes: [{ token: 'zh/h', language: 'zh' }, { token: 'zh/ang', language: 'zh' }, { token: 'SP', language: 'zh' }],
+        notes: [{ midi: 60, duration: 0.4, rest: false }, { midi: 62, duration: 0.2, rest: true }],
+        groups: [{ phonemes: 2, notes: 1 }, { phonemes: 1, notes: 1 }],
+        phonemeDurations: [0.25, 0.15, 0.2],
+      }
+      const durations = await provider.predictDurations({
+        notes: [], lyrics: '', bpm: 120, meter: [4, 4], phonemeState: state,
+      }, new AbortController().signal)
+      assert.deepEqual(durations, [0.1, 0.2, 0.3])
+      assert.equal(seen.url, 'https://example.test/v1/diffsinger')
+      assert.equal(seen.auth, 'Bearer test')
+      assert.match(seen.accept, /ndjson/)
+      assert.equal(seen.body.op, 'duration')
+      assert.equal(seen.body.singer, 'bank')
+      assert.equal(seen.body.speaker, 'soft')
+      assert.equal('sampling' in seen.body, false, 'duration op schema rejects sampling')
+      assert.equal('phonemeDurations' in seen.body.state, false, 'duration op schema is strict: no phonemeDurations')
+      assert.equal('curves' in seen.body.state, false)
+      assert.deepEqual(seen.body.state.groups, state.groups)
+
+      globalThis.fetch = async () => Response.json({ type: 'result', task: { state: { phonemeDurations: [0.1, 0.2] } } })
+      await assert.rejects(provider.predictDurations({ notes: [], lyrics: '', bpm: 120, meter: [4, 4], phonemeState: state }), /phonemeDurations/)
+      globalThis.fetch = async () => new Response(`${JSON.stringify({ type: 'error', problem: { code: 'E_PROJECT_INVALID', message: 'bad state', status: 422 } })}\n`, { headers: { 'content-type': 'application/x-ndjson' } })
+      const failure = await provider.predictDurations({ notes: [], lyrics: '', bpm: 120, meter: [4, 4], phonemeState: state }).then(() => undefined, (error) => error)
+      assert.equal(failure.retryable, undefined)
+      assert.match(failure.message, /E_PROJECT_INVALID/)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  await check('predictEditorSegmentDurations strips phonemeDurations, validates provider output and refuses legacy tokens', async () => {
+    const { SvsService } = await import('../core/service.js')
+    const local = new SvsService()
+    let lastRequest = null
+    let nextDurations = null
+    const fake = {
+      id: 'predsynth', label: 'fake',
+      capabilities: () => ({ pcm: true }),
+      validate: (request) => { if (request.voice !== 'singer-a') throw new Error('voice missing') },
+      synthesize: async () => ({ bytes: new Uint8Array(1), format: 'wav' }),
+      predictDurations: async (request, signal) => {
+        lastRequest = { request, signal }
+        if (nextDurations instanceof Error) throw nextDurations
+        return nextDurations ?? request.phonemeState.phonemes.map(() => 0.1)
+      },
+    }
+    local.registerSynth(fake)
+    const previousProvider = library.readConfig().synthProvider
+    library.writeConfig({ synthProvider: 'predsynth' })
+    try {
+      const segment = {
+        index: 0, startTick: 0, endTick: 1000, startSec: 0, endSec: 1,
+        notes: [
+          { id: 'n1', startTick: 0, endTick: 500, startSec: 0, durSec: 0.5, midi: 60, lyric: '行', pinyin: 'hang', groupId: 'g1', rest: false },
+          { id: 'r1', startTick: 500, endTick: 1000, startSec: 0.5, durSec: 0.5, midi: 62, lyric: '', pinyin: '', groupId: 'r1', rest: true },
+        ],
+      }
+      const payload = {
+        members: [['n1'], ['r1']],
+        syllables: [
+          { lyric: '行', pinyin: 'hang', phonemes: ['zh/h', 'zh/ang'], language: 'zh', unknown: false },
+          { lyric: '', pinyin: '', phonemes: ['SP'], language: 'zh', unknown: false },
+        ],
+        effective: [0.1, 0.15, 0.25],
+      }
+      const config = { bpm: 120, ticksPerBeat: 1000, language: 'zh', meter: [4, 4], voice: 'singer-a' }
+      const controller = new AbortController()
+      const result = await segmentRender.predictEditorSegmentDurations(local, { segment, payload, config }, { signal: controller.signal })
+      assert.deepEqual(result, { durations: [0.1, 0.1, 0.1] })
+      assert.equal(lastRequest.signal, controller.signal)
+      assert.equal(lastRequest.request.voice, 'singer-a')
+      assert.equal(lastRequest.request.phonemeState.phonemeDurations, undefined, 'prediction must start from score facts only')
+      // state 携带头边距 SP（末音符本身为休止，尾侧不叠补），预测结果裁回头部 SP 后仍为 3 个音节音素
+      assert.deepEqual(lastRequest.request.phonemeState.phonemes.map((p) => p.token), ['SP', 'zh/h', 'zh/ang', 'SP'])
+      assert.equal(lastRequest.request.phonemeState.notes[0].rest, true)
+      assert.ok(Math.abs(lastRequest.request.phonemeState.notes[0].duration - 0.1) < 1e-9)
+
+      nextDurations = [0.1, 0.2]
+      await assert.rejects(segmentRender.predictEditorSegmentDurations(local, { segment, payload, config }), (error) => error.code === 'upstream' && /长度或数值非法/.test(error.message))
+      nextDurations = [0.1, Number.NaN, 0.2]
+      await assert.rejects(segmentRender.predictEditorSegmentDurations(local, { segment, payload, config }), (error) => error.code === 'upstream')
+      nextDurations = new Error('DCsynth 时长预测返回 HTTP 500')
+      await assert.rejects(segmentRender.predictEditorSegmentDurations(local, { segment, payload, config }), (error) => error.code === 'upstream' && /HTTP 500/.test(error.message))
+      nextDurations = null
+
+      const legacyPayload = structuredClone(payload)
+      legacyPayload.syllables[0].phonemes = ['hang']
+      await assert.rejects(
+        segmentRender.predictEditorSegmentDurations(local, { segment, payload: legacyPayload, config }),
+        (error) => error.code === 'invalid' && /可预测的音素序列/.test(error.message),
+      )
+
+      const noPredict = {
+        id: 'nopredict', label: 'no', capabilities: () => ({ pcm: true }),
+        synthesize: async () => ({ bytes: new Uint8Array(1), format: 'wav' }),
+      }
+      local.registerSynth(noPredict)
+      library.writeConfig({ synthProvider: 'nopredict' })
+      await assert.rejects(
+        segmentRender.predictEditorSegmentDurations(local, { segment, payload, config }),
+        (error) => error.code === 'invalid' && /不支持音素时长预测/.test(error.message),
+      )
+    } finally {
+      library.writeConfig({ synthProvider: previousProvider })
+    }
+  })
+
+  await check('browser backend predictDurations forwards wired segment/payload/config and optional transport support', async () => {
+    let predictBody = null
+    let predictOptions = null
+    const transport = {
+      predictDurations: async (body, options) => {
+        predictBody = body
+        predictOptions = options
+        return [0.2, 0.3]
+      },
+    }
+    const backend = editorBackendModule.createEditorBackend(transport)
+    assert.equal(typeof backend.predictDurations, 'function')
+    assert.equal(backend.renderDisabledReason({}, 'play'), '请先在「设置」配置声库与 Token；未登录只读模式不能发起合成试听')
+    assert.match(backend.renderDisabledReason({}, 'predict'), /时长预测/)
+    const abort = new AbortController()
+    const durations = await backend.predictDurations({
+      segment: { startSec: 0, endSec: 1, startTick: 0, notes: [{ id: 'n1', startTick: 0, endTick: 1000, midi: 60, lyric: '行', pinyin: 'hang', rest: false, groupId: 'g1' }] },
+      payload: { members: [['n1']], syllables: [{ lyric: '行', pinyin: 'hang', phonemes: ['zh/h', 'zh/ang'], language: 'zh', unknown: false }], effective: [0.4, 0.6] },
+      config: { bpm: 120, ticksPerBeat: 1000, language: 'zh', meter: [4, 4], noteLanguages: { n1: 'zh' } },
+      signal: abort.signal,
+    })
+    assert.deepEqual(durations, [0.2, 0.3])
+    assert.equal(predictBody.signal, undefined, 'predict body must stay structured-cloneable')
+    assert.equal(predictOptions.signal, abort.signal, 'signal travels in the options argument only')
+    assert.equal(predictBody.segment.notes.length, 1)
+    assert.deepEqual(predictBody.payload.syllables[0].phonemes, ['zh/h', 'zh/ang'])
+    assert.equal(predictBody.config.language, 'zh')
+    assert.deepEqual(predictBody.config.noteLanguages, { n1: 'zh' })
+    assert.equal(predictBody.config.meter[0], 4)
+    assert.equal(editorBackendModule.createEditorBackend({}).predictDurations, undefined)
+  })
+
+  await check('pendingDurationPredictions tracks the omni-score edit layer across three-layer writes', async () => {
+    const {
+      applyAutomationDurations, applySyllableUnits, setUserBoundaryOffsets, validAutomationLayer, phonemeUnitSignature,
+    } = await import('@yungui/omni-score')
+    const doc = {
+      version: 2, name: 'predict-layers', tempo: 120, ticksPerBeat: 1000,
+      tracks: [{
+        id: 'vt_main', kind: 'vocal', language: 'zh',
+        notes: [
+          { id: 'n1', start: 0, length: 1000, midi: 60, lyric: '行', pinyin: 'hang', groupId: 'g1' },
+          { id: 'n2', start: 1000, length: 1000, midi: 62, lyric: '天', pinyin: 'tian', groupId: 'g2' },
+        ],
+        curves: { stepTick: 62.5, curves: [] },
+      }],
+    }
+    const view = (syllables, groups, unknown = []) => ({
+      payload: { members: groups.map((g) => g.ids), syllables, unknown, effective: [] },
+      groups,
+    })
+    const syllables = [
+      { lyric: '行', pinyin: 'hang', phonemes: ['zh/h', 'zh/ang'], language: 'zh', unknown: false },
+      { lyric: '天', pinyin: 'tian', phonemes: ['zh/t', 'zh/ian'], language: 'zh', unknown: false },
+    ]
+    const groups = [
+      { ids: ['n1'], startSec: 0, endSec: 1, rest: false, unknown: false, synthetic: false },
+      { ids: ['n2'], startSec: 1, endSec: 2, rest: false, unknown: false, synthetic: false },
+    ]
+    const pending = docModel.pendingDurationPredictions(doc, [view(syllables, groups)])
+    assert.deepEqual(pending.carrierIds, ['n1', 'n2'])
+    assert.ok(pending.key.includes('n1') && pending.key.includes('zh/ang'))
+
+    let next = applySyllableUnits(doc, [
+      { noteIds: ['n1'], phonemes: ['zh/h', 'zh/ang'], language: 'zh' },
+      { noteIds: ['n2'], phonemes: ['zh/t', 'zh/ian'], language: 'zh' },
+    ])
+    assert.deepEqual(docModel.pendingDurationPredictions(next, [view(syllables, groups)]).carrierIds, ['n1', 'n2'], 'materialized spec without automation is still pending')
+    const sig1 = phonemeUnitSignature(['zh/h', 'zh/ang'], 'zh')
+    next = applyAutomationDurations(next, [
+      { carrierId: 'n1', durations: [0.2, 0.8] },
+      { carrierId: 'n2', durations: [0.3, 0.7] },
+    ])
+    assert.equal(validAutomationLayer(next.tracks[0].notes[0].syllable.automation, 2, sig1), true)
+    assert.equal(docModel.pendingDurationPredictions(next, [view(syllables, groups)]).key, '', 'valid edit layer clears pending')
+
+    next = setUserBoundaryOffsets(next, [{ carrierId: 'n1', key: '0', offsetRatio: 0.1 }])
+    const userBefore = structuredClone(next.tracks[0].notes[0].syllable.user)
+    next = applyAutomationDurations(next, [{ carrierId: 'n1', durations: [0.4, 0.6] }])
+    assert.deepEqual(next.tracks[0].notes[0].syllable.user, userBefore, 're-prediction keeps the user layer')
+    assert.deepEqual(next.tracks[0].notes[0].syllable.automation.durations, [0.4, 0.6])
+
+    // The server-side save normalization keeps both persisted layers intact.
+    const { normalizeScoreDoc } = await import('../core/document.js')
+    const stored = normalizeScoreDoc(next)
+    assert.deepEqual(stored.tracks[0].notes[0].syllable.automation.durations, [0.4, 0.6], 'edit layer survives save normalization')
+    assert.deepEqual(stored.tracks[0].notes[0].syllable.user, userBefore, 'user layer survives save normalization')
+
+    const changed = applySyllableUnits(next, [{ noteIds: ['n1'], phonemes: ['zh/x', 'zh/ing'], language: 'zh' }])
+    const changedPending = docModel.pendingDurationPredictions(changed, [view([
+      { ...syllables[0], pinyin: 'xing', phonemes: ['zh/x', 'zh/ing'] },
+      syllables[1],
+    ], groups)])
+    assert.deepEqual(changedPending.carrierIds, ['n1'], 'changing phonemes invalidates the edit layer signature')
+    assert.notEqual(changedPending.key, pending.key)
+
+    const legacySyllables = [{ ...syllables[0], phonemes: ['hang'] }, { ...syllables[1], phonemes: ['tian'] }]
+    assert.equal(docModel.pendingDurationPredictions(doc, [view(legacySyllables, groups)]).key, '', 'legacy single tokens are not predictable')
+    assert.equal(docModel.pendingDurationPredictions(doc, [view(syllables, groups, ['行'])]).key, '', 'segments with unknown syllables are skipped')
+    const withRest = [
+      { lyric: '行', pinyin: 'hang', phonemes: ['zh/h', 'zh/ang'], language: 'zh', unknown: false },
+      { lyric: '', pinyin: '', phonemes: ['SP'], language: 'zh', unknown: false },
+    ]
+    const restGroups = [groups[0], { ids: ['gap'], startSec: 1, endSec: 2, rest: true, unknown: false, synthetic: true }]
+    assert.deepEqual(docModel.pendingDurationPredictions(doc, [view(withRest, restGroups)]).carrierIds, ['n1'])
   })
 
   await check('reused groupIds from old scores are made unique on load/save; "-" tails and merged members keep their group', async () => {
@@ -2481,6 +2848,253 @@ try {
     }, { title: 'gapped', language: 'zh' })
     assert.equal(gapped.tracks[0].notes[0].length, 601, 'a gap inside a melisma group is closed so the tail stays in its group')
     assert.equal(gapped.tracks[0].notes[2].start, 1500, 'gaps between groups are untouched')
+  })
+
+  await check('buildSegmentSynthRequest builds DCsynth phonemeState with DS groups, rest SP and exact durations', async () => {
+    const segment = {
+      index: 0, startTick: 1000, endTick: 3000, startSec: 1, endSec: 3, headPadSeconds: 0.1, tailPadSeconds: 0.1,
+      notes: [
+        { id: 'n1', startTick: 1000, endTick: 1500, startSec: 0, durSec: 0.25, midi: 60, lyric: '行', pinyin: '', groupId: 'g1', rest: false },
+        { id: 'n2', startTick: 1500, endTick: 2000, startSec: 0.25, durSec: 0.25, midi: 62, lyric: '', pinyin: '', groupId: 'g1', rest: false },
+        { id: 'gap', startTick: 2000, endTick: 2500, startSec: 0.5, durSec: 0.25, midi: 62, lyric: '', pinyin: '', groupId: 'gap:2000', rest: true, synthetic: true },
+        { id: 'n3', startTick: 2500, endTick: 3000, startSec: 0.75, durSec: 0.25, midi: 64, lyric: '天', pinyin: '', groupId: 'g2', rest: false },
+      ],
+    }
+    const payload = {
+      members: [['n1', 'n2'], ['gap'], ['n3']],
+      syllables: [
+        { lyric: '行', pinyin: 'hang', phonemes: ['zh/h', 'zh/ang'], language: 'zh', unknown: false },
+        { lyric: '', pinyin: '', phonemes: ['SP'], language: 'zh', unknown: false },
+        { lyric: '天', pinyin: 'tian', phonemes: ['zh/t', 'zh/ian'], language: 'zh', unknown: false },
+      ],
+      effective: [0.1, 0.15, 0.25, 0.1, 0.4],
+    }
+    const config = { bpm: 120, ticksPerBeat: 1000, language: 'zh', meter: [4, 4] }
+    const request = segmentRender.buildSegmentSynthRequest(segment, payload, config)
+    assert.equal(request.phonemeState.version, 1)
+    assert.deepEqual(request.phonemeState.phonemes, [
+      { token: 'SP', language: 'zh' },
+      { token: 'zh/h', language: 'zh' }, { token: 'zh/ang', language: 'zh' },
+      { token: 'SP', language: 'zh' },
+      { token: 'zh/t', language: 'zh' }, { token: 'zh/ian', language: 'zh' },
+      { token: 'SP', language: 'zh' },
+    ])
+    assert.deepEqual(request.phonemeState.notes, [
+      { midi: 60, duration: 0.1, rest: true },
+      { midi: 60, duration: 0.25, rest: false },
+      { midi: 62, duration: 0.25, rest: false },
+      { midi: 62, duration: 0.25, rest: true },
+      { midi: 64, duration: 0.25, rest: false },
+      { midi: 64, duration: 0.1, rest: true },
+    ])
+    assert.deepEqual(request.phonemeState.groups, [
+      { phonemes: 2, notes: 1 }, // [SP, zh/h] 头 SP 词收首声母，预算 = 头边距 0.1s
+      { phonemes: 1, notes: 2 }, // [zh/ang] 覆盖拖音两音符
+      { phonemes: 2, notes: 1 }, // [SP, zh/t] 内部休止 SP 收下一音节声母
+      { phonemes: 1, notes: 1 }, // [zh/ian] 韵母落在 n3 拍点
+      { phonemes: 1, notes: 1 }, // 尾边距 SP
+    ])
+    assert.equal(request.phonemeState.phonemeDurations.length, 7)
+    assert.ok(Math.abs(request.phonemeState.phonemeDurations.reduce((sum, value) => sum + value, 0) - 1.2) <= 1e-9)
+    // 韵母 zh/ang 起点 = 头组 [SP, zh/h] 时长之和 = 0.1s（声母在拍点前结束，韵母对齐拍点）
+    const vowelStart = request.phonemeState.phonemeDurations[0] + request.phonemeState.phonemeDurations[1]
+    assert.ok(Math.abs(vowelStart - 0.1) <= 1e-9)
+    assert.deepEqual(request.notes.map((n) => n.syllable), ['hang', '-', 'SP', 'tian'])
+
+    // Hanzi display lyric with no pinyin override is accepted in state mode.
+    const bare = structuredClone(payload)
+    bare.syllables[0].pinyin = ''
+    bare.syllables[2].pinyin = ''
+    const bareRequest = segmentRender.buildSegmentSynthRequest(segment, bare, config)
+    assert.equal(bareRequest.phonemeState.groups.length, 5)
+
+    // Legacy single-syllable tokens fall back to the notes path instead of state.
+    const legacy = structuredClone(payload)
+    legacy.syllables[0].phonemes = ['hang']
+    legacy.syllables[2].phonemes = ['tian']
+    const legacyRequest = segmentRender.buildSegmentSynthRequest(segment, legacy, config)
+    assert.equal(legacyRequest.phonemeState, undefined)
+
+    // Two vowels inside one syllable unit cannot form one DS word.
+    const badMulti = structuredClone(payload)
+    badMulti.syllables[0].phonemes = ['zh/h', 'zh/a', 'zh/o']
+    badMulti.effective = [0.05, 0.05, 0.05, 0.25, 0.2, 0.4]
+    assert.throws(() => segmentRender.buildSegmentSynthRequest(segment, badMulti, config), /拆分为独立音节/)
+
+    // Legacy Hanzi syllable without phonemes is still refused.
+    const badSegment = {
+      ...segment,
+      notes: [{ id: 'bad', startTick: 1000, endTick: 2000, startSec: 0, durSec: 0.5, midi: 60, lyric: '行', pinyin: '', groupId: 'g9', rest: false }],
+    }
+    const badPayload = {
+      members: [['bad']],
+      syllables: [{ lyric: '行', pinyin: '', phonemes: ['SP'], language: 'zh', unknown: false }],
+    }
+    assert.throws(
+      () => segmentRender.buildSegmentSynthRequest(badSegment, badPayload, config),
+      (error) => error.code === 'invalid' && /缺少可唱音节|汉字/.test(error.message),
+    )
+  })
+
+  await check('renderEditorSegment renders explicit phonemes via phonemeState and busts cache when phonemes change', async () => {
+    const { SvsService } = await import('../core/service.js')
+    const local = new SvsService()
+    const requests = []
+    const fake = {
+      id: 'dcsynth', label: 'fake',
+      capabilities: () => ({ pcm: true }),
+      cacheKey: () => 'fake-voice-state',
+      synthesize: async (request) => {
+        requests.push(request)
+        return { bytes: encodeWav(new Float32Array(8000).fill(0.1), 8000), format: 'wav' }
+      },
+    }
+    local.registerSynth(fake)
+    const previousProvider = library.readConfig().synthProvider
+    library.writeConfig({ synthProvider: 'dcsynth' })
+    const memCache = new Map()
+    const cache = { get: (k) => memCache.get(k), set: (k, v) => memCache.set(k, v) }
+    try {
+      const segment = {
+        index: 0, startTick: 0, endTick: 2000, startSec: 0, endSec: 1, headPadSeconds: 0, tailPadSeconds: 0,
+        notes: [
+          { id: 'n1', startTick: 0, endTick: 1000, startSec: 0, durSec: 0.5, midi: 60, lyric: '行', pinyin: '', groupId: 'g1', rest: false },
+          { id: 'n2', startTick: 1000, endTick: 2000, startSec: 0.5, durSec: 0.5, midi: 62, lyric: '天', pinyin: '', groupId: 'g2', rest: false },
+        ],
+      }
+      const payload = {
+        members: [['n1'], ['n2']],
+        syllables: [
+          { lyric: '行', pinyin: 'hang', phonemes: ['zh/h', 'zh/ang'], language: 'zh', unknown: false },
+          { lyric: '天', pinyin: 'tian', phonemes: ['zh/t', 'zh/ian'], language: 'zh', unknown: false },
+        ],
+        effective: [0.2, 0.3, 0.15, 0.35],
+      }
+      const config = { bpm: 120, ticksPerBeat: 1000, language: 'zh', meter: [4, 4] }
+      await segmentRender.renderEditorSegment(local, { segment, payload, config }, { retries: 0, cache })
+      assert.equal(requests.length, 1)
+      assert.equal(requests[0].phonemeState.phonemes.length, 4)
+      // DS words start at vowels: [h ang t] [ian].
+      assert.deepEqual(requests[0].phonemeState.groups, [{ phonemes: 3, notes: 1 }, { phonemes: 1, notes: 1 }])
+      await segmentRender.renderEditorSegment(local, { segment, payload, config }, { retries: 0, cache })
+      assert.equal(requests.length, 1, 'identical phoneme state hits the segment cache')
+      const edited = structuredClone(payload)
+      edited.syllables[0].phonemes = ['zh/x', 'zh/ing']
+      await segmentRender.renderEditorSegment(local, { segment, payload: edited, config }, { retries: 0, cache })
+      assert.equal(requests.length, 2, 'changing phonemes must bust the cache')
+      assert.deepEqual(requests[1].phonemeState.phonemes.slice(0, 2), [
+        { token: 'zh/x', language: 'zh' }, { token: 'zh/ing', language: 'zh' },
+      ])
+    } finally {
+      library.writeConfig({ synthProvider: previousProvider })
+    }
+  })
+
+  await check('DCsynth state entry validates RenderState and posts state (not notes) to /v1/{engine}/synth', async () => {
+    const state = {
+      version: 1,
+      phonemes: [{ token: 'zh/h', language: 'zh' }, { token: 'zh/ang', language: 'zh' }],
+      notes: [{ midi: 60, duration: 1, rest: false }],
+      groups: [{ phonemes: 2, notes: 1 }],
+      phonemeDurations: [0.3, 0.7],
+    }
+    const provider = createDcsynthSynth(() => ({
+      providers: [{ id: 'dcsynth', builtin: true, name: 'DCsynth', protocol: 'dcsvs', baseUrl: 'https://dcsynth.test', token: 'tok', singer: 'bank', engine: 'diffsinger', speaker: '' }],
+      activeProvider: 'dcsynth',
+    }))
+    provider.validate({ notes: [], phonemeState: state })
+    assert.throws(
+      () => provider.validate({ notes: [], phonemeState: { ...state, phonemes: [{ token: 'en/ae', language: 'zh' }, state.phonemes[1]] } }),
+      /语言前缀/,
+    )
+    assert.throws(
+      () => provider.validate({ notes: [], phonemeState: { ...state, phonemeDurations: [0.3, 0.6] } }),
+      /phonemeDurations 总和/,
+    )
+
+    const originalFetch = globalThis.fetch
+    let posted = null
+    globalThis.fetch = async (target, init) => {
+      assert.equal(String(target), 'https://dcsynth.test/v1/diffsinger/synth')
+      posted = JSON.parse(init.body)
+      const wav = encodeWav(new Float32Array(800).fill(0.1), 8000)
+      const data = Buffer.from(wav.buffer, wav.byteOffset, wav.byteLength).toString('base64')
+      return Response.json({ type: 'result', audio: { sampleRate: 8000, channels: 1, format: 'wav', data } })
+    }
+    try {
+      const request = {
+        bpm: 120, meter: [4, 4], language: 'zh',
+        notes: [{ midi: 60, start: 0, dur: 1, syllable: '行', role: 'sing' }],
+        phonemeState: state,
+      }
+      const result = await provider.synthesize(request, new AbortController().signal)
+      assert.equal(result.format, 'wav')
+      assert.equal(posted.version, 1)
+      assert.equal(posted.singer, 'bank')
+      assert.equal(posted.audioFormat, 'wav')
+      assert.equal(posted.language, undefined, 'state entry must not send score-entry language')
+      assert.equal(posted.notes, undefined, 'state entry must not send score-entry notes')
+      assert.deepEqual(posted.state, state)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  await check('editorLexicon compacts the voicebank table, authenticates and caches on disk', async () => {
+    const lexiconModule = await import('../core/lexicon.js')
+    const raw = {
+      hang: ['zh/h', 'zh/ang'],
+      nihao: ['zh/n', 'zh/i', 'zh/h', 'zh/ao'],
+      hello: ['en/hh', 'en/ah', 'en/l', 'en/ow'],
+      hi: ['en/hh', 'en/ay'],
+      junk: 'not-an-array',
+      bad: ['zh/h', 'en/ae'],
+    }
+    const zhTable = lexiconModule.compactLexicon(raw, 'zh')
+    assert.deepEqual(Object.keys(zhTable).sort(), ['hang', 'nihao'])
+    const enTable = lexiconModule.compactLexicon(raw, 'en')
+    assert.deepEqual(Object.keys(enTable), ['hi'], 'only single-vowel en entries stay')
+    assert.deepEqual(
+      lexiconModule.lexiconTokens(raw),
+      ['en/ae', 'en/ah', 'en/ay', 'en/hh', 'en/l', 'en/ow', 'zh/ang', 'zh/ao', 'zh/h', 'zh/i', 'zh/n'],
+    )
+
+    const prev = library.readConfig()
+    const originalFetch = globalThis.fetch
+    let fetches = 0
+    const base = 'https://lexicon.example.test'
+    const singer = 'bank_lex'
+    const table = { hang: ['zh/h', 'zh/ang'], xing: ['zh/x', 'zh/ing'], hello: ['en/hh', 'en/ah', 'en/l', 'en/ow'] }
+    globalThis.fetch = async (target, init) => {
+      fetches += 1
+      assert.equal(String(target), `${base}/v1/voicebanks/${singer}/lexicon/zh`)
+      assert.equal(init.headers.authorization, 'Bearer lex-token')
+      return Response.json({ version: 1, singer, language: 'zh', table })
+    }
+    const cacheFile = lexiconModule.lexiconCachePath(base, singer, 'zh')
+    try {
+      rmSync(cacheFile, { force: true })
+      library.writeConfig({
+        providers: [{ ...prev.providers[0], baseUrl: base, token: 'lex-token', singer }],
+        activeProvider: 'dcsynth',
+      })
+      const first = await lexiconModule.editorLexicon({ language: 'zh' })
+      assert.equal(fetches, 1)
+      assert.equal(first.singer, singer)
+      assert.equal(first.language, 'zh')
+      assert.deepEqual(first.table, { hang: ['zh/h', 'zh/ang'], xing: ['zh/x', 'zh/ing'] })
+      assert.deepEqual(first.tokens, ['en/ah', 'en/hh', 'en/l', 'en/ow', 'zh/ang', 'zh/h', 'zh/ing', 'zh/x'])
+      assert.equal(existsSync(cacheFile), true)
+      const second = await lexiconModule.editorLexicon({ language: 'zh' })
+      assert.equal(fetches, 1, 'second load is served from the disk cache')
+      assert.deepEqual(second.table, first.table)
+      await lexiconModule.editorLexicon({ language: 'zh', force: true })
+      assert.equal(fetches, 2, 'force bypasses the cache')
+    } finally {
+      globalThis.fetch = originalFetch
+      library.writeConfig({ providers: prev.providers, activeProvider: prev.activeProvider })
+      rmSync(cacheFile, { force: true })
+    }
   })
 
   await check('workbench resolves Hanzi lyrics via pinyin; editorSongView fills sidecar line syllables for playback', async () => {
@@ -2566,6 +3180,9 @@ try {
       assert.equal(run({ op: 'canvases' }).value.canvases.length >= 0, true)
       assert.equal(run({ op: 'canvas.save', key: 'nope_key', patch: {} }).error.code, 'invalid')
       assert.equal(run({ op: 'canvas.get', key: 'missing_key_1' }).error.code, 'not-found')
+      const predict = run({ op: 'segment.predict', body: {} })
+      assert.equal(predict.ok, false)
+      assert.equal(predict.error.code, 'invalid')
     } finally {
       rmSync(bridgeDir, { recursive: true, force: true })
     }
@@ -4713,11 +5330,16 @@ try {
       assert.equal((await call(JSON.stringify({ score: fullScore, expectedUpdatedAt: target.updatedAt }), `/svs/api/songs/score?id=${encodeURIComponent(target.id)}`, 'PUT')).status, 409)
 
       const previousProvider = library.readConfig().synthProvider
+      let predictSeen = null
       const disposeSynth = published.registerSynth({
         id: 'piano-http-synth', label: 'piano http synth',
         capabilities: () => ({ pcm: true }),
         cacheKey: () => 'piano-http-synth-v1',
         synthesize: async () => ({ bytes: encodeWav(new Float32Array(1000), 8000), format: 'wav' }),
+        predictDurations: async (request) => {
+          predictSeen = request
+          return request.phonemeState.phonemes.map(() => 0.25)
+        },
       })
       library.writeConfig({ synthProvider: 'piano-http-synth' })
       try {
@@ -4739,6 +5361,33 @@ try {
         const { decodeWav: decWav } = await import('../core/wav.js')
         const decoded = decWav(new Uint8Array(rawRes.raw))
         assert.equal(decoded.samples.length, 4000, '0.5s at 8000Hz fitted exactly')
+
+        const predict = await call(JSON.stringify({
+          segment: {
+            startSec: 0, endSec: 0.5, startTick: 0, endTick: 500,
+            notes: [{ id: 'q1', startTick: 0, endTick: 500, startSec: 0, durSec: 0.5, midi: 60, lyric: 'la', pinyin: 'la', groupId: 'q1', rest: false }],
+          },
+          payload: {
+            members: [['q1']],
+            syllables: [{ lyric: 'la', pinyin: 'la', phonemes: ['zh/l', 'zh/a'], language: 'zh', unknown: false }],
+            effective: [0.2, 0.3],
+          },
+          config: { bpm: 120, ticksPerBeat: 1000, language: 'zh', meter: [4, 4] },
+        }), '/svs/api/editor/predict', 'POST')
+        assert.equal(predict.status, 200, JSON.stringify(predict.json))
+        assert.deepEqual(predict.json.durations, [0.25, 0.25])
+        assert.equal(predictSeen.phonemeState.phonemeDurations, undefined, 'predict route never forwards existing phonemeDurations')
+        assert.deepEqual(predictSeen.phonemeState.phonemes.map((p) => p.token), ['SP', 'zh/l', 'zh/a', 'SP'])
+        const predictLegacy = await call(JSON.stringify({
+          segment: {
+            startSec: 0, endSec: 0.5, startTick: 0, endTick: 500,
+            notes: [{ id: 'q1', startTick: 0, endTick: 500, startSec: 0, durSec: 0.5, midi: 60, lyric: 'la', pinyin: 'la', groupId: 'q1', rest: false }],
+          },
+          payload: { members: [['q1']], syllables: [{ lyric: 'la', pinyin: 'la', phonemes: ['la'], unknown: false }] },
+          config: { bpm: 120, ticksPerBeat: 1000, language: 'zh' },
+        }), '/svs/api/editor/predict', 'POST')
+        assert.equal(predictLegacy.status, 400)
+        assert.equal(predictLegacy.json.code, 'invalid')
       } finally {
         library.writeConfig({ synthProvider: previousProvider })
         disposeSynth()

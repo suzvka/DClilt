@@ -43,6 +43,8 @@ window.__ModuleLoader__.load({
         node.setAttribute('api-base', '/svs/api')
         node.setAttribute('aria-label', '歌声合成')
         node.style.display = 'block'
+        node.style.flex = '1 1 auto'
+        node.style.minHeight = '0'
         host.current?.append(node)
         loadPanel().catch((cause) => {
           node.remove()
@@ -54,12 +56,17 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
-      return React.createElement('div', null,
+      return React.createElement('div', {
+        style: { display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: 0, height: '100%', boxSizing: 'border-box' },
+      },
         error === ''
           ? null
           : React.createElement('div', { role: 'alert', style: { color: '#e5484d', fontSize: 12 } },
             `面板加载失败：${error}`),
-        React.createElement('div', { ref: host }),
+        React.createElement('div', {
+          ref: host,
+          style: { display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: 0 },
+        }),
       )
     }
 

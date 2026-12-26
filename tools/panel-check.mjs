@@ -301,13 +301,40 @@ const choose = (element, value) => {
   setter.call(element, value)
   element.dispatchEvent(new window.Event('change', { bubbles: true, composed: true }))
 }
+const trackMore = (songId) => root.querySelector(`.track-more[data-song="${songId}"]`)
+const openTrackMenu = async (songId) => {
+  const trigger = await waitFor(() => trackMore(songId), 'track menu trigger')
+  click(trigger)
+  const menu = await waitFor(() => {
+    const node = root.querySelector('.svs-menu')
+    return node !== null && node.hidden === false ? node : null
+  }, 'floating track menu opens')
+  return { menu, trigger }
+}
+const clickMenuItem = async (label) => {
+  click(await waitFor(
+    () => [...root.querySelectorAll('.svs-menu button')].find((element) => element.textContent === label),
+    `track menu item ${label}`,
+  ))
+}
 
 try {
   await waitFor(() => root.querySelector('.track'), 'library row')
   assert.ok(button('导入曲谱并分句'), 'import entry names the phrasing step')
-  assert.equal(root.querySelector('.open-song strong').textContent, '测试曲目')
-  click(root.querySelector('.open-song'))
+  assert.equal(root.querySelector('.track-copy strong').textContent, '测试曲目')
+  assert.equal(root.querySelector('.open-song'), null, 'song rows no longer expose a standalone open button')
+  assert.equal(root.querySelector('.score-open'), null, '乐谱编辑 lives in the track menu')
+  const { menu: songMenu, trigger: songMenuTrigger } = await openTrackMenu(song.id)
+  assert.deepEqual([...songMenu.querySelectorAll('button')].map((element) => element.textContent),
+    ['分句编辑', '乐谱编辑', '导出 MIDI', '删除曲目'], 'all row actions live in the floating menu')
+  assert.ok([...songMenu.querySelectorAll('button')].every((element) => element.getAttribute('role') === 'menuitem'))
+  assert.equal(songMenuTrigger.getAttribute('aria-haspopup'), 'menu')
+  assert.equal(songMenuTrigger.getAttribute('aria-expanded'), 'true')
+  assert.equal(root.querySelectorAll('.track .actions').length, 0, 'no inline per-row action panel remains')
+  clickMenuItem('分句编辑')
   await waitFor(() => root.querySelector('.editor'), 'editor opens')
+  assert.equal(root.querySelector('.svs-menu').hidden, true, 'menu closes after choosing an item')
+  assert.equal(songMenuTrigger.getAttribute('aria-expanded'), 'false')
   const toolbar = root.querySelector('.editor-toolbar')
   assert.ok(toolbar, 'editor toolbar exists')
   assert.deepEqual([...toolbar.querySelectorAll('button')].map((element) => element.textContent).slice(0, 3),
@@ -459,7 +486,8 @@ try {
   ])
   assert.equal(saved.annotations[0].id, 'an_demo0001')
 
-  click(root.querySelector('.open-song'))
+  await openTrackMenu(song.id)
+  clickMenuItem('分句编辑')
   await waitFor(() => root.querySelector('.editor'), 'reopen')
   assert.equal(charButton(1).textContent, '新')
   assert.match(root.querySelector('.editor-head').textContent, /96 BPM/)
@@ -539,21 +567,33 @@ try {
   click(button('曲库'))
   await waitFor(() => root.querySelector('.track'), 'library page')
 
-  click(root.querySelector('.flat[aria-label^="更多操作"]'))
-  click(await waitFor(() => button('导出 MIDI'), 'export action'))
+  assert.equal(root.querySelector('.flat[aria-label^="更多操作"]'), null, 'legacy 更多操作 button is gone')
+  const { menu: exportMenu, trigger: exportTrigger } = await openTrackMenu('sq_panel')
+  exportMenu.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+  assert.equal(exportMenu.hidden, true, 'Escape closes the track menu')
+  assert.equal(exportTrigger.getAttribute('aria-expanded'), 'false')
+  click(exportTrigger)
+  assert.equal(root.querySelector('.svs-menu').hidden, false, 'the trigger toggles the menu open again')
+  document.dispatchEvent(new window.Event('pointerdown', { bubbles: true }))
+  assert.equal(root.querySelector('.svs-menu').hidden, true, 'pointerdown outside closes the track menu')
+
+  await openTrackMenu('sq_panel')
+  clickMenuItem('导出 MIDI')
   await waitFor(() => calls.some((call) => call.name === 'exportSong'), 'export call')
   assert.equal(calls.find((call) => call.name === 'exportSong').args, 'sq_panel')
   await waitFor(() => root.textContent.includes('已导出'), 'export notice')
+  assert.equal(root.querySelector('.svs-menu').hidden, true, 'menu closes after 导出 MIDI')
 
-  click(root.querySelector('.flat[aria-label^="更多操作"]'))
-  click(await waitFor(() => button('删除曲目'), 'song actions'))
+  await openTrackMenu('sq_panel')
+  clickMenuItem('删除曲目')
   const dialog = await waitFor(() => root.querySelector('.svs-dialog'), 'delete confirmation dialog')
   assert.match(dialog.textContent, /删除《测试曲目》/)
   click([...dialog.querySelectorAll('button')].find((element) => element.textContent === '取消'))
   await waitFor(() => root.querySelector('.svs-dialog') === null, 'cancelled delete closes dialog')
   assert.equal(calls.some((call) => call.name === 'deleteSong'), false, 'cancel keeps the song')
 
-  click(button('删除曲目'))
+  await openTrackMenu('sq_panel')
+  clickMenuItem('删除曲目')
   const confirmed = await waitFor(() => root.querySelector('.svs-dialog'), 'delete confirmation dialog again')
   click([...confirmed.querySelectorAll('button')].find((element) => element.textContent === '删除'))
   await waitFor(() => calls.some((call) => call.name === 'deleteSong'), 'delete call')
@@ -576,55 +616,72 @@ try {
   assert.deepEqual(createdBody.languageEdits, [0, 1, 2, 3].map((index) => ({ index, language: 'zh' })))
   await waitFor(() => root.querySelector('.editor') === null, 'editor closes after create')
 
-  // ---- Piano-roll workbench hosting (stubbed <svs-score-editor>) --------
-  panel._loadScoreEditorModule = async () => ({})
+  // ---- Score editor hosting (stubbed <svs-score-editor>) ----------------
   const navButton = (label) => [...root.querySelectorAll('nav button')].find((node) => node.textContent === label)
-  const studioTab = navButton('乐谱工作台')
-  assert.ok(studioTab, 'workbench tab is visible when scoreEditor capability is on')
-  click(studioTab)
+  assert.equal(navButton('乐谱工作台'), undefined, 'the score editor is no longer a separate tab')
+  assert.ok(navButton('曲库') && navButton('设置'), 'nav keeps library and settings')
+  assert.equal(root.querySelector('.score-open'), null, '乐谱编辑 is a track menu item, not a row button')
   const studioHost = panel.shadowRoot.querySelector('.studio-host')
-  const studioEl = await waitFor(() => studioHost.querySelector('svs-score-editor'), 'studio element mounts in persistent host')
   const panelRoot = studioHost.previousElementSibling
-  assert.equal(panelRoot.hidden, true, 'library root hides while studio is active')
-  assert.equal(studioHost.hidden, false, 'studio host is visible while studio is active')
+
+  // While the editor module loads, the status bar offers a way back.
+  let releaseModule
+  panel._loadScoreEditorModule = () => new Promise((resolve) => { releaseModule = resolve })
+  const { menu: scoreMenu } = await openTrackMenu(song.id)
+  assert.ok(scoreMenu.querySelector('.svs-menu-hint').textContent.startsWith(song.id))
+  clickMenuItem('乐谱编辑')
+  const loadingStatus = await waitFor(() => {
+    const node = studioHost.querySelector('.studio-status')
+    return node.hidden === false && node.textContent.includes('正在加载乐谱编辑器') ? node : null
+  }, 'loading status shows while the editor module loads')
+  const backFromLoading = [...loadingStatus.querySelectorAll('button')].find((node) => node.textContent === '返回曲库')
+  assert.ok(backFromLoading, 'loading status offers 返回曲库')
+  click(backFromLoading)
+  await waitFor(() => studioHost.hidden === true && panelRoot.hidden === false && root.querySelector('.library') !== null,
+    '返回曲库 returns to the library while the module loads')
+  releaseModule({})
+  await new Promise((done) => setTimeout(done, 10))
+  assert.equal(studioHost.querySelector('svs-score-editor'), null, 'a late module load after 返回曲库 must not mount the editor')
+
+  panel._loadScoreEditorModule = async () => ({})
+  await openTrackMenu(song.id)
+  clickMenuItem('乐谱编辑')
+  const studioEl = await waitFor(() => studioHost.querySelector('svs-score-editor'), 'editor element mounts in persistent host')
+  assert.equal(panelRoot.hidden, true, 'library root hides while the editor is active')
+  assert.equal(studioHost.hidden, false, 'editor host is visible while the editor is active')
   assert.equal(studioEl.transport, transport)
   assert.equal(studioEl.writable, true)
-  assert.ok(Array.isArray(studioEl.songs) && studioEl.songs.length === 1, 'song summaries are passed to the studio')
+  assert.equal(studioEl.onBack instanceof Function, true, 'editor receives a back callback')
+  assert.ok(Array.isArray(studioEl.songs) && studioEl.songs.length === 1, 'song summaries are passed to the editor')
+  await waitFor(() => studioEl.openCalls.length === 1, 'song button opens the song document')
+  assert.deepEqual(studioEl.openCalls[0], { kind: 'song', id: song.id })
 
-  // A notice/toast re-render clears `_root` via replaceChildren(); the studio
+  // A notice/toast re-render clears `_root` via replaceChildren(); the editor
   // lives in a sibling container and must keep the exact same element reference.
   panel._state.notice = '后台刷新'
   panel._render()
-  assert.equal(studioHost.querySelector('svs-score-editor'), studioEl, 'studio element survives panel re-render')
+  assert.equal(studioHost.querySelector('svs-score-editor'), studioEl, 'editor element survives panel re-render')
   assert.equal(studioHost.hidden, false)
   assert.equal(panelRoot.hidden, true)
 
-  // Leaving studio cleans up the element so React unmounts and audio stops.
-  click(navButton('曲库'))
-  await waitFor(() => panelRoot.hidden === false && studioHost.hidden === true, 'back to library hides studio host')
-  assert.equal(studioHost.querySelector('svs-score-editor'), null, 'studio element is disposed when leaving cleanly')
-
-  // Each library row exposes a 「钢琴窗」 button that opens the song in studio.
-  click(await waitFor(() => root.querySelector('.piano-open'), 'piano button on library rows'))
-  const studioEl2 = await waitFor(() => studioHost.querySelector('svs-score-editor'), 'piano button mounts studio')
-  await waitFor(() => studioEl2.openCalls.length === 1, 'piano button opens the song document')
-  assert.deepEqual(studioEl2.openCalls[0], { kind: 'song', id: song.id })
-
-  // Unsaved workbench changes consult the studio's own confirmLeave() dialog
-  // (never window.confirm) before switching pages.
-  studioEl2.dirty = true
-  studioEl2.confirmResult = false
-  click(navButton('设置'))
-  await waitFor(() => studioEl2.confirmCalls === 1, 'leaving studio asks confirmLeave')
+  // 返回曲库 consults the editor's own confirmLeave() dialog (never
+  // window.confirm) before disposing it.
+  studioEl.dirty = true
+  studioEl.confirmResult = false
+  studioEl.onBack()
+  await waitFor(() => studioEl.confirmCalls === 1, 'leaving the editor asks confirmLeave')
   await new Promise((done) => setTimeout(done, 10))
-  assert.equal(studioHost.querySelector('svs-score-editor'), studioEl2, 'cancelled leave keeps the studio mounted')
+  assert.equal(studioHost.querySelector('svs-score-editor'), studioEl, 'cancelled leave keeps the editor mounted')
   assert.equal(studioHost.hidden, false)
-  studioEl2.confirmResult = true
-  click(navButton('设置'))
-  await waitFor(() => studioEl2.confirmCalls === 2, 'second leave attempt asks again')
-  await waitFor(() => root.querySelector('.preferences') !== null && studioHost.hidden === true, 'accepted leave switches to settings')
-  assert.equal(studioHost.querySelector('svs-score-editor'), null, 'accepted leave disposes the studio')
-  assert.equal(panel._dirty(), false, 'disposed studio no longer reports unsaved changes')
+  assert.equal(panelRoot.hidden, true)
+  studioEl.confirmResult = true
+  studioEl.onBack()
+  await waitFor(() => studioEl.confirmCalls === 2, 'second leave attempt asks again')
+  await waitFor(() => studioHost.hidden === true && panelRoot.hidden === false && root.querySelector('.library') !== null,
+    'accepted leave switches back to the library')
+  assert.equal(studioHost.querySelector('svs-score-editor'), null, 'accepted leave disposes the editor')
+  assert.equal(panel._dirty(), false, 'disposed editor no longer reports unsaved changes')
+  assert.ok(navButton('设置'), 'settings tab still reachable after 返回曲库')
 
   // Optional transport methods: omitting them hides the matching controls.
   const mountSettings = async (methods) => {

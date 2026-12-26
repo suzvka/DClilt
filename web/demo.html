@@ -13,7 +13,8 @@
       header{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
       header span{margin-right:auto}
       select{font:inherit;color:var(--ink);border:1px solid var(--edge);border-radius:7px;padding:6px;background:var(--surface)}
-      main{max-width:var(--panel-width,870px);margin:auto;padding:clamp(10px,2.5vw,24px);border:1px solid var(--edge);border-radius:16px;background:var(--surface)}
+      main{max-width:var(--panel-width,870px);width:100%;margin:auto;height:min(900px,calc(100dvh - 170px));min-height:440px;display:flex;flex-direction:column;box-sizing:border-box;padding:clamp(10px,2.5vw,24px);border:1px solid var(--edge);border-radius:16px;background:var(--surface)}
+      main>svs-panel{flex:1 1 auto;min-height:0}
       svs-panel{--svs-fg:var(--ink);--svs-muted:var(--muted);--svs-layer:var(--surface);--svs-layer2:var(--soft);--svs-border:var(--edge)}
       details{margin-top:16px}
       summary{cursor:pointer;width:fit-content}
@@ -227,6 +228,31 @@
           }
         }
         return encodeMonoWav(samples, sampleRate)
+      }
+
+      // Mock duration predictor: splits each syllable group's seconds evenly
+      // across its phonemes (rests keep their SP slot) so the returned array
+      // matches payload.syllables flattened tokens in order and length.
+      function synthSegmentDurations(segment, payload, config) {
+        const bpm = Number(config?.bpm) > 0 ? Number(config.bpm) : 120
+        const ppq = Number(config?.ticksPerBeat) > 0 ? Number(config.ticksPerBeat) : 1000
+        const secPerTick = 60 / bpm / ppq
+        const noteById = new Map((segment?.notes ?? []).map((note) => [note.id, note]))
+        const syllables = Array.isArray(payload?.syllables) ? payload.syllables : []
+        const members = Array.isArray(payload?.members) ? payload.members : []
+        const out = []
+        for (let gi = 0; gi < syllables.length; gi++) {
+          const count = Array.isArray(syllables[gi]?.phonemes) ? syllables[gi].phonemes.length : 0
+          if (count === 0) continue
+          let seconds = 0
+          for (const id of members[gi] ?? []) {
+            const note = noteById.get(id)
+            if (note) seconds += Math.max(0, note.endTick - note.startTick) * secPerTick
+          }
+          const each = seconds > 0 ? seconds / count : 0.1
+          for (let i = 0; i < count; i++) out.push(each)
+        }
+        return out
       }
 
       const store = {
@@ -451,6 +477,12 @@
           record('renderSegment', `${segment?.notes?.length ?? 0} 音符`)
           if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
           return synthSegmentWav(segment, config)
+        },
+        async predictDurations(body, { signal } = {}) {
+          const { segment, payload, config } = body ?? {}
+          record('predictDurations', `${segment?.notes?.length ?? 0} 音符`)
+          if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+          return synthSegmentDurations(segment, payload, config)
         },
         async deleteSong(id) {
           record('deleteSong', id)

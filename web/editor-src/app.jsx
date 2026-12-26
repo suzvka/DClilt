@@ -103,7 +103,7 @@ function safeFilename(title) {
   return String(title || 'score').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 60) || 'score'
 }
 
-export function WorkspaceApp({ transport, writable = true, songs, caps, onOpenLineEditor, onReady }) {
+export function WorkspaceApp({ transport, writable = true, songs, caps, onOpenLineEditor, onBack, onReady }) {
   const canWrite = writable !== false
 
   const [songsList, setSongsList] = useState(() => (Array.isArray(songs) ? songs : []))
@@ -132,6 +132,7 @@ export function WorkspaceApp({ transport, writable = true, songs, caps, onOpenLi
   const [loadingDoc, setLoadingDoc] = useState(false)
   const [leaveAsk, setLeaveAsk] = useState(false)
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const [lexiconEpoch, setLexiconEpoch] = useState(0)
 
   const studioRef = useRef(null)
   const leaveResolveRef = useRef(null)
@@ -191,6 +192,9 @@ export function WorkspaceApp({ transport, writable = true, songs, caps, onOpenLi
 
   const backend = useMemo(() => createEditorBackend(transport, {
     getLanguage: () => latest.current.language,
+    // Lexicon loaded (or degraded) → bump renderConfig so omni-score rebuilds
+    // segment payloads with the new phoneme resolver; fingerprints stay stable.
+    onVoicePrepared: () => setLexiconEpoch((value) => value + 1),
   }), [transport])
 
   const docForMeta = docSnapshot ?? active?.initialDoc ?? null
@@ -204,7 +208,8 @@ export function WorkspaceApp({ transport, writable = true, songs, caps, onOpenLi
     language,
     meter,
     noteLanguages,
-  }), [tempo, ticksPerBeat, language, meter, languagesKey])
+    lexiconEpoch,
+  }), [tempo, ticksPerBeat, language, meter, languagesKey, lexiconEpoch])
 
   const languageOptions = useMemo(() => {
     const extras = []
@@ -558,6 +563,9 @@ export function WorkspaceApp({ transport, writable = true, songs, caps, onOpenLi
 
       <main className="ws-main">
         <header className="ws-top">
+          {typeof onBack === 'function' ? (
+            <button type="button" className="ws-btn ws-back" onClick={onBack} title="返回曲库" aria-label="返回曲库">← 返回曲库</button>
+          ) : null}
           <button type="button" className="ws-icon-btn" onClick={() => setSideOpen((value) => !value)} aria-label="切换侧栏" title="切换侧栏">☰</button>
           <input
             type="text"
@@ -636,7 +644,7 @@ export function WorkspaceApp({ transport, writable = true, songs, caps, onOpenLi
           <section className="ws-stage">
             {active === null ? (
               <div className="ws-empty">
-                <strong>乐谱工作台</strong>
+                <strong>乐谱编辑</strong>
                 <span className="ws-hint">
                   {loadingDoc ? '正在加载…' : '从左侧选择曲目或会话画布，在钢琴窗中编辑单条主唱人声轨并逐段试听合成。'}
                 </span>

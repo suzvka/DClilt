@@ -1,36 +1,56 @@
 /**
- * DClilt `EditorBackend` for omni-score's `useScoreEditor` (syllable-level).
+ * DClilt `EditorBackend` for omni-score's `useScoreEditor`.
  *
- * DClilt does NOT run G2P: each singing unit's `tokens` is its single DCsynth
- * syllable (pinyin without tones / en syllable / SP). This keeps omni-score's
- * unknown-lyric highlight identical to what the server will accept, and yields
- * exactly one block per syllable (no fake phoneme boundaries to drag).
+ * When the host transport exposes `getLexicon(language)` (the voicebank's
+ * grapheme → phoneme dictionary), `prepareVoice` loads it and `resolveSyllable`
+ * returns real phoneme tokens (Hanzi → pinyin via pinyin-pro → lexicon lookup),
+ * mirroring DCsynth Studio. Hosts without `getLexicon` keep the legacy
+ * syllable-level resolver (one token per syllable) so mock/demo transports and
+ * old servers keep working.
  */
 
 import { defaultFingerprint } from '@yungui/omni-score'
 import { decodeWav } from '../../core/wav.js'
-
-const HANZI_RE = /[\u3400-\u9fff\uf900-\ufaff]/
+import {
+  HANZI, createLexiconResolver, createPinyinCandidates, createPinyinConverter, parsePhonemeTokens, restTokenOf,
+} from './lexicon.js'
 
 function isZh(language) {
   const code = typeof language === 'string' ? language.trim().toLowerCase() : ''
   return code === '' || code === 'zh'
 }
 
+function cleanLanguage(language) {
+  return typeof language === 'string' ? language.trim().toLowerCase() : ''
+}
+
+/**
+ * Legacy syllable-level resolver: each singing unit's token is its single
+ * DCsynth syllable (pinyin without tones / en syllable / SP / AP).
+ */
 export function resolveDcliltSyllable(lyric, pinyin, language = 'zh') {
   const candidates = [lyric, pinyin].map((value) => String(value ?? '').trim())
   const valid = (token) => token !== ''
     && token !== '-'
     && !/[\s\r\n]/.test(token)
-    && !(isZh(language) && HANZI_RE.test(token))
+    && !(isZh(language) && HANZI.test(token))
   // Written Hanzi lyrics keep the confirmed syllable in `pinyin` (confirmed
   // line cache / canvas notes); prefer whichever field is a valid syllable.
   const token = candidates.find(valid) ?? candidates.find((value) => value !== '') ?? ''
+  const rest = restTokenOf(token)
+  const normalized = rest ?? token
   return {
-    pinyin: token,
-    tokens: valid(token) ? [token] : [],
-    unknown: !valid(token),
+    pinyin: normalized,
+    tokens: valid(normalized) ? [normalized] : [],
+    unknown: !valid(normalized),
   }
+}
+
+let pinyinModulePromise = null
+
+function loadPinyinPro() {
+  if (!pinyinModulePromise) pinyinModulePromise = import('pinyin-pro')
+  return pinyinModulePromise
 }
 
 /**
@@ -42,10 +62,14 @@ function wireSegment(segment) {
     startSec: segment.startSec,
     endSec: segment.endSec,
     startTick: segment.startTick,
+    ...(Number.isFinite(segment.headPadSeconds) ? { headPadSeconds: segment.headPadSeconds } : {}),
+    ...(Number.isFinite(segment.tailPadSeconds) ? { tailPadSeconds: segment.tailPadSeconds } : {}),
     notes: (segment.notes ?? []).map((note) => ({
       id: note.id,
       startTick: note.startTick,
       endTick: note.endTick,
+      startSec: note.startSec,
+      durSec: note.durSec,
       midi: note.midi,
       lyric: note.lyric,
       pinyin: note.pinyin,
@@ -60,27 +84,80 @@ function wirePayload(payload) {
   return {
     members: payload?.members ?? [],
     syllables: payload?.syllables ?? [],
+    // Per-phoneme seconds planned by omni-score; the server turns them into
+    // DCsynth RenderState `phonemeDurations` so boundary edits affect audio.
+    ...(Array.isArray(payload?.effective) ? { effective: payload.effective } : {}),
+    ...(Number.isFinite(payload?.headPadSeconds) ? { headPadSeconds: payload.headPadSeconds } : {}),
+    ...(Number.isFinite(payload?.tailPadSeconds) ? { tailPadSeconds: payload.tailPadSeconds } : {}),
+  }
+}
+
+function wireConfig(config) {
+  return {
+    bpm: config?.bpm,
+    ticksPerBeat: config?.ticksPerBeat,
+    language: config?.language,
+    meter: config?.meter,
+    noteLanguages: config?.noteLanguages ?? {},
+    ...(typeof config?.voice === 'string' && config.voice !== '' ? { voice: config.voice } : {}),
   }
 }
 
 /**
- * @param {object} transport Host transport with `renderSegment(body, { signal }) -> Uint8Array` (WAV).
- * @param {{ getLanguage?: () => string, canRender?: (config?: unknown) => boolean, renderDisabledReason?: string }} [options]
+ * @param {object} transport Host transport with `renderSegment(body, { signal }) -> Uint8Array` (WAV),
+ *   optionally `predictDurations(body, { signal }) -> Promise<number[] | null>` (per-phoneme seconds)
+ *   and optionally `getLexicon(language) -> Promise<{ table, tokens, entries }>`.
+ * @param {{
+ *   getLanguage?: () => string,
+ *   canRender?: (config?: unknown) => boolean,
+ *   renderDisabledReason?: string,
+ *   predictDisabledReason?: string,
+ *   onVoicePrepared?: () => void,
+ * }} [options]
  */
 export function createEditorBackend(transport, options = {}) {
   const getLanguage = options.getLanguage ?? (() => 'zh')
+  const canFetchLexicon = typeof transport?.getLexicon === 'function'
+
+  /** @type {{ language: string, table: Record<string, string[]>, tokens: string[], resolver: Function, entries: number } | null} */
+  let lexicon = null
+  let prepared = !canFetchLexicon
+  let preparedLanguage = ''
+  let toPinyin = null
+  let candidates = null
+  let generation = 0
+
+  const currentLanguage = () => cleanLanguage(getLanguage()) || 'zh'
+
   const backend = {
     resolveSyllable(lyric, pinyin) {
-      return resolveDcliltSyllable(lyric, pinyin, getLanguage())
+      const lang = currentLanguage()
+      if (lexicon !== null && lexicon.language === lang && preparedLanguage === lang) {
+        return lexicon.resolver(lyric, pinyin)
+      }
+      if (!prepared || preparedLanguage !== lang) {
+        // Lexicon still loading for this language: let omni-score mark the
+        // lyric unresolved instead of materializing a syllable-only spec.
+        return { pinyin: String(pinyin ?? '').trim(), tokens: [], unknown: true }
+      }
+      return resolveDcliltSyllable(lyric, pinyin, lang)
+    },
+    parsePhonemes(text, language) {
+      const lang = cleanLanguage(language) || currentLanguage()
+      const vocab = lexicon !== null && lexicon.language === lang ? lexicon.tokens : null
+      return parsePhonemeTokens(text, lang, vocab)
     },
     canRender(config) {
       if (config !== null && typeof config === 'object' && config.singerConfigured === false) return false
       return options.canRender ? options.canRender(config) : true
     },
-    renderDisabledReason() {
+    renderDisabledReason(_config, kind) {
+      if (kind === 'predict') {
+        return options.predictDisabledReason ?? '请先在「设置」配置声库与 Token；未登录只读模式不能发起时长预测'
+      }
       return options.renderDisabledReason ?? '请先在「设置」配置声库与 Token；未登录只读模式不能发起合成试听'
     },
-    fingerprint({ payload, config }) {
+    fingerprint({ segment, payload, config }) {
       const relevantLanguages = {}
       const map = config?.noteLanguages ?? {}
       for (const ids of payload?.members ?? []) {
@@ -88,7 +165,10 @@ export function createEditorBackend(transport, options = {}) {
           if (typeof map[id] === 'string' && map[id] !== '') relevantLanguages[id] = map[id]
         }
       }
-      return defaultFingerprint(payload, {
+      // `payload` only carries syllables/members/durations; pitch (`midi`) and
+      // note tick positions live on `segment`. Omitting `segment` keeps stale
+      // audio cached after a pitch or timing edit.
+      return defaultFingerprint({ segment: segment ? wireSegment(segment) : null, payload }, {
         bpm: config?.bpm,
         ticksPerBeat: config?.ticksPerBeat,
         language: config?.language,
@@ -97,22 +177,85 @@ export function createEditorBackend(transport, options = {}) {
       })
     },
   }
+
+  if (canFetchLexicon) {
+    backend.pinyinCandidates = (lyric) => (
+      currentLanguage() === 'zh' && typeof candidates === 'function' ? candidates(lyric) : []
+    )
+    backend.prepareVoice = async (voiceId, language, report) => {
+      generation += 1
+      const current = generation
+      const lang = cleanLanguage(language) || 'zh'
+      prepared = false
+      preparedLanguage = lang
+      lexicon = null
+      const send = (status) => {
+        if (current !== generation) return
+        try { report?.(status) } catch { /* progress callbacks must not break loading */ }
+      }
+      send({ busy: true, text: '词典加载中…', error: '', entries: 0, ready: false })
+      try {
+        // pinyin-pro is only needed for zh (en lyrics are dictionary keys).
+        if (lang === 'zh' && toPinyin === null) {
+          try {
+            const mod = await loadPinyinPro()
+            if (current !== generation) return
+            toPinyin = createPinyinConverter(mod)
+            candidates = createPinyinCandidates(mod)
+          } catch {
+            // Without pinyin-pro, Hanzi lyrics rely on the pinyin override.
+          }
+        }
+        const response = await transport.getLexicon(lang)
+        if (current !== generation) return
+        const table = response !== null && typeof response === 'object' && response.table !== null
+          && typeof response.table === 'object'
+          ? response.table
+          : null
+        const entries = table === null ? 0 : Object.keys(table).length
+        if (entries === 0) throw new Error(`声库没有返回 ${lang} 词典`)
+        const tokens = Array.isArray(response.tokens)
+          ? response.tokens.filter((token) => typeof token === 'string' && token !== '')
+          : []
+        const resolver = createLexiconResolver(table, toPinyin ?? ((text) => text), lang)
+        lexicon = { language: lang, table, tokens, resolver, entries }
+        prepared = true
+        preparedLanguage = lang
+        send({ busy: false, text: `词典 ${entries} 条`, error: '', entries, ready: true })
+        options.onVoicePrepared?.()
+      } catch (error) {
+        if (current !== generation) return
+        // Degrade to the syllable-level pathway so editing/playback still work.
+        lexicon = null
+        prepared = true
+        preparedLanguage = lang
+        const reason = error instanceof Error ? error.message : String(error)
+        send({ busy: false, text: `词典不可用，已退回音节解析（${reason}）`, error: '', entries: 0, ready: true })
+        options.onVoicePrepared?.()
+      }
+    }
+  }
+
   if (typeof transport?.renderSegment === 'function') {
     backend.renderSegment = async ({ segment, payload, config, signal }) => {
       const bytes = await transport.renderSegment({
         segment: wireSegment(segment),
         payload: wirePayload(payload),
-        config: {
-          bpm: config?.bpm,
-          ticksPerBeat: config?.ticksPerBeat,
-          language: config?.language,
-          meter: config?.meter,
-          noteLanguages: config?.noteLanguages ?? {},
-          ...(typeof config?.voice === 'string' && config.voice !== '' ? { voice: config.voice } : {}),
-        },
+        config: wireConfig(config),
       }, { signal })
       const { samples, sampleRate } = decodeWav(bytes)
       return { samples, sampleRate }
+    }
+  }
+
+  if (typeof transport?.predictDurations === 'function') {
+    backend.predictDurations = async ({ segment, payload, config, signal }) => {
+      const durations = await transport.predictDurations({
+        segment: wireSegment(segment),
+        payload: wirePayload(payload),
+        config: wireConfig(config),
+      }, { signal })
+      return Array.isArray(durations) ? durations : null
     }
   }
   return backend

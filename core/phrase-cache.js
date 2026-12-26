@@ -7,9 +7,10 @@
  *
  * A phrase is identified by the request that produced it: provider (id plus
  * the provider's `cacheKey`, so a changed voicebank or endpoint is a different
- * identity), words, notes (each note's language included), tempo, voice and
- * language. Two phrases with the same
- * signature would be the same audio, so reusing it cannot change the song.
+ * identity), words, notes (each note's language included), tempo, voice,
+ * language and any explicit phoneme state (tokens, groups, durations). Two
+ * phrases with the same signature would be the same audio, so reusing it
+ * cannot change the song.
  *
  * With `dir`, entries also persist on disk (best effort, atomic writes) so a
  * retry in a fresh host process — e.g. AstrBot's per-job `svs` subprocess —
@@ -26,7 +27,7 @@ import { join } from 'node:path'
  * @param {string} providerKey The provider id plus any resolved settings
  *   (`provider.cacheKey(request)`), never just the id when settings can change
  *   the audio.
- * @param {{ notes: object[], lyrics: string, bpm: number, meter?: number[], voice?: string, language?: string }} phrase
+ * @param {{ notes: object[], lyrics: string, bpm: number, meter?: number[], voice?: string, language?: string, phonemeState?: object | null }} phrase
  * @returns {string} Stable identity of this phrase request.
  */
 export function phraseSignature(providerKey, phrase) {
@@ -40,6 +41,7 @@ export function phraseSignature(providerKey, phrase) {
       meter: phrase.meter ?? null,
       voice: phrase.voice ?? null,
       language: phrase.language ?? null,
+      phonemeState: phrase.phonemeState ?? null,
     }))
     .digest('hex')
 }

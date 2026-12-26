@@ -31,6 +31,8 @@ const CSS = `
   --svs-layer2:var(--dsw-alias-bg-layer-2,#f6f7f9);
   --svs-border:var(--dsw-alias-border-l1,#d0d7de);
   display:block;
+  height:100%;
+  min-height:0;
 }
 @media (prefers-color-scheme:dark){
   :host{
@@ -42,7 +44,7 @@ const CSS = `
   }
 }
 :host([hidden]){display:none}
-.svs-panel{display:flex;flex-direction:column;gap:16px;font-size:13px;color:var(--svs-fg);padding:2px 0 8px;container-type:inline-size}
+.svs-panel{display:flex;flex-direction:column;gap:16px;font-size:13px;color:var(--svs-fg);padding:2px 0 8px;container-type:inline-size;height:100%;min-height:0;overflow:auto;box-sizing:border-box}
 .svs-panel h3{font-size:12px;font-weight:600;color:var(--svs-muted);text-transform:uppercase;letter-spacing:.04em;margin:2px 0 -4px}
 .svs-panel .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .svs-panel .grow{flex:1;min-width:180px}
@@ -119,12 +121,12 @@ const CSS = `
 .svs-panel button.primary:enabled:hover{opacity:.85}
 .svs-panel :focus-visible{outline:2px solid var(--svs-fg);outline-offset:2px}
 .svs-panel input:not([type=radio]),.svs-panel select{min-height:36px;max-width:100%}
-.svs-panel :is(.bar,.brand,h2,nav,.search,.actions,.steps,.steps li){display:flex;gap:10px;align-items:center}
-.svs-panel .bar,.svs-panel .actions{justify-content:space-between;flex-wrap:wrap}
+.svs-panel :is(.bar,.brand,h2,nav,.search,.steps,.steps li){display:flex;gap:10px;align-items:center}
+.svs-panel .bar{justify-content:space-between;flex-wrap:wrap}
 .svs-panel .mast{padding:0 0 14px;border-bottom:1px solid var(--svs-border);margin-bottom:5px}
 .svs-panel .brand{font-size:19px;letter-spacing:-.04em;font-weight:650}
 .svs-panel nav{border-radius:10px;background:var(--svs-layer2);padding:3px;gap:2px;border:1px solid var(--svs-border)}
-.svs-panel :is(nav button,.flat,.open-song){background:transparent;border:0;color:var(--svs-muted)}
+.svs-panel :is(nav button,.flat){background:transparent;border:0;color:var(--svs-muted)}
 .svs-panel nav button{min-height:29px;padding:3px 16px}
 .svs-panel nav button[aria-current]{background:var(--svs-layer);box-shadow:0 1px 3px var(--svs-border);color:var(--svs-fg);font-weight:600}
 .svs-panel h2{font-size:20px;margin:0;font-weight:600;letter-spacing:-.02em}
@@ -132,13 +134,14 @@ const CSS = `
 .svs-panel .search{background:var(--svs-layer2);border-radius:10px;padding:1px 12px;color:var(--svs-muted);border:1px solid transparent}
 .svs-panel .search:focus-within{border-color:var(--svs-muted)}
 .svs-panel .search input{flex:1;outline:none;border:none;background:transparent;color:var(--svs-fg);font:inherit}
-.svs-panel .songs{overflow:auto;max-height:max(300px,55vh);border:1px solid var(--svs-border);border-radius:12px;background:var(--svs-layer)}
+.svs-panel .library{display:flex;flex-direction:column;gap:16px;flex:1 1 auto;min-height:0}
+.svs-panel .songs{overflow:auto;flex:1 1 auto;min-height:0;border:1px solid var(--svs-border);border-radius:12px;background:var(--svs-layer)}
 .svs-panel .track{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;padding:0 10px;transition:background .15s}
 .svs-panel .track:not([hidden])~.track{border-top:1px solid var(--svs-border)}
 .svs-panel .track:is(:hover,:focus-within),.svs-panel .candidate:has(:checked){background:var(--svs-layer2)}
 .svs-panel .flat{padding:6px 9px;display:grid;place-items:center}
 .svs-panel .flat:is(:hover,[aria-expanded=true]){color:var(--svs-fg);background:var(--svs-layer)}
-.svs-panel .open-song{display:flex;align-items:center;gap:14px;text-align:start;padding:14px 6px}
+.svs-panel .track-main{display:flex;align-items:center;gap:14px;min-width:0;text-align:start;padding:14px 6px}
 .svs-panel .track-copy{flex:1;display:grid;gap:2px;font-weight:400}
 .svs-panel .track-copy>*{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .svs-panel .track-copy strong+.hint{white-space:normal}
@@ -146,9 +149,9 @@ const CSS = `
 .svs-panel .art{--tone:253;display:grid;place-items:center;flex:none;width:42px;height:42px;border-radius:11px;background:linear-gradient(135deg,hsl(var(--tone) 76% 93%),hsl(calc(var(--tone) + 18) 66% 83%));color:hsl(var(--tone) 46% 36%)}
 .svs-panel .art svg{width:22px;height:22px}
 .svs-panel .logo{width:32px;height:32px;border-radius:9px;background:linear-gradient(135deg,#8e82ff,#5846d8);color:white}
-.svs-panel .actions{grid-column:1/-1;padding:0 8px 12px}
-.svs-panel .remove,.svs-panel .err{color:var(--dsw-alias-label-primary,light-dark(#b42330,#ffa5ac))}
-.svs-panel .empty{display:grid;justify-items:center;text-align:center;gap:12px;padding:48px 14px}
+.svs-panel .err{color:var(--dsw-alias-label-primary,light-dark(#b42330,#ffa5ac))}
+.svs-panel .empty{display:grid;justify-items:center;align-content:center;text-align:center;gap:12px;padding:48px 14px}
+.svs-panel .library>.empty{flex:1 1 auto}
 .svs-panel .empty strong{font-size:16px}
 .svs-panel .empty>.art{width:60px;height:60px;border-radius:18px}
 .svs-panel .drop{border:1px dashed var(--svs-border);border-radius:14px;background:var(--svs-layer2)}
@@ -169,8 +172,7 @@ const CSS = `
 @keyframes pulse{to{opacity:.58}}
 @container(max-width:410px){
  .svs-panel .track{padding:0 3px}
- .svs-panel .open-song{gap:9px}
- .svs-panel .open-song>svg{display:none}
+ .svs-panel .track-main{gap:9px}
  .svs-panel .steps{font-size:12px;gap:4px}
  .svs-panel .steps li{gap:3px}
  .svs-panel .steps span{width:18px;height:18px}
@@ -179,13 +181,25 @@ const CSS = `
 }
 @media(pointer:coarse){.svs-panel button{min-height:42px}}
 @media(prefers-reduced-motion:reduce){.svs-panel *{transition:none!important;animation:none!important}}
-.studio-host{display:block;min-width:0}
+.studio-host{display:flex;flex-direction:column;gap:10px;min-width:0;min-height:0;height:100%;overflow:auto}
 .svs-panel[hidden],.studio-host[hidden]{display:none!important}
-.studio-status{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:24px;border:1px solid var(--svs-border);border-radius:12px;background:var(--svs-layer);color:var(--svs-muted);font-size:13px}
+.studio-status{display:flex;align-items:center;gap:10px;flex-wrap:wrap;flex:none;padding:24px;border:1px solid var(--svs-border);border-radius:12px;background:var(--svs-layer);color:var(--svs-muted);font-size:13px}
 .studio-status[hidden]{display:none!important}
-.studio-host svs-score-editor{display:block}
-.svs-panel .track-actions{display:flex;align-items:center;gap:2px;flex:none}
-.svs-panel .piano-open{font-size:12px;color:var(--svs-fg);white-space:nowrap;padding:6px 8px}
+.studio-status button{min-height:34px;padding:5px 12px;font:inherit;font-size:13px;font-weight:500;color:var(--svs-fg);background:var(--svs-layer2);border:1px solid var(--svs-border);border-radius:8px;cursor:pointer}
+.studio-status button:hover{border-color:var(--svs-muted)}
+.studio-host svs-score-editor{display:block;flex:1 1 auto;min-height:0}
+.svs-panel .track-actions{display:flex;align-items:center;gap:4px;flex:none}
+.svs-menu{position:fixed;z-index:90;box-sizing:border-box;display:flex;flex-direction:column;min-width:168px;max-width:min(260px,calc(100vw - 16px));padding:6px;border:1px solid var(--svs-border);border-radius:11px;background:var(--svs-layer);color:var(--svs-fg);box-shadow:0 12px 32px rgba(0,0,0,.22);font-size:13px;line-height:1.45;overflow-wrap:anywhere}
+.svs-menu[hidden]{display:none!important}
+.svs-menu *{box-sizing:border-box;min-width:0}
+.svs-menu-hint{padding:4px 9px 6px;font-size:11px;color:var(--svs-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.svs-menu-sep{height:1px;margin:4px 2px;background:var(--svs-border)}
+.svs-menu button{display:block;width:100%;min-height:32px;padding:5px 9px;border:0;border-radius:7px;background:transparent;color:var(--svs-fg);font:inherit;font-weight:500;font-size:13px;text-align:left;cursor:pointer}
+.svs-menu button:is(:hover,:focus-visible):not(:disabled){background:var(--svs-layer2)}
+.svs-menu button:focus-visible{outline:2px solid var(--svs-fg);outline-offset:-2px}
+.svs-menu button:disabled{opacity:.5;cursor:default}
+.svs-menu button.danger{color:var(--dsw-alias-label-primary,light-dark(#b42330,#ffa5ac))}
+@media(pointer:coarse){.svs-menu button{min-height:42px}}
 
 .svs-panel .preferences,.svs-panel .pref-stack,.svs-panel .pref-field{display:flex;flex-direction:column;gap:12px;min-width:0}
 .svs-panel .preferences{gap:16px;overflow-wrap:anywhere}
@@ -271,7 +285,7 @@ const glyphs = {
   notes: 'M9 17V6l11-3v11M9 17a3 3 0 1 1-3-3h3m11 0a3 3 0 1 1-3-3h3',
   more: 'M5 12h.3m6.7 0h.3m6.7 0h.3',
   search: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6',
-  plus: 'M12 4v16M4 12h16', next: 'm9 6 6 6-6 6', check: 'm4 12 5 5L20 6',
+  plus: 'M12 4v16M4 12h16', check: 'm4 12 5 5L20 6',
   upload: 'M12 16V3m-6 6 6-6 6 6M3 15v5h18v-5',
 }
 
@@ -672,6 +686,16 @@ export function httpTransport(base = '') {
       if (!response.ok) await read(response)
       return new Uint8Array(await response.arrayBuffer())
     },
+    predictDurations: async (body, { signal } = {}) => {
+      const value = await fetch(at('/editor/predict'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        signal,
+      }).then(read)
+      return Array.isArray(value?.durations) ? value.durations : null
+    },
     deleteSong: (id) => fetch(at(`/songs?id=${encodeURIComponent(id)}`), {
       method: 'DELETE',
       credentials: 'same-origin',
@@ -684,6 +708,7 @@ export function httpTransport(base = '') {
     getConfig: () => get('/config'),
     saveConfig: (patch) => post('/config', patch),
     listVoicebanks: (providerId) => get(`/dcsynth/voicebanks${providerId ? `?providerId=${encodeURIComponent(providerId)}` : ''}`),
+    getLexicon: (language) => get(`/lexicon?lang=${encodeURIComponent(language || 'zh')}`),
     providerUsage: (providerId) => get(`/usage${providerId ? `?providerId=${encodeURIComponent(providerId)}` : ''}`),
     mediaUsage: () => get('/media'),
     clearMediaCache: () => fetch(at('/media'), { method: 'DELETE', credentials: 'same-origin' }).then(read),
@@ -713,11 +738,23 @@ export class SvsPanel extends HTMLElement {
     this._studioStatus = h('div', { class: 'studio-status', hidden: 'hidden' })
     this._studioHost.append(this._studioStatus)
     this.shadowRoot.append(this._studioHost)
+    this._trackMenu = h('div', { class: 'svs-menu', role: 'menu', hidden: 'hidden' })
+    this._trackMenu.addEventListener('keydown', (event) => this._onTrackMenuKeydown(event))
+    this.shadowRoot.append(this._trackMenu)
+    this._trackMenuTrigger = null
+    this._onMenuOutsidePointer = (event) => {
+      if (this._trackMenu.hidden) return
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : []
+      if (path.includes(this._trackMenu) || (this._trackMenuTrigger !== null && path.includes(this._trackMenuTrigger))) return
+      this._closeTrackMenu()
+    }
+    this._onMenuClose = () => this._closeTrackMenu()
     this._studioEl = null
     this._studioLoading = false
     this._studioStatusKind = ''
     this._studioStatusText = ''
     this._pendingStudioRef = null
+    this._studioSongId = null
 
     this._explicitTransport = null
     this._transportUsed = null
@@ -749,12 +786,17 @@ export class SvsPanel extends HTMLElement {
 
   connectedCallback() {
     window.addEventListener('beforeunload', this._beforeUnload)
+    document.addEventListener('pointerdown', this._onMenuOutsidePointer, true)
+    window.addEventListener('resize', this._onMenuClose)
     this._load()
   }
 
   disconnectedCallback() {
     clearTimeout(this._noticeTimer)
     window.removeEventListener('beforeunload', this._beforeUnload)
+    document.removeEventListener('pointerdown', this._onMenuOutsidePointer, true)
+    window.removeEventListener('resize', this._onMenuClose)
+    this._closeTrackMenu()
     this._confirmClose?.(false)
     this._disposeStudioEl()
   }
@@ -962,6 +1004,10 @@ export class SvsPanel extends HTMLElement {
         onclick: () => { this._setStudioStatus('', ''); void this._ensureStudio() },
       }, '重试'))
     }
+    this._studioStatus.append(h('button', {
+      type: 'button',
+      onclick: () => { void this._exitStudio() },
+    }, '返回曲库'))
   }
 
   _syncStudioHost() {
@@ -976,6 +1022,7 @@ export class SvsPanel extends HTMLElement {
       this._studioEl = null
     }
     this._pendingStudioRef = null
+    this._studioSongId = null
     if (this._studioStatus) this._setStudioStatus('', '')
   }
 
@@ -984,16 +1031,16 @@ export class SvsPanel extends HTMLElement {
     if (this._studioLoading) return null
     const transport = this._transportFor()
     if (transport === null) {
-      this._setStudioStatus('error', '未提供 transport 或 api-base，无法加载乐谱工作台。')
+      this._setStudioStatus('error', '未提供 transport 或 api-base，无法加载乐谱编辑器。')
       return null
     }
     this._studioLoading = true
-    this._setStudioStatus('loading', '正在加载乐谱工作台…')
+    this._setStudioStatus('loading', '正在加载乐谱编辑器…')
     try {
       await this._loadScoreEditorModule()
     } catch (error) {
       this._studioLoading = false
-      if (this._page === 'studio') this._setStudioStatus('error', `乐谱工作台加载失败：${messageOf(error)}`)
+      if (this._page === 'studio') this._setStudioStatus('error', `乐谱编辑器加载失败：${messageOf(error)}`)
       return null
     }
     this._studioLoading = false
@@ -1005,6 +1052,7 @@ export class SvsPanel extends HTMLElement {
     el.songs = this._state.songs
     el.caps = this._state.caps
     el.onOpenLineEditor = (songId) => { void this._openLegacyLineEditor(songId) }
+    el.onBack = () => { void this._exitStudio() }
     this._studioHost.append(el)
     this._studioEl = el
     this._setStudioStatus('', '')
@@ -1017,6 +1065,7 @@ export class SvsPanel extends HTMLElement {
   async _openStudio(ref) {
     const state = this._state
     if (!state.caps || state.caps.songEditor?.scoreEditor !== true) return
+    if (!ref || ref.kind !== 'song' || typeof ref.id !== 'string' || ref.id === '') return
     if (this._page !== 'studio') {
       if (state.busy || !(await this._canLeaveEditor())) return
       if (this._page === 'settings') {
@@ -1028,12 +1077,29 @@ export class SvsPanel extends HTMLElement {
       this._resetLineTools()
       this._render()
     }
+    this._studioSongId = ref.id
     const el = await this._ensureStudio()
     if (el === null) {
-      if (ref && this._studioLoading) this._pendingStudioRef = ref
+      if (this._studioLoading) this._pendingStudioRef = ref
       return
     }
     if (ref) await el.openDocument(ref)
+  }
+
+  async _exitStudio() {
+    if (this._page !== 'studio') return
+    const state = this._state
+    if (state.busy || !(await this._canLeaveEditor())) return
+    const songId = this._studioSongId
+    this._disposeStudioEl()
+    this._page = 'library'
+    Object.assign(state, { editor: null, analysis: null, candidateId: null, error: '', notice: '' })
+    this._resetLineTools()
+    this._render()
+    await this._refreshSongs()
+    if (this._page !== 'library' || state !== this._state) return
+    this._render()
+    this._focusPage(songId)
   }
 
   async _openLegacyLineEditor(songId) {
@@ -1049,10 +1115,6 @@ export class SvsPanel extends HTMLElement {
 
   async _navigate(page) {
     const state = this._state
-    if (page === 'studio') {
-      await this._openStudio(null)
-      return
-    }
     if (state.busy || !(await this._canLeaveEditor())) return
     if (this._page === 'studio') this._disposeStudioEl()
     if (this._page === 'settings') {
@@ -1071,19 +1133,122 @@ export class SvsPanel extends HTMLElement {
   }
 
   _focusPage(songId) {
-    const song = songId && Array.from(this._root.querySelectorAll('.track:not([hidden]) .open-song'))
+    const trigger = songId && Array.from(this._root.querySelectorAll('.track:not([hidden]) .track-more'))
       .find(button => button.dataset.song === songId)
-    const target = song || this._root.querySelector('h2')
+    const target = trigger || this._root.querySelector('h2')
     if (!target) return
-    if (!song) target.tabIndex = -1
+    if (!trigger) target.tabIndex = -1
     target.focus({ preventScroll: true })
     target.scrollIntoView({ block: 'nearest' })
+  }
+
+  _openTrackMenu(trigger, song, items) {
+    if (!trigger || trigger.disabled) return
+    if (!this._trackMenu.hidden) this._closeTrackMenu()
+    const menu = this._trackMenu
+    menu.replaceChildren()
+    menu.setAttribute('aria-label', `曲目操作：${song.title}`)
+    const hint = [song.id, song.line].filter(Boolean).join(' · ')
+    if (hint !== '') menu.append(h('div', { class: 'svs-menu-hint' }, hint))
+    for (const item of items) {
+      if (!item) continue
+      if (item.separator) {
+        menu.append(h('div', { class: 'svs-menu-sep', role: 'separator' }))
+        continue
+      }
+      menu.append(h('button', {
+        type: 'button', role: 'menuitem', disabled: item.disabled === true,
+        class: item.danger === true ? 'danger' : null,
+        onclick: () => { this._closeTrackMenu(); item.run() },
+      }, item.label))
+    }
+    this._trackMenuTrigger = trigger
+    trigger.setAttribute('aria-expanded', 'true')
+    menu.hidden = false
+    this._positionTrackMenu(trigger)
+    const first = menu.querySelector('button:not(:disabled)')
+    try {
+      first?.focus({ preventScroll: true })
+    } catch {
+      /* focus is best-effort */
+    }
+  }
+
+  _closeTrackMenu({ restoreFocus = false } = {}) {
+    const menu = this._trackMenu
+    if (!menu) return
+    const trigger = this._trackMenuTrigger
+    const wasOpen = !menu.hidden
+    menu.hidden = true
+    menu.replaceChildren()
+    menu.removeAttribute('aria-label')
+    menu.style.left = ''
+    menu.style.top = ''
+    this._trackMenuTrigger = null
+    if (trigger === null) return
+    trigger.setAttribute('aria-expanded', 'false')
+    if (!restoreFocus || !wasOpen || !trigger.isConnected || trigger.disabled) return
+    try {
+      trigger.focus({ preventScroll: true })
+    } catch {
+      /* focus is best-effort */
+    }
+  }
+
+  _positionTrackMenu(trigger) {
+    const menu = this._trackMenu
+    const rect = trigger.getBoundingClientRect()
+    menu.style.left = '0px'
+    menu.style.top = '0px'
+    const box = menu.getBoundingClientRect()
+    const margin = 8
+    let top = rect.bottom + 4
+    if (top + box.height > window.innerHeight - margin) top = rect.top - box.height - 4
+    top = Math.max(margin, top)
+    const left = Math.max(margin, Math.min(rect.right - box.width, window.innerWidth - box.width - margin))
+    menu.style.left = `${Math.round(left)}px`
+    menu.style.top = `${Math.round(top)}px`
+  }
+
+  _onTrackMenuKeydown(event) {
+    const menu = this._trackMenu
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      this._closeTrackMenu({ restoreFocus: true })
+      return
+    }
+    if (event.key === 'Tab') {
+      this._closeTrackMenu()
+      return
+    }
+    const options = [...menu.querySelectorAll('button:not(:disabled)')]
+    if (options.length === 0) return
+    if (event.key === 'Home') {
+      event.preventDefault()
+      options[0].focus()
+      return
+    }
+    if (event.key === 'End') {
+      event.preventDefault()
+      options[options.length - 1].focus()
+      return
+    }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+    event.preventDefault()
+    const active = this.shadowRoot.activeElement ?? document.activeElement
+    const current = options.indexOf(active)
+    const next = event.key === 'ArrowDown'
+      ? (current < 0 ? 0 : (current + 1) % options.length)
+      : (current < 0 ? options.length - 1 : (current - 1 + options.length) % options.length)
+    options[next].focus()
   }
 
   _render() {
     const root = this._root
     const state = this._state
     const locked = !!state.busy
+    this._closeTrackMenu()
     root.replaceChildren()
     clearTimeout(this._noticeTimer)
     if (!state.config) {
@@ -1097,9 +1262,7 @@ export class SvsPanel extends HTMLElement {
       return h('button', { type: 'button', disabled: locked, 'aria-current': current ? 'page' : null,
         onclick: () => { if (!current) this._navigate(page) } }, label)
     }
-    const tabs = [tab('library', '曲库')]
-    if (state.caps?.songEditor?.scoreEditor === true) tabs.push(tab('studio', '乐谱工作台'))
-    tabs.push(tab('settings', '设置'))
+    const tabs = [tab('library', '曲库'), tab('settings', '设置')]
     root.append(h('header', { class: 'bar mast' },
       h('strong', { class: 'brand' }, h('span', { class: 'art logo' }, glyph('wave')), 'DClilt'),
       h('nav', { 'aria-label': 'DClilt' }, ...tabs)))
@@ -1115,7 +1278,7 @@ export class SvsPanel extends HTMLElement {
     } else if (this._page === 'settings') root.append(this._renderSettings())
     else if (this._page === 'import') root.append(...this._renderImport())
     else {
-      root.append(...this._renderLibrary())
+      root.append(this._renderLibrary())
       const list = root.querySelector('.songs')
       if (list) list.scrollTop = this._listTop
     }
@@ -1130,42 +1293,46 @@ export class SvsPanel extends HTMLElement {
     const title = h('div', { class: 'bar' }, h('h2', null, '我的曲库', count), songs.length ? add : null)
     if (!songs.length) {
       count.textContent = '0'
-      return [title, h('div', { class: 'empty' }, h('span', { class: 'art' }, glyph('notes')), h('strong', null, '曲库还是空的'),
-        h('span', { class: 'hint' }, '导入曲谱，选择旋律并确认分句后保存到曲库。'), add)]
+      return h('div', { class: 'library' }, title, h('div', { class: 'empty' }, h('span', { class: 'art' }, glyph('notes')), h('strong', null, '曲库还是空的'),
+        h('span', { class: 'hint' }, '导入曲谱，选择旋律并确认分句后保存到曲库。'), add))
     }
-    const list = h('div', { class: 'songs', onscroll: () => { if (list.isConnected) this._listTop = list.scrollTop } })
+    const canExport = typeof this._transportUsed?.exportSong === 'function'
+    const canScore = caps?.songEditor?.scoreEditor === true
+    const list = h('div', { class: 'songs', onscroll: () => {
+      if (list.isConnected) this._listTop = list.scrollTop
+      this._closeTrackMenu()
+    } })
     const rows = songs.map(song => {
       const hash = Array.from(song.id).reduce((n, c) => (n * 31 + c.codePointAt(0)) >>> 0, 0)
       const meta = [`${song.lines} 句`, `${song.notes} 音符`, `${fmt(song.durationSec, 1)} 秒`,
         song.segmentation === 'manual' && '手动分句', song.annotations > 0 && `${song.annotations} 条注释`,
         song.variants > 0 && `${song.variants} 个变体`].filter(Boolean).join(' · ')
-      const more = h('button', { class: 'flat', disabled: locked, 'aria-label': `更多操作：${song.title}`, 'aria-expanded': 'false' }, glyph('more'))
-      const canExport = typeof this._transportUsed?.exportSong === 'function'
-      const canPiano = caps?.songEditor?.scoreEditor === true
-      const menu = h('div', { class: 'actions', hidden: true },
-        h('span', { class: 'hint' }, [song.id, song.line].filter(Boolean).join(' · ')),
-        canExport ? h('button', { disabled: locked, onclick: () => this._exportSong(song.id, song.title) }, '导出 MIDI') : null,
-        h('button', { class: 'remove', disabled: locked, onclick: () => this._deleteSong(song.id, song.title) }, '删除曲目'))
-      const toggle = open => {
-        menu.hidden = !open
-        more.setAttribute('aria-expanded', String(open))
-        if (open) menu.scrollIntoView({ block: 'nearest' })
+      const more = h('button', {
+        type: 'button', class: 'flat track-more', disabled: locked, dataset: { song: song.id },
+        'aria-label': `曲目操作：${song.title}`, 'aria-haspopup': 'menu', 'aria-expanded': 'false', title: '曲目操作',
+      }, glyph('more'))
+      const items = [
+        { label: '分句编辑', run: () => { void this._openSong(song.id) } },
+        canScore ? { label: '乐谱编辑', run: () => { void this._openStudio({ kind: 'song', id: song.id }) } } : null,
+        canExport ? { label: '导出 MIDI', run: () => { void this._exportSong(song.id, song.title) } } : null,
+        { separator: true },
+        { label: '删除曲目', danger: true, run: () => { void this._deleteSong(song.id, song.title) } },
+      ]
+      more.onclick = () => {
+        if (this._trackMenuTrigger === more && !this._trackMenu.hidden) this._closeTrackMenu()
+        else this._openTrackMenu(more, song, items)
       }
-      more.onclick = () => toggle(menu.hidden)
-      return h('div', { class: 'track', onfocusout: event => {
-        if (!event.currentTarget.contains(event.relatedTarget)) toggle(false)
-      }, onkeydown: event => { if (event.key === 'Escape') { toggle(false); more.focus() } } },
-        h('button', { class: 'open-song', dataset: { song: song.id }, disabled: locked, title: `分句 · ${song.title}`, onclick: () => this._openSong(song.id) },
+      more.onkeydown = (event) => {
+        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+        event.preventDefault()
+        this._openTrackMenu(more, song, items)
+      }
+      return h('div', { class: 'track' },
+        h('div', { class: 'track-main' },
           h('span', { class: 'art', style: { '--tone': String([253,204,157,337,30,187][hash % 6]) } }, glyph(hash % 2 ? 'wave' : 'notes')),
           h('span', { class: 'track-copy' }, h('strong', null, song.title), h('span', { class: 'hint' }, meta),
-            song.intro ? h('span', { class: 'hint', title: song.intro }, song.intro) : null), glyph('next')),
-        h('div', { class: 'track-actions' },
-          canPiano ? h('button', {
-            class: 'flat piano-open', disabled: locked, dataset: { piano: song.id },
-            title: `钢琴窗编辑：${song.title}`, 'aria-label': `钢琴窗编辑：${song.title}`,
-            onclick: () => { void this._openStudio({ kind: 'song', id: song.id }) },
-          }, '钢琴窗') : null,
-          more), menu)
+            song.intro ? h('span', { class: 'hint', title: song.intro }, song.intro) : null)),
+        h('div', { class: 'track-actions' }, more))
     })
     const empty = h('div', { class: 'empty' }, '没有匹配的曲目', h('button', { onclick: () => { search.value = ''; filter(); search.focus() } }, '清空搜索'))
     list.append(...rows, empty)
@@ -1183,7 +1350,7 @@ export class SvsPanel extends HTMLElement {
     const search = h('input', { type: 'search', placeholder: '搜索歌曲名称…', 'aria-label': '搜索歌曲名称', value: this._query,
       oninput: () => { list.scrollTop = this._listTop = 0; filter() } })
     filter()
-    return [title, h('label', { class: 'search' }, glyph('search'), search), list]
+    return h('div', { class: 'library' }, title, h('label', { class: 'search' }, glyph('search'), search), list)
   }
 
   _steps(step) {

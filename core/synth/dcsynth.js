@@ -48,18 +48,23 @@ function prepareRequest(readConfig, request) {
   // Request language may be empty (legacy: zh rules, field left out of the
   // payload); a note may override it for mixed-language songs.
   const language = normalizeLanguage(request.language)
-  const zhRules = isZhLanguage(language)
-  const missing = request.notes.flatMap((note, index) => typeof note.syllable !== 'string' || note.syllable.trim() === '' ? [index + 1] : [])
-  if (missing.length) {
-    const list = `第 ${missing.slice(0, 12).join('、')}${missing.length > 12 ? '…' : ''} 个音符`
-    throw new Error(zhRules
-      ? `曲目尚有 ${missing.length} 个音符没有音节（${list}）；每个音符都要有一个拼音音节，休止写 SP、呼吸写 AP。`
-      : `曲目尚有 ${missing.length} 个音符没有音节（${list}）；每个音符都要有一个发音音节，休止写 SP、呼吸写 AP。`)
+  const requestNotes = Array.isArray(request.notes) ? request.notes : []
+  if (request.phonemeState !== undefined && request.phonemeState !== null) {
+    validatePhonemeState(request.phonemeState)
+  } else {
+    const zhRules = isZhLanguage(language)
+    const missing = requestNotes.flatMap((note, index) => typeof note.syllable !== 'string' || note.syllable.trim() === '' ? [index + 1] : [])
+    if (missing.length) {
+      const list = `第 ${missing.slice(0, 12).join('、')}${missing.length > 12 ? '…' : ''} 个音符`
+      throw new Error(zhRules
+        ? `曲目尚有 ${missing.length} 个音符没有音节（${list}）；每个音符都要有一个拼音音节，休止写 SP、呼吸写 AP。`
+        : `曲目尚有 ${missing.length} 个音符没有音节（${list}）；每个音符都要有一个发音音节，休止写 SP、呼吸写 AP。`)
+    }
+    const hanzi = requestNotes.findIndex((note) => (
+      isZhLanguage(normalizeLanguage(note.language) || language) && HANZI.test(note.syllable)
+    ))
+    if (hanzi >= 0) throw new Error(`第 ${hanzi + 1} 个音符的音节是汉字 ${JSON.stringify(requestNotes[hanzi].syllable.trim())}；SVS API 只接收拼音音节，请改用无声调拼音（例如「行」写 hang）。`)
   }
-  const hanzi = request.notes.findIndex((note) => (
-    isZhLanguage(normalizeLanguage(note.language) || language) && HANZI.test(note.syllable)
-  ))
-  if (hanzi >= 0) throw new Error(`第 ${hanzi + 1} 个音符的音节是汉字 ${JSON.stringify(request.notes[hanzi].syllable.trim())}；SVS API 只接收拼音音节，请改用无声调拼音（例如「行」写 hang）。`)
 
   const base = String(connection.baseUrl || '').replace(/\/+$/, '')
   if (base === '') throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API 基础地址。`)
@@ -67,10 +72,95 @@ function prepareRequest(readConfig, request) {
   try { root = new URL(base) } catch { throw new Error(`${connection.name} API 地址不是有效 URL。`) }
   if (root.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(root.hostname)) throw new Error(`${connection.name} API 必须使用 HTTPS（本机回环地址除外）。`)
   const engine = connection.engine || 'diffsinger'
-  const endpoint = new URL(`${base}/v1/${encodeURIComponent(engine)}/synth`)
+  // Text ops (duration / pitch / variance) live on the bare engine path and are
+  // discriminated by `body.op`; only synthesis appends `/synth`.
+  const taskEndpoint = new URL(`${base}/v1/${encodeURIComponent(engine)}`)
+  const endpoint = new URL(`${taskEndpoint.href}/synth`)
   const token = connection.token || process.env[config.synthKeyEnv || 'DCSYNTH_API_TOKEN'] || ''
   if (!token) throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API Token。`)
-  return { config, connection, singer, language, endpoint, token }
+  return { config, connection, singer, language, taskEndpoint, endpoint, token }
+}
+
+/**
+ * Validate an explicit phoneme RenderState before sending it to the `state`
+ * entry (mirrors DCsynth's schema + semantic checks).
+ *
+ * @param {any} state
+ */
+function validatePhonemeState(state) {
+  if (state === null || typeof state !== 'object') throw new Error('音素状态不合法：state 必须是对象。')
+  if (state.version !== 1) throw new Error('音素状态不合法：version 必须为 1。')
+  if (!Array.isArray(state.phonemes) || state.phonemes.length === 0) throw new Error('音素状态不合法：phonemes 不能为空。')
+  for (const [index, phoneme] of state.phonemes.entries()) {
+    if (phoneme === null || typeof phoneme !== 'object'
+      || typeof phoneme.token !== 'string' || phoneme.token.trim() === ''
+      || typeof phoneme.language !== 'string') {
+      throw new Error(`音素状态不合法：第 ${index + 1} 个音素缺少 token/language。`)
+    }
+    const slash = phoneme.token.indexOf('/')
+    if (slash > 0 && phoneme.token.slice(0, slash) !== phoneme.language) {
+      throw new Error(`音素状态不合法：音素 ${JSON.stringify(phoneme.token)} 的语言前缀与 language ${JSON.stringify(phoneme.language)} 不一致。`)
+    }
+  }
+  if (!Array.isArray(state.notes) || state.notes.length === 0) throw new Error('音素状态不合法：notes 不能为空。')
+  let totalDuration = 0
+  for (const [index, note] of state.notes.entries()) {
+    if (note === null || typeof note !== 'object'
+      || typeof note.midi !== 'number' || !Number.isFinite(note.midi) || note.midi < 0 || note.midi > 127
+      || typeof note.duration !== 'number' || !Number.isFinite(note.duration) || note.duration < 0
+      || typeof note.rest !== 'boolean') {
+      throw new Error(`音素状态不合法：第 ${index + 1} 个音符缺少有效的 midi/duration/rest。`)
+    }
+    totalDuration += note.duration
+  }
+  if (!(totalDuration > 0)) throw new Error('音素状态不合法：音符总时长必须大于 0。')
+  if (!Array.isArray(state.groups) || state.groups.length === 0) throw new Error('音素状态不合法：groups 不能为空。')
+  const coveredPhonemes = state.groups.reduce((sum, group) => sum + (group?.phonemes ?? 0), 0)
+  const coveredNotes = state.groups.reduce((sum, group) => sum + (group?.notes ?? 0), 0)
+  for (const [index, group] of state.groups.entries()) {
+    if (group === null || typeof group !== 'object'
+      || !Number.isInteger(group.phonemes) || group.phonemes < 1
+      || !Number.isInteger(group.notes) || group.notes < 1) {
+      throw new Error(`音素状态不合法：第 ${index + 1} 个分组的 phonemes/notes 必须是正整数。`)
+    }
+  }
+  if (coveredPhonemes !== state.phonemes.length || coveredNotes !== state.notes.length) {
+    throw new Error('音素状态不合法：groups 没有覆盖全部音符与音素。')
+  }
+  if (state.phonemeDurations !== undefined) {
+    const durations = state.phonemeDurations
+    if (!Array.isArray(durations) || durations.length !== state.phonemes.length) {
+      throw new Error('音素状态不合法：phonemeDurations 长度必须与 phonemes 一致。')
+    }
+    let sum = 0
+    for (const value of durations) {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+        throw new Error('音素状态不合法：phonemeDurations 必须是非负有限数字。')
+      }
+      sum += value
+    }
+    if (Math.abs(sum - totalDuration) > 1e-6) {
+      throw new Error('音素状态不合法：phonemeDurations 总和与音符总时长不一致。')
+    }
+  }
+}
+
+/** Keep only schema-allowed state fields when posting to the service. */
+function wirePhonemeState(state) {
+  return {
+    version: 1,
+    phonemes: state.phonemes.map((phoneme) => ({
+      token: phoneme.token.trim(),
+      language: normalizeLanguage(phoneme.language),
+    })),
+    notes: state.notes.map((note) => ({
+      midi: note.midi,
+      duration: note.duration,
+      rest: note.rest === true,
+    })),
+    groups: state.groups.map((group) => ({ phonemes: group.phonemes, notes: group.notes })),
+    ...(Array.isArray(state.phonemeDurations) ? { phonemeDurations: state.phonemeDurations.slice() } : {}),
+  }
 }
 
 export function createDcsynthSynth(readConfig) {
@@ -116,24 +206,34 @@ export function createDcsynthSynth(readConfig) {
       const { config, connection, singer, language, endpoint, token } = prepareRequest(readConfig, request)
       // This service renders durations one after another, so a gap or an
       // overlap between two notes would change the rhythm without a word.
-      assertSequential(request.notes, 'the DCsynth request')
-
-      const payload = {
-        version: 1,
-        singer,
-        audioFormat: 'wav',
-        ...(connection.speaker ? { speaker: connection.speaker } : {}),
-        ...(language === '' ? {} : { language }),
-        notes: request.notes.map((note) => {
-          const noteLanguage = normalizeLanguage(note.language)
-          return {
-            lyric: note.syllable.trim(),
-            midi: note.midi,
-            duration: round(note.dur * 60 / Math.max(1, request.bpm)),
-            ...(noteLanguage === '' ? {} : { language: noteLanguage }),
-          }
-        }),
+      if (Array.isArray(request.notes) && request.notes.length > 0) {
+        assertSequential(request.notes, 'the DCsynth request')
       }
+
+      const payload = request.phonemeState !== undefined && request.phonemeState !== null
+        ? {
+            version: 1,
+            singer,
+            audioFormat: 'wav',
+            ...(connection.speaker ? { speaker: connection.speaker } : {}),
+            state: wirePhonemeState(request.phonemeState),
+          }
+        : {
+            version: 1,
+            singer,
+            audioFormat: 'wav',
+            ...(connection.speaker ? { speaker: connection.speaker } : {}),
+            ...(language === '' ? {} : { language }),
+            notes: (Array.isArray(request.notes) ? request.notes : []).map((note) => {
+              const noteLanguage = normalizeLanguage(note.language)
+              return {
+                lyric: note.syllable.trim(),
+                midi: note.midi,
+                duration: round(note.dur * 60 / Math.max(1, request.bpm)),
+                ...(noteLanguage === '' ? {} : { language: noteLanguage }),
+              }
+            }),
+          }
       const timeout = AbortSignal.timeout(config.timeoutMs ?? 120_000)
       let response
       try {
@@ -200,6 +300,76 @@ export function createDcsynthSynth(readConfig) {
       }
       const bytes = encodeWav(samples, audio.sampleRate)
       return { bytes, format: 'wav', seconds: round(samples.length / audio.sampleRate * 10) / 10 }
+    },
+    /**
+     * Predict per-phoneme durations (seconds) through DCsynth's duration op
+     * (`POST /v1/{engine}`, `op: "duration"`). Only score facts travel: curves,
+     * sampling and any existing `phonemeDurations` are dropped because the
+     * duration schema is strict and does not consume them.
+     *
+     * @param {import('../contracts.js').SynthesisRequest} request
+     * @param {AbortSignal} [signal]
+     * @returns {Promise<number[]>} One duration per `request.phonemeState.phonemes` token.
+     */
+    async predictDurations(request, signal) {
+      const { config, connection, singer, taskEndpoint, token } = prepareRequest(readConfig, request)
+      const state = request.phonemeState
+      if (!state || !Array.isArray(state.phonemes) || state.phonemes.length === 0) {
+        throw new Error('DCsynth 时长预测缺少音素状态（phonemeState）。')
+      }
+      const wire = wirePhonemeState(state)
+      delete wire.phonemeDurations
+      const payload = {
+        version: 1,
+        op: 'duration',
+        singer,
+        ...(connection.speaker ? { speaker: connection.speaker } : {}),
+        state: wire,
+      }
+      const timeout = AbortSignal.timeout(config.timeoutMs ?? 120_000)
+      let response
+      try {
+        response = await fetch(taskEndpoint, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+            accept: 'application/x-ndjson, application/json',
+          },
+          body: JSON.stringify(payload),
+          signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        })
+      } catch (error) {
+        if (signal?.aborted) throw error
+        if (timeout.aborted) throw retryable(new Error('DCsynth 时长预测超时；请稍后重试。'))
+        throw retryable(new Error(`DCsynth 时长预测请求失败：${error instanceof Error ? error.message : String(error)}`))
+      }
+      if (!response.ok) {
+        const detail = (await response.text().catch(() => '')).slice(0, 600)
+        const error = new Error(`DCsynth 时长预测返回 HTTP ${response.status}${detail ? `：${detail}` : ''}`)
+        if (response.status === 429 || response.status >= 500) {
+          throw retryable(error, retryAfterMs(response.headers.get('retry-after')))
+        }
+        throw error
+      }
+      const result = await readResult(response)
+      if (result?.type === 'error') {
+        const problem = result.problem ?? result
+        const error = new Error(`DCsynth 时长预测失败${problem.code ? ` (${problem.code})` : ''}：${problem.message ?? problem.detail ?? '未知错误'}`)
+        const status = Number(problem.status)
+        if (Number.isFinite(status) && status >= 500) throw retryable(error)
+        throw error
+      }
+      const durations = result?.task?.state?.phonemeDurations
+      if (!Array.isArray(durations) || durations.length !== state.phonemes.length) {
+        throw new Error('DCsynth 时长预测响应缺少有效的 result.task.state.phonemeDurations。')
+      }
+      for (const value of durations) {
+        if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+          throw new Error('DCsynth 时长预测返回了无效的音素时长。')
+        }
+      }
+      return durations.slice()
     },
     /**
      * Compose one continuous section's melody through DCsynth's platform melody

@@ -13,8 +13,8 @@
  * plugin, a shell script) can map the code instead of parsing stderr.
  *
  * Ops: capabilities, songs, song, edit, score.save, canvases, canvas.get, canvas.save,
- * segment.render, delete, analyze, preview, create, export.midi, config.get, config.save,
- * voicebanks, usage, media.usage, media.clear.
+ * segment.render, segment.predict, delete, analyze, preview, create, export.midi, config.get, config.save,
+ * voicebanks, lexicon, usage, media.usage, media.clear.
  */
 import { readFileSync } from 'node:fs'
 import { analyze, learn, preview, publicSong } from '../core/ingest.js'
@@ -31,7 +31,8 @@ import { listCanvases } from '../core/canvas.js'
 import {
   SONG_EDITOR_CAPS, editorSongView, loadCanvasDocument, saveCanvasDocument, saveSongScore,
 } from '../core/score-workspace.js'
-import { renderEditorSegment } from '../core/segment-render.js'
+import { predictEditorSegmentDurations, renderEditorSegment } from '../core/segment-render.js'
+import { editorLexicon } from '../core/lexicon.js'
 
 async function stdinText() {
   if (process.stdin.isTTY) return ''
@@ -47,8 +48,19 @@ function requireString(value, name) {
   return value
 }
 
-/** Overall bound for one segment render through the stateless bridge (Python waits 120s). */
+/** Overall bound for one segment render / prediction through the stateless bridge (Python waits 120s). */
 const SEGMENT_RENDER_TIMEOUT_MS = 100_000
+
+async function runSegmentTimeout(run, label) {
+  try {
+    return await run()
+  } catch (error) {
+    if (error?.name === 'TimeoutError' || error?.code === 'ABORT_ERR') {
+      throw svsError(ERROR_CODES.UPSTREAM, `${label}超时（超过 ${Math.round(SEGMENT_RENDER_TIMEOUT_MS / 1000)} 秒），请稍后重试。`)
+    }
+    throw error
+  }
+}
 
 async function dispatch(svs, request) {
   switch (request.op) {
@@ -88,24 +100,19 @@ async function dispatch(svs, request) {
     case 'score.save':
       return saveSongScore(requireString(request.id, 'id'), request.patch ?? {})
     case 'segment.render': {
-      const body = request.body ?? {}
-      let rendered
-      try {
-        rendered = await renderEditorSegment(svs.service, body, {
-          signal: AbortSignal.timeout(SEGMENT_RENDER_TIMEOUT_MS),
-        })
-      } catch (error) {
-        if (error?.name === 'TimeoutError' || error?.code === 'ABORT_ERR') {
-          throw svsError(ERROR_CODES.UPSTREAM, `单段合成超时（超过 ${Math.round(SEGMENT_RENDER_TIMEOUT_MS / 1000)} 秒），请稍后重试。`)
-        }
-        throw error
-      }
+      const rendered = await runSegmentTimeout(() => renderEditorSegment(svs.service, request.body ?? {}, {
+        signal: AbortSignal.timeout(SEGMENT_RENDER_TIMEOUT_MS),
+      }), '单段合成')
       return {
         base64: Buffer.from(rendered.wav.buffer, rendered.wav.byteOffset, rendered.wav.byteLength).toString('base64'),
         sampleRate: rendered.sampleRate,
         seconds: rendered.seconds,
       }
     }
+    case 'segment.predict':
+      return runSegmentTimeout(() => predictEditorSegmentDurations(svs.service, request.body ?? {}, {
+        signal: AbortSignal.timeout(SEGMENT_RENDER_TIMEOUT_MS),
+      }), '音素时长预测')
     case 'create':
       return learn(svs.service, request.body ?? {})
     case 'export.midi': {
@@ -132,6 +139,11 @@ async function dispatch(svs, request) {
       const body = await response.json()
       return { voicebanks: Array.isArray(body.voicebanks) ? body.voicebanks : [] }
     }
+    case 'lexicon':
+      return editorLexicon({
+        language: typeof request.language === 'string' ? request.language : '',
+        force: request.force === true,
+      })
     case 'usage': {
       const providerId = typeof request.providerId === 'string' && request.providerId !== '' ? request.providerId : undefined
       return probeConnectionUsage(svs.service, readConfig, providerId)
@@ -155,7 +167,7 @@ for (let index = 0; index < argv.length; index++) {
 }
 
 /** Ops that only read state: they skip quarantine retries at startup. */
-const READ_ONLY_OPS = new Set(['capabilities', 'songs', 'song', 'export.midi', 'config.get', 'voicebanks', 'usage', 'media.usage', 'canvases', 'canvas.get', 'segment.render'])
+const READ_ONLY_OPS = new Set(['capabilities', 'songs', 'song', 'export.midi', 'config.get', 'voicebanks', 'lexicon', 'usage', 'media.usage', 'canvases', 'canvas.get', 'segment.render', 'segment.predict'])
 
 let svs
 try {

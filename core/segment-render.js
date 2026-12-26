@@ -1,13 +1,17 @@
 /**
  * Server-side `EditorBackend.renderSegment` adapter.
  *
- * Maps an omni-score piano-roll segment back to DClilt's gap-free syllable wire
- * request for `provider.synthesize` (DCsynth minimal `/v1/{engine}/synth`):
- * - group carrier -> its confirmed syllable; later members of the same melisma
- *   group -> `'-'` with their own pitch and duration;
- * - rests (including synthetic gap rests) -> `SP` (or explicit `AP`);
- * - per-note language overrides via `config.noteLanguages` (never auto-G2P).
+ * Maps an omni-score piano-roll segment back to DClilt's gap-free wire request
+ * for `provider.synthesize`:
+ * - group carrier -> its confirmed syllable (or, when the payload carries real
+ *   phoneme tokens such as `zh/h`, a DCsynth RenderState `state` entry built
+ *   from those tokens, DS word groups and omni-score's phoneme durations);
+ * - later members of the same melisma group -> `'-'` with their own pitch and
+ *   duration; rests (including synthetic gap rests) -> `SP` (or explicit `AP`);
+ * - per-note language overrides via `config.noteLanguages`.
  *
+ * Phrase edge SP context (omni-score `headPadSeconds`/`tailPadSeconds`) is part
+ * of the `state` phoneme timeline and cropped out of the returned samples.
  * The returned waveform is strictly fitted to `[startSec, endSec)` in samples
  * so omni-score's player can schedule every segment at `segment.startSec`
  * without overlaps or drift. Fitted WAVs are cached on disk in
@@ -25,10 +29,20 @@ import { activeConnection } from './providers.js'
 import { createPhraseCache, phraseSignature } from './phrase-cache.js'
 import { decodeWav, encodeWav } from './wav.js'
 import { pitchName } from './midi.js'
+import { buildPhrasePhonemeLayout, cropEdgeSamples, trimEdgePhonemes } from '@yungui/omni-score'
 
 const MAX_SEGMENT_SECONDS = 60
 const MAX_SEGMENT_NOTES = 500
 const DEFAULT_SAMPLE_RATE = 44_100
+
+/**
+ * Real phoneme tokens carry a `lang/name` prefix (e.g. `zh/h`, `en/ae`);
+ * bare `SP`/`AP` are the only prefix-less tokens a RenderState may carry.
+ */
+function isStatePhonemeToken(token) {
+  if (token === 'SP' || token === 'AP') return true
+  return /^[A-Za-z][A-Za-z0-9_-]*\/[^/\s]+$/.test(token)
+}
 
 /** @type {Map<string, ReturnType<typeof createPhraseCache>>} */
 const cachesByDir = new Map()
@@ -94,15 +108,33 @@ function silenceWavResult(seconds) {
   return { wav: bytes, sampleRate, seconds: targetLength / sampleRate }
 }
 
+function normalizeStateToken(token) {
+  const trimmed = String(token ?? '').trim()
+  if (/^(sp|ap)$/i.test(trimmed)) return trimmed.toUpperCase()
+  const slash = trimmed.indexOf('/')
+  if (slash > 0) {
+    const prefix = trimmed.slice(0, slash).trim().toLowerCase()
+    const name = trimmed.slice(slash + 1).trim()
+    if (prefix !== '' && name !== '') return `${prefix}/${name}`
+  }
+  return trimmed
+}
+
 /**
  * Build the validated, gap-free synthesis request for one segment.
  * Exported for tests and diagnostics.
+ *
+ * Besides the syllable-level `notes` wire (kept for every provider), a payload
+ * whose phoneme tokens are real RenderState tokens (`zh/h`, `en/ae`, `SP`, `AP`)
+ * also yields `phonemeState` for DCsynth's `state` entry: DS word groups are
+ * rebuilt from the token stream and omni-score's `payload.effective` becomes
+ * `phonemeDurations` when its total matches the note timeline.
  *
  * @param {object} segment omni-score `Segment` (note startSec relative to segment, ticks absolute).
  * @param {object} payload omni-score `SegmentPayload`.
  * @param {object} [config] Host render config `{ bpm, ticksPerBeat, language, noteLanguages, meter, voice }`.
  */
-export function buildSegmentSynthRequest(segment, payload, config = {}) {
+function buildSegmentRenderPlan(segment, payload, config = {}) {
   if (segment === null || typeof segment !== 'object') throw invalid('segment is required')
   const startSec = Number(segment.startSec)
   const endSec = Number(segment.endSec)
@@ -146,6 +178,9 @@ export function buildSegmentSynthRequest(segment, payload, config = {}) {
   })
 
   const wireNotes = []
+  const syllableIssues = []
+  let stateEligible = true
+  let sawPhonemeToken = false
   let cursorTick = startTick
   for (let index = 0; index < notes.length; index++) {
     const note = notes[index]
@@ -164,13 +199,16 @@ export function buildSegmentSynthRequest(segment, payload, config = {}) {
 
     const start = (noteStart - startTick) / ppq
     const dur = (noteEnd - noteStart) / ppq
-    if (note.rest === true) {
+    const midiRounded = Math.round(midi)
+    const isRest = note.rest === true
+    if (isRest) {
+      const restToken = String(note.lyric ?? '').trim() === BREATH ? BREATH : REST
       wireNotes.push({
         midi,
-        pitch: pitchName(Math.round(midi)),
+        pitch: pitchName(midiRounded),
         start,
         dur,
-        syllable: String(note.lyric ?? '').trim() === BREATH ? BREATH : REST,
+        syllable: restToken,
         role: 'rest',
       })
       continue
@@ -185,7 +223,7 @@ export function buildSegmentSynthRequest(segment, payload, config = {}) {
     if (info.memberIndex > 0) {
       wireNotes.push({
         midi,
-        pitch: pitchName(Math.round(midi)),
+        pitch: pitchName(midiRounded),
         start,
         dur,
         syllable: '-',
@@ -195,16 +233,28 @@ export function buildSegmentSynthRequest(segment, payload, config = {}) {
       continue
     }
 
-    const syllable = String(note.lyric || note.pinyin || unit.lyric || unit.pinyin || '').trim()
-    if (syllable === '' || syllable === '-') {
-      throw invalid(`第 ${index + 1} 个音符缺少演唱音节（当前 "${syllable}"）；请在歌词或发音覆写中填写无声调拼音/音节，系统不会自动猜读音`)
+    // Explicit phoneme tokens (omni-score buildUnits: note.syllable.phonemes
+    // or the backend resolver's tokens) feed the DCsynth state entry.
+    const rawTokens = Array.isArray(unit.phonemes)
+      ? unit.phonemes.map((token) => normalizeStateToken(token))
+      : []
+    if (rawTokens.length > 0 && rawTokens.every((token) => token !== '' && isStatePhonemeToken(token))) {
+      if (rawTokens.some((token) => token.includes('/'))) sawPhonemeToken = true
+    } else {
+      stateEligible = false
     }
-    if (isZhLanguage(carrierLanguage) && HANZI.test(syllable)) {
-      throw invalid(`音符的音节是汉字「${syllable}」；zh 须写无声调拼音（例如 hang），休止写 SP、呼吸写 AP`)
-    }
+
+    const candidates = [note.pinyin, unit.pinyin, note.lyric, unit.lyric]
+      .map((value) => String(value ?? '').trim())
+      .filter((value) => value !== '')
+    const usable = candidates.find((value) => value !== '-'
+      && !/[\s\r\n]/.test(value)
+      && !(isZhLanguage(carrierLanguage) && HANZI.test(value)))
+    const syllable = usable ?? candidates[0] ?? ''
+    if (usable === undefined) syllableIssues.push({ index, syllable, carrierLanguage })
     wireNotes.push({
       midi,
-      pitch: pitchName(Math.round(midi)),
+      pitch: pitchName(midiRounded),
       start,
       dur,
       syllable,
@@ -213,14 +263,96 @@ export function buildSegmentSynthRequest(segment, payload, config = {}) {
     })
   }
 
-  if (wireNotes.length === 0) return { notes: [], lyrics: '', bpm, meter, ...(language === '' ? {} : { language }) }
+  let phonemeState = null
+  let headPadSeconds = 0
+  let tailPadSeconds = 0
+  const stateReady = stateEligible && sawPhonemeToken && notes.length > 0
+  if (stateReady) {
+    let layout
+    try {
+      layout = buildPhrasePhonemeLayout(notes, payload, {
+        language: language || undefined,
+        headPadSeconds: segment.headPadSeconds ?? payload.headPadSeconds,
+        tailPadSeconds: segment.tailPadSeconds ?? payload.tailPadSeconds,
+      })
+    } catch (error) {
+      throw invalid(error instanceof Error ? error.message : String(error))
+    }
+    headPadSeconds = layout.headPadSeconds
+    tailPadSeconds = layout.tailPadSeconds
+    phonemeState = {
+      version: 1,
+      phonemes: layout.phonemes,
+      notes: layout.notes,
+      groups: layout.groups,
+      phonemeDurations: layout.phonemeDurations,
+    }
+  } else if (syllableIssues.length > 0) {
+    const issue = syllableIssues[0]
+    if (issue.syllable === '' || issue.syllable === '-') {
+      throw invalid(`第 ${issue.index + 1} 个音符缺少演唱音节（当前 "${issue.syllable}"）；请在歌词或发音覆写中填写无声调拼音/音节，或填写显式音素序列`)
+    }
+    throw invalid(`第 ${issue.index + 1} 个音符缺少可唱音节：歌词「${issue.syllable}」是汉字；请在发音覆写中填写无声调拼音（例如 hang），填写显式音素（如 zh/h zh/ang），休止写 SP、呼吸写 AP`)
+  }
+
+  if (wireNotes.length === 0) {
+    return {
+      request: { notes: [], lyrics: '', bpm, meter, ...(language === '' ? {} : { language }) },
+      headPadSeconds: 0,
+      tailPadSeconds: 0,
+    }
+  }
   assertSequential(wireNotes, 'the editor segment')
   return {
-    notes: wireNotes,
-    lyrics: wireNotes.map((note) => note.syllable).join(' '),
-    bpm,
-    meter,
-    ...(language === '' ? {} : { language }),
+    request: {
+      notes: wireNotes,
+      lyrics: wireNotes.map((note) => note.syllable).join(' '),
+      bpm,
+      meter,
+      ...(language === '' ? {} : { language }),
+      ...(phonemeState === null ? {} : { phonemeState }),
+    },
+    headPadSeconds,
+    tailPadSeconds,
+  }
+}
+
+/** 供测试与调用方使用的合成请求；首尾 SP 边距只挂在 phonemeState 内。 */
+export function buildSegmentSynthRequest(segment, payload, config = {}) {
+  return buildSegmentRenderPlan(segment, payload, config).request
+}
+
+/**
+ * Resolve the registered synth provider and apply the shared voice selection
+ * (request voice → DCsynth connection singer → default voice).
+ *
+ * @param {object} service `SvsService` instance.
+ * @param {object} request `buildSegmentSynthRequest` output (mutated with `voice`).
+ * @param {object} config Host render config.
+ */
+function resolveEditorProvider(service, request, config) {
+  const globalConfig = readConfig()
+  const provider = service.resolveSynth(globalConfig.synthProvider)
+  const connection = activeConnection(globalConfig)
+  const voice = typeof config.voice === 'string' && config.voice.trim() !== ''
+    ? config.voice.trim()
+    : provider.id === 'dcsynth' && connection.singer
+      ? connection.singer
+      : globalConfig.defaultVoice !== ''
+        ? globalConfig.defaultVoice
+        : undefined
+  if (voice !== undefined) request.voice = voice
+  return { provider, globalConfig }
+}
+
+/** Run the provider's request validation, surfacing failures as `invalid`. */
+function validateEditorRequest(provider, request) {
+  if (typeof provider.validate !== 'function') return
+  try {
+    provider.validate(request)
+  } catch (error) {
+    if (error?.code !== undefined) throw error
+    throw invalid(error instanceof Error ? error.message : String(error))
   }
 }
 
@@ -233,33 +365,15 @@ export function buildSegmentSynthRequest(segment, payload, config = {}) {
  */
 export async function renderEditorSegment(service, input, options = {}) {
   const { segment, payload, config = {} } = input ?? {}
-  const request = buildSegmentSynthRequest(segment, payload, config)
+  const { request, headPadSeconds, tailPadSeconds } = buildSegmentRenderPlan(segment, payload, config)
   const expectedSeconds = Number(segment.endSec) - Number(segment.startSec)
 
   if (request.notes.length === 0) return silenceWavResult(expectedSeconds)
 
-  const globalConfig = readConfig()
-  const provider = service.resolveSynth(globalConfig.synthProvider)
-  const connection = activeConnection(globalConfig)
-  const voice = typeof config.voice === 'string' && config.voice.trim() !== ''
-    ? config.voice.trim()
-    : provider.id === 'dcsynth' && connection.singer
-      ? connection.singer
-      : globalConfig.defaultVoice !== ''
-        ? globalConfig.defaultVoice
-        : undefined
-  if (voice !== undefined) request.voice = voice
-
+  const { provider, globalConfig } = resolveEditorProvider(service, request, config)
   // Per-note carrier language overrides are part of the audio identity too;
   // `phraseSignature` already includes each note's `language` via request.notes.
-  if (typeof provider.validate === 'function') {
-    try {
-      provider.validate(request)
-    } catch (error) {
-      if (error?.code !== undefined) throw error
-      throw invalid(error instanceof Error ? error.message : String(error))
-    }
-  }
+  validateEditorRequest(provider, request)
 
   const providerKey = `${provider.id}|${typeof provider.cacheKey === 'function' ? provider.cacheKey(request) : ''}`
   const signature = phraseSignature(providerKey, {
@@ -269,6 +383,7 @@ export async function renderEditorSegment(service, input, options = {}) {
     meter: request.meter,
     voice: request.voice,
     language: request.language,
+    phonemeState: request.phonemeState ?? null,
   })
   const cache = options.cache ?? defaultSegmentCache()
   const signal = options.signal
@@ -281,7 +396,9 @@ export async function renderEditorSegment(service, input, options = {}) {
       throw svsError(ERROR_CODES.UPSTREAM, `合成服务返回了无法解码的 WAV：${error instanceof Error ? error.message : String(error)}`)
     }
     const targetLength = Math.max(1, Math.round(expectedSeconds * decoded.sampleRate))
-    const fitted = fitSamples(decoded.samples, targetLength)
+    // 先裁掉 phonemeState 补出的首尾 SP 上下文（首音节韵母在边距后起点），再精确对齐段长
+    const bodySamples = cropEdgeSamples(decoded.samples, decoded.sampleRate, headPadSeconds, tailPadSeconds)
+    const fitted = fitSamples(bodySamples, targetLength)
     const wav = encodeWav(fitted, decoded.sampleRate)
     return { wav, sampleRate: decoded.sampleRate, seconds: targetLength / decoded.sampleRate, ...(source ? { log: source } : {}) }
   }
@@ -309,4 +426,52 @@ export async function renderEditorSegment(service, input, options = {}) {
     // Cache I/O failure must never fail a successful render.
   }
   return rendered
+}
+
+/**
+ * Predict per-phoneme durations for one omni-score segment via the active
+ * provider's `predictDurations` (DCsynth `op: "duration"`).
+ *
+ * The request is the same gap-free RenderState the renderer builds, minus
+ * `phonemeDurations`: prediction starts from score facts only, so omni-score's
+ * three duration layers stay the single source of truth — the raw layer is
+ * derived from note seconds, the returned prediction feeds the edit layer
+ * (`syllable.automation`), and user boundary offsets are applied on top by
+ * omni-score's planner when rendering.
+ *
+ * @param {object} service `SvsService` instance (for provider resolution).
+ * @param {{ segment: object, payload: object, config?: object }} input
+ * @param {{ signal?: AbortSignal }} [options]
+ * @returns {Promise<{ durations: number[] }>} Seconds per `phonemeState.phonemes` token.
+ */
+export async function predictEditorSegmentDurations(service, input, options = {}) {
+  const { segment, payload, config = {} } = input ?? {}
+  const { request, headPadSeconds, tailPadSeconds } = buildSegmentRenderPlan(segment, payload, config)
+  const state = request.phonemeState
+  if (request.notes.length === 0 || !state || !Array.isArray(state.phonemes) || state.phonemes.length === 0) {
+    throw invalid('该段没有可预测的音素序列：需要声库词典就绪或显式音素')
+  }
+  delete state.phonemeDurations
+  const { provider } = resolveEditorProvider(service, request, config)
+  if (typeof provider.predictDurations !== 'function') {
+    throw svsError(ERROR_CODES.INVALID, `当前合成服务（${provider.id}）不支持音素时长预测`)
+  }
+  validateEditorRequest(provider, request)
+  const signal = options.signal
+  let durations
+  try {
+    durations = await provider.predictDurations(request, signal)
+  } catch (error) {
+    if (signal?.aborted) throw error
+    if (error?.code !== undefined) throw error
+    throw svsError(ERROR_CODES.UPSTREAM, error instanceof Error ? error.message : String(error))
+  }
+  if (signal?.aborted) throw signal.reason ?? new Error('aborted')
+  if (!Array.isArray(durations) || durations.length !== state.phonemes.length
+    || durations.some((value) => typeof value !== 'number' || !Number.isFinite(value) || value < 0)) {
+    throw svsError(ERROR_CODES.UPSTREAM, '合成服务返回的音素时长预测结果长度或数值非法')
+  }
+  // 去掉边距 SP 两个预测值，剩余与未垫 payload.syllables 的扁平音素一一对应
+  const bodyDurations = trimEdgePhonemes(durations, headPadSeconds > 0 ? 1 : 0, tailPadSeconds > 0 ? 1 : 0)
+  return { durations: bodyDurations ?? [] }
 }

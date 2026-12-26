@@ -529,8 +529,8 @@ async def check(folder, port):
         assert caps['importers'][0]['id'] == 'midi'
         ops_globals = web.web_rpc.__globals__
         assert {'score.save', 'canvas.save'} <= ops_globals['WRITE_OPS'], ops_globals['WRITE_OPS']
-        assert {'canvases', 'canvas.get', 'segment.render'} <= ops_globals['UNLOCKED_RPC_OPS'], ops_globals['UNLOCKED_RPC_OPS']
-        assert 'segment.render' in ops_globals['SYNTH_RPC_OPS'], ops_globals['SYNTH_RPC_OPS']
+        assert {'canvases', 'canvas.get', 'segment.render', 'segment.predict'} <= ops_globals['UNLOCKED_RPC_OPS'], ops_globals['UNLOCKED_RPC_OPS']
+        assert {'segment.render', 'segment.predict'} <= ops_globals['SYNTH_RPC_OPS'], ops_globals['SYNTH_RPC_OPS']
 
         songs = await rpc(web, 'songs')
         assert {entry['id'] for entry in songs['songs']} == {song, seeded['seeded'][0]}, songs
@@ -641,6 +641,9 @@ async def check(folder, port):
         proxy.json_payload = {'op': 'segment.render', 'body': {}}
         denied_synth = await web.web_rpc()
         assert denied_synth['ok'] is False and denied_synth['error']['code'] == 'unauthorized', denied_synth
+        proxy.json_payload = {'op': 'segment.predict', 'body': {}}
+        denied_predict = await web.web_rpc()
+        assert denied_predict['ok'] is False and denied_predict['error']['code'] == 'unauthorized', denied_predict
         proxy.json_payload = {'op': 'canvases'}
         assert (await web.web_rpc())['ok'] is True
         proxy.json_payload = {'op': 'media.usage'}

@@ -67,15 +67,15 @@ WRITE_OPS = frozenset({'edit', 'score.save', 'canvas.save', 'delete', 'create', 
 # Ops that spend external synthesis quota without mutating the library: they
 # still require a logged-in dashboard user (or allow_writes), but skip self.lock
 # so omni-score's multi-lane prewarm queue is not serialized by Python.
-SYNTH_RPC_OPS = frozenset({'segment.render'})
+SYNTH_RPC_OPS = frozenset({'segment.render', 'segment.predict'})
 
 # Web RPC ops that only read the library or ask external services. They skip the
 # lock so a slow quota probe or segment render cannot hold up library edits.
 # `canvases` / `canvas.get` are public read-only like `songs` / `song`; writes
-# (`canvas.save`, `score.save`) and `segment.render` still require login.
+# (`canvas.save`, `score.save`) and `segment.render` / `segment.predict` still require login.
 UNLOCKED_RPC_OPS = frozenset({
-    'capabilities', 'songs', 'song', 'export.midi', 'config.get', 'voicebanks', 'usage', 'media.usage',
-    'canvases', 'canvas.get', 'segment.render',
+    'capabilities', 'songs', 'song', 'export.midi', 'config.get', 'voicebanks', 'lexicon', 'usage', 'media.usage',
+    'canvases', 'canvas.get', 'segment.render', 'segment.predict',
 })
 
 # `svs` commands that never write the library. They skip the lock so a model's
@@ -448,7 +448,7 @@ class SingingPlugin(Star):
             raise BridgeError('找不到 Node.js，请检查插件配置 node_path。', 'node-missing') from exc
         self.active.add(proc)
         try:
-            # `segment.render` is bounded to 100s inside bin/svs-api.mjs, so this
+            # `segment.render` / `segment.predict` are bounded to 100s inside bin/svs-api.mjs, so this
             # 120s wait stays a safety net instead of racing the provider timeout.
             out, err = await asyncio.wait_for(proc.communicate(payload), 120)
         except asyncio.TimeoutError as exc:
@@ -505,6 +505,8 @@ class SingingPlugin(Star):
             return await self._api('score.save', id=payload.get('id'), patch=payload.get('patch') or {})
         if op == 'segment.render':
             return await self._api('segment.render', body=payload.get('body') or {})
+        if op == 'segment.predict':
+            return await self._api('segment.predict', body=payload.get('body') or {})
         if op == 'create':
             return await self._api('create', body=payload.get('body') or {})
         if op == 'config.get':
@@ -516,6 +518,11 @@ class SingingPlugin(Star):
             if isinstance(provider_id, str) and provider_id != '':
                 return await self._api('voicebanks', providerId=provider_id)
             return await self._api('voicebanks')
+        if op == 'lexicon':
+            language = payload.get('language')
+            if isinstance(language, str) and language != '':
+                return await self._api('lexicon', language=language)
+            return await self._api('lexicon')
         if op == 'usage':
             provider_id = payload.get('providerId')
             if isinstance(provider_id, str) and provider_id != '':

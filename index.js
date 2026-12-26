@@ -34,7 +34,8 @@ import { listCanvases } from './core/canvas.js'
 import {
   SONG_EDITOR_CAPS, editorSongView, loadCanvasDocument, saveCanvasDocument, saveSongScore,
 } from './core/score-workspace.js'
-import { renderEditorSegment } from './core/segment-render.js'
+import { predictEditorSegmentDurations, renderEditorSegment } from './core/segment-render.js'
+import { editorLexicon } from './core/lexicon.js'
 
 /** Stable Loader identity. */
 export const name = 'dsh-dclilt'
@@ -288,6 +289,12 @@ async function route(service, req, res) {
     return
   }
 
+  if (path === '/api/lexicon' && req.method === 'GET') {
+    const language = url.searchParams.get('lang') ?? url.searchParams.get('language') ?? 'zh'
+    sendJson(res, 200, await editorLexicon({ language }))
+    return
+  }
+
   if (path === '/api/usage' && req.method === 'GET') {
     const providerId = url.searchParams.get('providerId') ?? undefined
     sendJson(res, 200, await probeConnectionUsage(service, readConfig, providerId))
@@ -347,6 +354,21 @@ async function route(service, req, res) {
         'cache-control': 'no-store',
       })
       res.end(bytes)
+    } finally {
+      res.off?.('close', onResponseClose)
+    }
+    return
+  }
+
+  if (path === '/api/editor/predict' && req.method === 'POST') {
+    const body = await readJson(req)
+    const controller = new AbortController()
+    const onResponseClose = () => {
+      if (!res.writableEnded) controller.abort(new Error('client disconnected'))
+    }
+    res.on?.('close', onResponseClose)
+    try {
+      sendJson(res, 200, await predictEditorSegmentDurations(service, body, { signal: controller.signal }))
     } finally {
       res.off?.('close', onResponseClose)
     }
