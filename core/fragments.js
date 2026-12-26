@@ -219,7 +219,7 @@ export function updateFragmentSyllables(id, session, updates) {
 
 /**
  * Canvas-format source lines (no line-number gutters) for a fragment, so the
- * text can be fed straight into `canvas_edit` as `old_string`/`new_string`.
+ * text can be fed straight into `svs_canvas_edit` as `oldString`/`newString`.
  * @param {object} frag
  * @returns {string}
  */

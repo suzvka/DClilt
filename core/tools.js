@@ -5,8 +5,8 @@
  * audio, guide, usage), the render tool `svs_sing` (sings a library song or the
  * session canvas), the section melody generator `svs_melody` (writes its output
  * onto the session canvas, not the library), `svs_canvas` (canvas draft
- * lifecycle: load/undo/clear/save), and the editor pair `canvas_read` /
- * `canvas_edit` (read the source sheet; edit it by exact string replacement).
+ * lifecycle: load/undo/clear/save), and the editor pair `svs_canvas_read` /
+ * `svs_canvas_edit` (read the source sheet; edit it by exact string replacement).
  * Each entry is plain data plus `execute(args, context)` and `render(value)`.
  * `context.session` is the host-level session id used to isolate canvases
  * between conversations.
@@ -80,9 +80,9 @@ function cliTool({ service, jobs, mediaUrl }) {
   return {
     name: 'svs',
     description: `歌曲库只读查询与管理命令行。command = 单行命令（无 "svs" 前缀）；完整语法：svs help。id/歌名处可写精确或不歧义的前缀。
-【唱曲库里的歌（不改词不改音）】直接 svs_sing({ songId })，无需先看谱；首次若提示某行缺演唱音节，按报错为该行传一次 lines 后即会沉淀，之后同曲零参数可直接点唱。
+【唱曲库里的歌（不改词不改音）】直接 svs_sing({ songId })，无需先看谱；首次若提示某行缺演唱音节，按报错为该行传一次 syllableLines 后即会沉淀，之后同曲零参数可直接点唱。
 【获取音频】合成完成唤醒后或用户索要音频时，用 "audio <jobId>"（可选 --mode voice 发语音或 --mode file 发文件）找回或发送已合成音频。
-【创作与一切修改】请走画布环境：写新旋律用 svs_melody（直接写画布、不入库），查看画布源文本用 canvas_read，改音高/时值/休止/词/移调用 canvas_edit，修改已有曲目先用 svs_canvas 的 load 把曲目载入画布再改，最后 svs_canvas save 入库。本工具的 edit / compose / lyrics update 已收敛到画布，调用会被拒绝并指引画布用法。
+【创作与一切修改】请走画布环境：写新旋律用 svs_melody（直接写画布、不入库），查看画布源文本用 svs_canvas_read，改音高/时值/休止/词/移调用 svs_canvas_edit，修改已有曲目先用 svs_canvas 的 load 把曲目载入画布再改，最后 svs_canvas save 入库。本工具的 edit / compose / lyrics update 已收敛到画布，调用会被拒绝并指引画布用法。
 【曲库管理】song list、song brief <id>（需要逐行音符/静音细节时排查用）、song rename <id> <新名>、song intro <id> "<简介>"（省略=清空）、song delete <id> --yes、annotations 标注管理、import analyze/learn 学新歌入库；查合成配额用 "usage"，查当前版本号用 "version"；其它语法用 "help" 查全文。
 【技能库】guide list 列出内置与用户技能；guide <name> 读正文（如 guide compose 读段落创作与画布指南）。
 【输出】默认文本足够；--json 仅在需要精确解析结构时用。`,
@@ -102,7 +102,7 @@ function cliTool({ service, jobs, mediaUrl }) {
       const blocked = positional[0] === 'edit' || positional[0] === 'compose'
         || (positional[0] === 'lyrics' && positional[1] === 'update')
       if (blocked) {
-        throw new Error('修改统一在画布上进行（本次命令未执行）：创作新乐段直接用 svs_melody 写进画布；修改已有曲目先用 svs_canvas({ action: "load", songId: "<曲目id或歌名>" }) 载入画布，再用 canvas_read 查看源文本、用 canvas_edit 的 old_string/new_string（或 transpose/shift）修改；满意后用 svs_canvas({ action: "save" }) 另存入库。')
+        throw new Error('修改统一在画布上进行（本次命令未执行）：创作新乐段直接用 svs_melody 写进画布；修改已有曲目先用 svs_canvas({ action: "load", songId: "<曲目id或歌名>" }) 载入画布，再用 svs_canvas_read 查看源文本、用 svs_canvas_edit 的 oldString/newString（或 transpose/shift）修改；满意后用 svs_canvas({ action: "save" }) 另存入库。')
       }
       return runCli(command, undefined, { service, jobs, mediaUrl })
     },
@@ -127,10 +127,10 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
         syllables: { type: 'string', description: '仅 notes 模式用：空格分隔的演唱音节，严格每个非 R 音符一个 token（含拖音 "-"，SP 静音，AP 气口）；zh 写无声调拼音，en 写英文音节。' },
         bpm: { type: 'number', description: '仅 notes 模式用：速度 30–300，默认 90。' },
         meter: { type: 'array', items: { type: 'integer' }, description: '仅 notes 模式用：拍号两项整数，如 [4,4]，默认 [4,4]。' },
-        range: { type: 'string', description: '"all"|"p4"|"p4..p7"，1-based；省略=唱全部（曲库/画布/片段），只给部分行的 lines 不会缩窄范围。' },
-        lines: {
+        range: { type: 'string', description: '"all"|"p4"|"p4..p7"，1-based；省略=唱全部（曲库/画布/片段），只给部分行的 syllableLines 不会缩窄范围。' },
+        syllableLines: {
           type: 'array',
-          description: '仅曲库/画布/片段模式用：本次显式指定（或更新）音节的行，[{ line, syllables, language? }]。可只给缺少已确认音节的行或想改读音的行，其余行自动复用已保存音节/非汉字原词；只改某行读音也可用 canvas_edit 的 syllables。',
+          description: '仅曲库/画布/片段模式用：本次显式指定（或更新）音节的行，[{ line, syllables, language? }]。可只给缺少已确认音节的行或想改读音的行，其余行自动复用已保存音节/非汉字原词；只改某行读音也可用 svs_canvas_edit 的 syllableLines。',
           items: {
             type: 'object', additionalProperties: false, required: ['line', 'syllables'],
             properties: {
@@ -206,13 +206,13 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
       const variantId = optionalText(args.variantId)
       if (variantId !== undefined && !hasSongId) throw new Error('variantId 只能在 songId 模式使用。')
       if (hasNotes) {
-        if (args.lines !== undefined) throw new Error('notes 直接开唱模式不接受 lines（画布行音节数组）；请用 syllables 字符串（严格每个非 R 音符一个 token，含 "-" 拖音）。')
+        if (args.syllableLines !== undefined) throw new Error('notes 直接开唱模式不接受 syllableLines（画布行音节数组）；请用 syllables 字符串（严格每个非 R 音符一个 token，含 "-" 拖音）。')
         if (typeof args.syllables !== 'string' || args.syllables.trim() === '') {
           throw new Error('notes 直接开唱模式需要 syllables：空格分隔，严格每个非 R 音符一个 token（含 "-" 拖音，SP 静音，AP 气口）。')
         }
         if (args.range !== undefined && optionalText(args.range) !== undefined) throw new Error('range 不能与 notes 模式同用；请直接删减 notes 或分次提交。')
       } else {
-        if (args.syllables !== undefined) throw new Error('syllables 字符串仅用于 notes 直接开唱模式；唱曲库/画布/片段请用 lines: [{ line, syllables }]。')
+        if (args.syllables !== undefined) throw new Error('syllables 字符串仅用于 notes 直接开唱模式；唱曲库/画布/片段请用 syllableLines: [{ line, syllables }]。')
         if (args.bpm !== undefined) throw new Error('bpm 仅用于 notes 直接开唱模式。')
         if (args.meter !== undefined) throw new Error('meter 仅用于 notes 直接开唱模式。')
       }
@@ -284,7 +284,7 @@ function singTool({ service, jobs, mediaUrl, phrases }) {
           notes,
           lines,
           range: effectiveRange,
-          givenLines: args.lines,
+          givenLines: args.syllableLines,
           requestLanguage: language,
           lookupLine,
         })
@@ -442,22 +442,22 @@ function resolveRangeSyllables({ notes, lines, range, givenLines, requestLanguag
   const given = new Map()
   if (givenLines !== undefined) {
     if (!Array.isArray(givenLines)) {
-      throw new Error('lines 必须是数组，每项 { line, syllables, language? }。')
+      throw new Error('syllableLines 必须是数组，每项 { line, syllables, language? }。')
     }
     for (const entry of givenLines) {
       if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
-        throw new Error('lines 每项必须是 { line, syllables, language? } 对象。')
+        throw new Error('syllableLines 每项必须是 { line, syllables, language? } 对象。')
       }
       const number = Number(entry.line)
       if (!Number.isInteger(number)) {
-        throw new Error(`lines 每项的 line 必须是整数行号（收到 ${JSON.stringify(entry.line)}）。`)
+        throw new Error(`syllableLines 每项的 line 必须是整数行号（收到 ${JSON.stringify(entry.line)}）。`)
       }
-      if (given.has(number)) throw new Error(`lines 里第 ${number} 行重复了，每行最多给一项。`)
+      if (given.has(number)) throw new Error(`syllableLines 里第 ${number} 行重复了，每行最多给一项。`)
       if (number < sel.from || number > sel.to) {
-        throw new Error(`lines 第 ${number} 行不在本次演唱范围（${where}，第 ${sel.from}–${sel.to} 行）内。`)
+        throw new Error(`syllableLines 第 ${number} 行不在本次演唱范围（${where}，第 ${sel.from}–${sel.to} 行）内。`)
       }
       if (entry.language !== undefined && entry.language !== null && typeof entry.language !== 'string') {
-        throw new Error(`lines 第 ${number} 行的 language 必须是语言短码字符串（如 "zh"、"en"）。`)
+        throw new Error(`syllableLines 第 ${number} 行的 language 必须是语言短码字符串（如 "zh"、"en"）。`)
       }
       given.set(number, entry)
     }
@@ -475,11 +475,11 @@ function resolveRangeSyllables({ notes, lines, range, givenLines, requestLanguag
     const templates = lineNotes.map((note) => note.syllable ?? '')
     const entry = given.get(lineNo)
     if (entry !== undefined && entry.syllables !== undefined && entry.syllables !== null && typeof entry.syllables !== 'string') {
-      throw new Error(`lines 第 ${lineNo} 行的 syllables 必须是空格分隔的字符串。`)
+      throw new Error(`syllableLines 第 ${lineNo} 行的 syllables 必须是空格分隔的字符串。`)
     }
     const lineOverride = entry === undefined || entry.language === undefined || entry.language === null
       ? ''
-      : parseLanguageCode(entry.language, { where: `lines 第 ${lineNo} 行 language`, optional: true })
+      : parseLanguageCode(entry.language, { where: `syllableLines 第 ${lineNo} 行 language`, optional: true })
     const lineLanguage = effectiveLineLanguage(lineNotes, lineOverride, requestLanguage)
     const raw = entry === undefined || entry.syllables === undefined || entry.syllables === null
       ? ''
@@ -549,7 +549,7 @@ function resolveRangeSyllables({ notes, lines, range, givenLines, requestLanguag
     const scope = range === undefined || range === '' ? '' : `（范围 ${range}）`
     const rows = missing.map((item) => `第 ${item.lineNo} 行（${item.count} 音 / ${item.slots} 发声位）`).join('、')
     const example = missing.slice(0, 3).map((item) => `{ line: ${item.lineNo}, syllables: "…" }`).join('、')
-    throw new Error(`缺少已确认的演唱音节${scope}：${rows}。请为这些行传一次 lines: [{ line, syllables }]（例如 ${example}），按该行有效语言显式书写每个音符的演唱音节（zh 写无声调拼音，汉字被拒；en 写英文音节）；可只写发声位（系统按「词」原位补 "-"），也可写满每音一个含 "-"；SP=休止，AP=气口。系统绝不自动 G2P 猜读音；校验通过并唱成功后会保存，后续同曲可直接点唱。`)
+    throw new Error(`缺少已确认的演唱音节${scope}：${rows}。请为这些行传一次 syllableLines: [{ line, syllables }]（例如 ${example}），按该行有效语言显式书写每个音符的演唱音节（zh 写无声调拼音，汉字被拒；en 写英文音节）；可只写发声位（系统按「词」原位补 "-"），也可写满每音一个含 "-"；SP=休止，AP=气口。系统绝不自动 G2P 猜读音；校验通过并唱成功后会保存，后续同曲可直接点唱。`)
   }
   return { range: sel, syllables: flatSyllables, languages: flatLanguages, explicitUpdates, explicitNoteUpdates }
 }
@@ -651,11 +651,11 @@ function melodyTool({ service }) {
 - lines：中文歌词数组，一行一句（1–64 行）；中文按字对齐发声位。只收汉字，标点/空白由服务端清洗；字母、数字等会被拒（E_OOV_CHAR）——改写同音汉字，或改用 syllableCounts + syllables。
 - syllableCounts：无歌词/只想定节奏时，每行音节槽数数组（1–64 项，每项 1–127），系统用占位字「啦」重复生成对应长度的行驱动 API（返回 lyricProxy: true）。
 - lines 与 syllableCounts 二选一（不可同时传，也不可都省略）。
-- syllables：string[]，与 lines/syllableCounts 等长，每行用空格给出该行各发声位的实际演唱音节（数量=该行发声位数：lines 即汉字数，syllableCounts 即槽数），如 ["jian shi wu gai chao zhe tian bian fei"]、["beau ti ful"]；zh 写无声调拼音（不要汉字，多音字按语义定音）。写中文歌词时建议顺手一并给出，落画后直接零参试唱；不给则首唱前还要按提示补一次 lines 拼音。英文/非中文唱词用 syllableCounts + syllables，或中文代理行 + syllables 覆盖成英文音节。
+- syllables：string[]，与 lines/syllableCounts 等长，每行用空格给出该行各发声位的实际演唱音节（数量=该行发声位数：lines 即汉字数，syllableCounts 即槽数），如 ["jian shi wu gai chao zhe tian bian fei"]、["beau ti ful"]；zh 写无声调拼音（不要汉字，多音字按语义定音）。写中文歌词时建议顺手一并给出，落画后直接零参试唱；不给则首唱前还要按提示补一次 syllableLines 拼音。英文/非中文唱词用 syllableCounts + syllables，或中文代理行 + syllables 覆盖成英文音节。
 - language：可选演唱语言短码（如 zh、en，默认 zh）；落盘到画布/片段后试唱即按该语言发送；用英文 syllables 时传 "en"（lines 仍用汉字或 syllableCounts）。
 【target 两种落点】
-- canvas（默认）：直接作用于当前会话画布（省略 range=追加新段；传 range 如 "p1..p4"=替换已存在的这些行，range 不能越界用来追加），返回回执 + 本次写入行的源文本 view（已含小节分界、行拍区间、逐音起始拍与全画布标签音域，无需紧接再调 canvas_read）。每次调用均独立生成（不参考画布已有旋律），追加或替换只改动对应行，画布其它行不动。注意：intent.vocalRange/tempo 只是给服务的倾向/速度标记，实际音域以回执「音域分布」为准（整段偏离请求音区时 warning 会提示）；不传 syllables 时首次试唱需按提示补 lines 拼音。
-- fragment：不落画布，存为当前会话片段并返回 fragmentId + 全部原始信息（pitchRange 实际音域、逐音 notes、breaks、tags、source 源文本、完整元数据）。用法：svs_sing({ fragmentId }) 试唱（中文未传 syllables 时首唱需按报错补一次 lines 拼音）；或 svs_canvas({ action: "apply", fragmentId, range? }) 原文写入画布；或自行改写 source/notes 后配合 canvas_edit 或 svs_sing({ notes, syllables }) 使用。
+- canvas（默认）：直接作用于当前会话画布（省略 range=追加新段；传 range 如 "p1..p4"=替换已存在的这些行，range 不能越界用来追加），返回回执 + 本次写入行的源文本 view（已含小节分界、行拍区间、逐音起始拍与全画布标签音域，无需紧接再调 svs_canvas_read）。每次调用均独立生成（不参考画布已有旋律），追加或替换只改动对应行，画布其它行不动。注意：intent.vocalRange/tempo 只是给服务的倾向/速度标记，实际音域以回执「音域分布」为准（整段偏离请求音区时 warning 会提示）；不传 syllables 时首次试唱需按提示补 syllableLines 拼音。
+- fragment：不落画布，存为当前会话片段并返回 fragmentId + 全部原始信息（pitchRange 实际音域、逐音 notes、breaks、tags、source 源文本、完整元数据）。用法：svs_sing({ fragmentId }) 试唱（中文未传 syllables 时首唱需按报错补一次 syllableLines 拼音）；或 svs_canvas({ action: "apply", fragmentId, range? }) 原文写入画布；或自行改写 source/notes 后配合 svs_canvas_edit 或 svs_sing({ notes, syllables }) 使用。
 【intent 只能含以下 6 个可选字段，多传 422】
 - section：${MELODY_SECTIONS.join(' / ')} 旋律倾向：缺省 verse。需配合音域/情绪才能拉开对比。
 - mood：${MELODY_MOODS.join(' / ')}（缺省 neutral）。
@@ -740,7 +740,7 @@ function melodyTool({ service }) {
         },
         breaks: { type: 'array', items: { type: 'integer' }, description: '仅 fragment：每行起始音符下标（第一个新行起）。' },
         tags: { type: 'array', items: { type: 'string' }, description: '仅 fragment：每行段标签。' },
-        source: { type: 'string', description: '仅 fragment：无行号画布源文本（可直接粘作 canvas_edit 的 old_string）。' },
+        source: { type: 'string', description: '仅 fragment：无行号画布源文本（可直接粘作 svs_canvas_edit 的 oldString）。' },
         warning: { type: 'string', description: '非致命提示（如服务端清洗标点、生僻字近似提示），有才返回。' },
         hint: { type: 'string', description: '下一步提示。' },
       },
@@ -836,8 +836,8 @@ function melodyTool({ service }) {
           return pinyinCacheTokens(slice) === null && lexicalTokens(slice, melodyLanguage) === null
         })
         const singTip = missingPinyin
-          ? `首次试唱 svs_sing({ canvas: true, range: "${writtenRange}", lines: [...] })：中文行尚未缓存全部拼音，先按工具提示为这些行补一次拼音 lines（或下次 svs_melody 直接传 syllables 免补）。`
-          : `试唱 svs_sing({ canvas: true, range: "${writtenRange}" })（音节已就绪，无需 lines）。`
+          ? `首次试唱 svs_sing({ canvas: true, range: "${writtenRange}", syllableLines: [...] })：中文行尚未缓存全部拼音，先按工具提示为这些行补一次拼音 syllableLines（或下次 svs_melody 直接传 syllables 免补）。`
+          : `试唱 svs_sing({ canvas: true, range: "${writtenRange}" })（音节已就绪，无需 syllableLines）。`
         const proxyTip = part.lyricProxy
           ? (missingPinyin ? ' 画布歌词为占位字「啦」，请先改词或补 syllables 后再正式演唱。' : ' 画布歌词仍是占位字「啦」（演唱用你给的 syllables；展示或入库前如需可读歌词请再改词）。')
           : ''
@@ -857,7 +857,7 @@ function melodyTool({ service }) {
           durationSec,
           lyricProxy: part.lyricProxy,
           ...(warning === undefined ? {} : { warning }),
-          hint: `已写入画布第 ${writtenFrom}-${writtenTo} 行（未入库），片段 ${frag.id}，seed ${part.info.seed}（同参数传 seed 可复现）。上文 view 已是写入行源文本与拍位/小节分界/音域，无需紧接 canvas_read；重音对齐核验看「小节分界」与「音起始拍」，改音/词用 canvas_edit。${singTip}${proxyTip}`,
+          hint: `已写入画布第 ${writtenFrom}-${writtenTo} 行（未入库），片段 ${frag.id}，seed ${part.info.seed}（同参数传 seed 可复现）。上文 view 已是写入行源文本与拍位/小节分界/音域，无需紧接 svs_canvas_read；重音对齐核验看「小节分界」与「音起始拍」，改音/词用 svs_canvas_edit。${singTip}${proxyTip}`,
         }
       }
 
@@ -900,7 +900,7 @@ function melodyTool({ service }) {
         tags: [...frag.tags],
         source: fragmentSourceText(frag),
         ...(warning === undefined ? {} : { warning }),
-        hint: `旋律片段 ${frag.id} 已存好（24 小时内有效，属当前会话）。用法：① 试唱 svs_sing({ fragmentId: "${frag.id}" })（缺音节时传一次 lines，或生成时给 syllables）；② 原文写入画布 svs_canvas({ action: "apply", fragmentId: "${frag.id}" })（可带 range 替换指定行）；③ 自行改写：改 source 后配合 canvas_edit，或改 notes 后自行组合 notes 字符串传给 svs_sing({ notes, syllables })。`,
+        hint: `旋律片段 ${frag.id} 已存好（24 小时内有效，属当前会话）。用法：① 试唱 svs_sing({ fragmentId: "${frag.id}" })（缺音节时传一次 syllableLines，或生成时给 syllables）；② 原文写入画布 svs_canvas({ action: "apply", fragmentId: "${frag.id}" })（可带 range 替换指定行）；③ 自行改写：改 source 后配合 svs_canvas_edit，或改 notes 后自行组合 notes 字符串传给 svs_sing({ notes, syllables })。`,
       }
     },
     render(value) {
@@ -993,7 +993,7 @@ function canvasTool({ service }) {
         return {
           action, title: state.title, lines: view.totalLines, notes: view.totalNotes, durationSec: view.durationSec,
           view: view.text, range: writtenRange,
-          hint: `已把片段 ${frag.id}（《${frag.title}》）写入画布第 ${writtenFrom}-${writtenTo} 行（未入库）；试唱 svs_sing({ canvas: true, range: "${writtenRange}" })，改音/词/读音用 canvas_edit，入库用 save；误写可 undo。`,
+          hint: `已把片段 ${frag.id}（《${frag.title}》）写入画布第 ${writtenFrom}-${writtenTo} 行（未入库）；试唱 svs_sing({ canvas: true, range: "${writtenRange}" })，改音/词/读音用 svs_canvas_edit，入库用 save；误写可 undo。`,
         }
       }
 
@@ -1064,7 +1064,7 @@ function canvasTool({ service }) {
         }
       }
 
-      throw new Error(`svs_canvas 未知 action ${JSON.stringify(action)}；支持 load / apply / undo / clear / save。查看画布用 canvas_read，修改画布用 canvas_edit。`)
+      throw new Error(`svs_canvas 未知 action ${JSON.stringify(action)}；支持 load / apply / undo / clear / save。查看画布用 svs_canvas_read，修改画布用 svs_canvas_edit。`)
     },
     render(value) {
       return value.hint === undefined ? value.view : `${value.view}\n${value.hint}`
@@ -1072,11 +1072,11 @@ function canvasTool({ service }) {
   }
 }
 
-/* ------------------------------------------------------------- canvas_read */
+/* -------------------------------------------------------- svs_canvas_read */
 
 function canvasReadTool() {
   return {
-    name: 'canvas_read',
+    name: 'svs_canvas_read',
     description: `调用此工具前请确保你已加载过作曲 skill。查看当前会话画布草稿。`,
     parameters: {
       type: 'object', additionalProperties: false,
@@ -1116,7 +1116,7 @@ function canvasReadTool() {
         title: state.title, lines: view.totalLines, notes: view.totalNotes, durationSec: view.durationSec,
         view: stale === '' ? view.text : `${view.text}\n${stale}`,
         ...(rangeArg === undefined ? {} : { range: rangeArg }),
-        hint: '改音/时值/词用 canvas_edit 的 old_string/new_string（可粘上面对应片段）；词 token 对应「音」去掉 R 后的每个音符。',
+        hint: '改音/时值/词用 svs_canvas_edit 的 oldString/newString（可粘上面对应片段）；词 token 对应「音」去掉 R 后的每个音符。',
       }
     },
     render(value) {
@@ -1125,35 +1125,35 @@ function canvasReadTool() {
   }
 }
 
-/* ------------------------------------------------------------- canvas_edit */
+/* -------------------------------------------------------- svs_canvas_edit */
 
 function canvasEditTool() {
   const editItem = {
-    type: 'object', additionalProperties: false, required: ['old_string', 'new_string'],
+    type: 'object', additionalProperties: false, required: ['oldString', 'newString'],
     properties: {
-      old_string: { type: 'string', description: '要替换的画布源文本片段（须精确匹配；可带 "3→ " 行号前缀，会自动剥掉）。' },
-      new_string: { type: 'string', description: '替换后的文本；保持整行格式 "@起拍 [标签] | 音: ... | 词: ..."。' },
-      replace_all: { type: 'boolean', description: 'true = 替换所有匹配（默认要求唯一匹配）。' },
+      oldString: { type: 'string', description: '要替换的画布源文本片段（须精确匹配；可带 "3→ " 行号前缀，会自动剥掉）。' },
+      newString: { type: 'string', description: '替换后的文本；保持整行格式 "@起拍 [标签] | 音: ... | 词: ..."。' },
+      replaceAll: { type: 'boolean', description: 'true = 替换所有匹配（默认要求唯一匹配）。' },
     },
   }
   return {
-    name: 'canvas_edit',
+    name: 'svs_canvas_edit',
     description: `编辑当前会话画布草稿，四种改法（改完回显变更行的源文本，最多 64 行，并附小节分界、行拍区间、音起始拍与音域）：
-1) 字符串替换（首选）：传 old_string + new_string，或用 edits: [{old_string, new_string, replace_all?}] 一次批量多处。old_string 默认须在源文本中唯一：重复的旋律片段请多带相邻音符/词上下文；要一次改所有相同片段传 replace_all: true。改一行内的音高/时值/R 不影响其它行的 @起拍；可跨行替换整行来增删/移动乐句（删行让 new_string 为空）；改完各行间不得重叠（第 i 行末音结束拍 ≤ 第 i+1 行 @起拍），否则报错且整批不写入。改词时「词」token 数须等于该行非 R 音符数；同一行内未改的词（含删除/插入拖音 "-" 后位置移动的未改字）自动保留拼音缓存，新增词需试唱时补 lines 拼音或用 syllables 写入。
-2) 区间数值变换（不传 old_string/edits 时）：range（如 "5..8"、"p5..p8"，省略=全曲）+ transpose（±24 半音整数）和/或 shift（±64 拍）——只动 range 内行，不顺移其它行、不重新切句。
-3) 只改某行读音（syllables）：syllables: [{line, syllables, language?}]，按行给已确认的演唱音节（zh 无声调拼音、en 英文音节），不看谱也能改发音；不改原词、不改音符位置；与字符串/数值改法互斥，可与 bpm/title 同用。
+1) 字符串替换（首选）：传 oldString + newString，或用 edits: [{oldString, newString, replaceAll?}] 一次批量多处。oldString 默认须在源文本中唯一：重复的旋律片段请多带相邻音符/词上下文；要一次改所有相同片段传 replaceAll: true。改一行内的音高/时值/R 不影响其它行的 @起拍；可跨行替换整行来增删/移动乐句（删行让 newString 为空）；改完各行间不得重叠（第 i 行末音结束拍 ≤ 第 i+1 行 @起拍），否则报错且整批不写入。改词时「词」token 数须等于该行非 R 音符数；同一行内未改的词（含删除/插入拖音 "-" 后位置移动的未改字）自动保留拼音缓存，新增词需试唱时补 syllableLines 拼音或用 syllableLines 写入。
+2) 区间数值变换（不传 oldString/edits 时）：range（如 "5..8"、"p5..p8"，省略=全曲）+ transpose（±24 半音整数）和/或 shift（±64 拍）——只动 range 内行，不顺移其它行、不重新切句。
+3) 只改某行读音（syllableLines）：syllableLines: [{line, syllables, language?}]，按行给已确认的演唱音节（zh 无声调拼音、en 英文音节），不看谱也能改发音；不改原词、不改音符位置；与字符串/数值改法互斥，可与 bpm/title 同用。
 4) 可选 bpm（30–300）、title 改元数据。
 任意失败整批不写入、不产生 undo 快照；每次成功调用可被 svs_canvas({ action: "undo" }) 整体撤销。`,
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
-        old_string: { type: 'string', description: '字符串替换：要被替换的精确片段（与 new_string 成对出现）。' },
-        new_string: { type: 'string', description: '字符串替换：替换后的内容。' },
-        replace_all: { type: 'boolean', description: '与 old_string/new_string 搭配：true 替换全部匹配。' },
-        edits: { type: 'array', items: editItem, description: '批量替换数组，按顺序应用；不能与顶层 old_string 同用。' },
-        syllables: {
+        oldString: { type: 'string', description: '字符串替换：要被替换的精确片段（与 newString 成对出现）。' },
+        newString: { type: 'string', description: '字符串替换：替换后的内容。' },
+        replaceAll: { type: 'boolean', description: '与 oldString/newString 搭配：true 替换全部匹配。' },
+        edits: { type: 'array', items: editItem, description: '批量替换数组，按顺序应用；不能与顶层 oldString 同用。' },
+        syllableLines: {
           type: 'array',
-          description: '只改某行已确认的演唱音节（不看谱）：[{ line, syllables, language? }]；与 old_string/new_string/edits/transpose/shift 互斥，可与 bpm/title 同用。',
+          description: '只改某行已确认的演唱音节（不看谱）：[{ line, syllables, language? }]；与 oldString/newString/edits/transpose/shift 互斥，可与 bpm/title 同用。',
           items: {
             type: 'object', additionalProperties: false, required: ['line', 'syllables'],
             properties: {
@@ -1187,26 +1187,26 @@ function canvasEditTool() {
       const session = normalizeSession(context.session)
       const state = requireCanvas(session)
       const edits = []
-      const hasSingle = args.old_string !== undefined || args.new_string !== undefined
+      const hasSingle = args.oldString !== undefined || args.newString !== undefined
       if (hasSingle) {
-        if (typeof args.old_string !== 'string' || typeof args.new_string !== 'string') {
-          throw new Error('canvas_edit 的 old_string 与 new_string 必须成对提供字符串。')
+        if (typeof args.oldString !== 'string' || typeof args.newString !== 'string') {
+          throw new Error('svs_canvas_edit 的 oldString 与 newString 必须成对提供字符串。')
         }
-        edits.push({ old_string: args.old_string, new_string: args.new_string, replace_all: args.replace_all === true })
+        edits.push({ oldString: args.oldString, newString: args.newString, replaceAll: args.replaceAll === true })
       }
       if (args.edits !== undefined) {
         if (!Array.isArray(args.edits) || args.edits.length === 0) {
-          throw new Error('canvas_edit 的 edits 必须是非空数组，每项 {old_string, new_string, replace_all?}。')
+          throw new Error('svs_canvas_edit 的 edits 必须是非空数组，每项 {oldString, newString, replaceAll?}。')
         }
-        if (hasSingle) throw new Error('canvas_edit 不能同时传顶层 old_string/new_string 与 edits；批量替换请都放进 edits 数组。')
+        if (hasSingle) throw new Error('svs_canvas_edit 不能同时传顶层 oldString/newString 与 edits；批量替换请都放进 edits 数组。')
         args.edits.forEach((item, index) => {
-          if (item === null || typeof item !== 'object') throw new Error(`canvas_edit edits 第 ${index + 1} 项必须是对象。`)
-          edits.push({ old_string: item.old_string, new_string: item.new_string, replace_all: item.replace_all === true })
+          if (item === null || typeof item !== 'object') throw new Error(`svs_canvas_edit edits 第 ${index + 1} 项必须是对象。`)
+          edits.push({ oldString: item.oldString, newString: item.newString, replaceAll: item.replaceAll === true })
         })
       }
       const { changedLines } = applyCanvasTextEdits(state, {
         edits,
-        ...(args.syllables === undefined ? {} : { syllables: args.syllables }),
+        ...(args.syllableLines === undefined ? {} : { syllableLines: args.syllableLines }),
         ...(args.range === undefined ? {} : { range: args.range }),
         ...(args.transpose === undefined ? {} : { transpose: args.transpose }),
         ...(args.shift === undefined ? {} : { shift: args.shift }),

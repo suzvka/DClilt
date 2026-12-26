@@ -343,8 +343,8 @@ class SingingPlugin(Star):
             name = spec['name']
             # Melody generation and canvas edits write into the session's canvas
             # scratch files, so like the other write verbs they need allow_writes.
-            # canvas_read is read-only and stays available without allow_writes.
-            if name in ('svs_melody', 'svs_canvas', 'canvas_edit') and not self.writes:
+            # svs_canvas_read is read-only and stays available without allow_writes.
+            if name in ('svs_melody', 'svs_canvas', 'svs_canvas_edit') and not self.writes:
                 continue
             # Tool descriptions and schemas come straight from the shared core
             # catalog (catalog.json); only the read-only hint is appended here.
@@ -355,7 +355,7 @@ class SingingPlugin(Star):
                 )
             if name == 'svs_melody':
                 timeout = max(120, self.wait / 1000 + 15)
-            elif name in ('svs_canvas', 'canvas_read', 'canvas_edit'):
+            elif name in ('svs_canvas', 'svs_canvas_read', 'svs_canvas_edit'):
                 timeout = 60
             else:
                 timeout = 60 if (name != 'svs_sing' or wake_main_agent is not None) else self.wait / 1000 + 15
@@ -954,7 +954,7 @@ class SingingPlugin(Star):
         status = first.get('status')
         job_id = first.get('jobId')
         title = first.get('title') or '这首歌'
-        lines = args.get('lines')
+        lines = args.get('syllableLines')
         if status == 'failed':
             await self._reap(proc)
             raise RuntimeError('合成失败：' + str(first.get('error') or '未知错误')[:300])
@@ -1096,7 +1096,7 @@ class SingingPlugin(Star):
                         raise RuntimeError(audio_args)
                     return await self._deliver_audio(audio_args, agent)
             # Usage is a read too: it must not wait for a library write.
-            if name == 'canvas_read':
+            if name == 'svs_canvas_read':
                 data = await self.run(name, args, session=_session_of(agent))
             elif name == 'svs' and _is_read_command(args.get('command')):
                 data = await self.run(name, args)
@@ -1105,7 +1105,7 @@ class SingingPlugin(Star):
                     data = await self.run(name, args, session=_session_of(agent))
             if 'output' in data:
                 return data['output']
-            if name in ('svs_melody', 'svs_canvas', 'canvas_read', 'canvas_edit') and isinstance(data.get('view'), str):
+            if name in ('svs_melody', 'svs_canvas', 'svs_canvas_read', 'svs_canvas_edit') and isinstance(data.get('view'), str):
                 warn = f"\n注意：{data['warning']}" if data.get('warning') else ''
                 hint = f"\n{data['hint']}" if data.get('hint') else ''
                 return data['view'] + warn + hint

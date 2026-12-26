@@ -101,10 +101,10 @@ async function execute(svs, [verb, ...args]) {
     : opt.syllables !== undefined && verb === 'sing'
       ? {
           songId: id, variantId: opt.variant, range: opt.range, language: opt.language,
-          lines: linesFromFlatSyllables(svs.service, { songId: id, variantId: opt.variant, range: opt.range }, opt.syllables),
+          syllableLines: linesFromFlatSyllables(svs.service, { songId: id, variantId: opt.variant, range: opt.range }, opt.syllables),
         }
       : { songId: id, variantId: opt.variant, range: opt.range, language: opt.language }
-  if (opt['read-only'] && tool !== 'svs_sing' && tool !== 'canvas_read') {
+  if (opt['read-only'] && tool !== 'svs_sing' && tool !== 'svs_canvas_read') {
     const [group, action] = parseTokens(normalizeArgv(tokenize(String(input.command ?? '')))).positional
     const readable = group === 'help' || group === 'caps' || group === 'audio' || group === 'usage' ||
       (group === 'guide' && action !== 'install' && action !== 'remove') ||

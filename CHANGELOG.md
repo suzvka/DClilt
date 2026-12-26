@@ -2,6 +2,7 @@
 
 ### 新增
 
+- 工具名统一加前缀，便于第三方宿主适配。
 - 控制面板新增乐谱工作台（钢琴窗编辑曲目与画布、逐段合成试听、会话画布草稿列表、行与标签只读摘要）。
 - 新增跨进程文件写锁、画布按 key 直读与列表接口、整谱保存接口（强制 `expectedUpdatedAt` 乐观并发，409 冲突）与逐段合成接口 `renderSegment`；DSH 与 AstrBot 双宿主同步支持。
 - 新增 `web/score-editor.js` 预构建前端包（源码在 `web/editor-src/`，`npm run build:web` 生成）。

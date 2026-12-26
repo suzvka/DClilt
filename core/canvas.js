@@ -8,11 +8,11 @@
  * happen here; singing reads directly from here. Only an explicit `save`
  * writes a song into the library.
  *
- * The model reads and edits this sheet as source text (`canvas_read` /
- * `canvas_edit`): one numbered line per phrase, `@start [tag] | 音: pitch:beats
+ * The model reads and edits this sheet as source text (`svs_canvas_read` /
+ * `svs_canvas_edit`): one numbered line per phrase, `@start [tag] | 音: pitch:beats
  * ... R:beats ... | 词: syllable tokens`, where rests between notes are
  * explicit `R` tokens and lyrics map one-to-one onto the non-rest notes.
- * Edit positions are addressed by content (`old_string`/`new_string`), so
+ * Edit positions are addressed by content (`oldString`/`newString`), so
  * changing one line never shifts any other line's beats.
  *
  * @module svs/core/canvas
@@ -862,7 +862,7 @@ export function canvasSourceLines(state) {
 const SOURCE_LINE_RE = /^(@\d+(?:\.\d+)?)(?:\s+\[([^\]]*)\])?\s*\|\s*音:\s*(.+?)\s*\|\s*词:\s*(.+)$/
 const SOURCE_GUTTER_RE = /^[ \t]*\d+→[ \t]*/gm
 
-/** Remove "<digits>→" line-number gutters models may copy from canvas_read. */
+/** Remove "<digits>→" line-number gutters models may copy from svs_canvas_read. */
 function stripGutter(text) {
   return String(text).replace(SOURCE_GUTTER_RE, '')
 }
@@ -1060,20 +1060,20 @@ function changedSourceLineNumbers(before, after) {
   return [...changed].filter((lineNo) => lineNo >= 1 && lineNo <= m).sort((a, b) => a - b)
 }
 
-/** Apply {old_string, new_string, replace_all?} replacements to source text. */
+/** Apply {oldString, newString, replaceAll?} replacements to source text. */
 function applyTextReplacements(text, edits, replaceAllDefault) {
   let next = text
   edits.forEach((edit, index) => {
-    if (edit === null || typeof edit !== 'object') throw new Error(`第 ${index + 1} 条编辑必须是 {old_string, new_string} 对象。`)
-    const oldRaw = edit.old_string
-    const newRaw = edit.new_string
+    if (edit === null || typeof edit !== 'object') throw new Error(`第 ${index + 1} 条编辑必须是 {oldString, newString} 对象。`)
+    const oldRaw = edit.oldString
+    const newRaw = edit.newString
     if (typeof oldRaw !== 'string' || typeof newRaw !== 'string') {
-      throw new Error(`第 ${index + 1} 条编辑需要字符串 old_string 和 new_string。`)
+      throw new Error(`第 ${index + 1} 条编辑需要字符串 oldString 和 newString。`)
     }
-    if (oldRaw === '') throw new Error(`第 ${index + 1} 条编辑的 old_string 不能为空。`)
+    if (oldRaw === '') throw new Error(`第 ${index + 1} 条编辑的 oldString 不能为空。`)
     const oldText = stripGutter(oldRaw.replace(/\r\n/g, '\n'))
     const newText = stripGutter(newRaw.replace(/\r\n/g, '\n'))
-    const replaceAll = edit.replace_all === true || replaceAllDefault === true
+    const replaceAll = edit.replaceAll === true || replaceAllDefault === true
     const positions = []
     let at = next.indexOf(oldText)
     while (at !== -1) {
@@ -1082,10 +1082,10 @@ function applyTextReplacements(text, edits, replaceAllDefault) {
     }
     const preview = oldText.replace(/\n/g, '\\n').slice(0, 60)
     if (positions.length === 0) {
-      throw new Error(`第 ${index + 1} 条编辑未找到 old_string（本次未做任何修改）：${JSON.stringify(preview)}。请先用 canvas_read 核对当前源文本。`)
+      throw new Error(`第 ${index + 1} 条编辑未找到 oldString（本次未做任何修改）：${JSON.stringify(preview)}。请先用 svs_canvas_read 核对当前源文本。`)
     }
     if (positions.length > 1 && !replaceAll) {
-      throw new Error(`第 ${index + 1} 条编辑的 old_string 在画布中出现 ${positions.length} 次（本次未做任何修改）：${JSON.stringify(preview)}。请多带相邻音符/词作上下文使其唯一，或设 replace_all: true 全部替换。`)
+      throw new Error(`第 ${index + 1} 条编辑的 oldString 在画布中出现 ${positions.length} 次（本次未做任何修改）：${JSON.stringify(preview)}。请多带相邻音符/词作上下文使其唯一，或设 replaceAll: true 全部替换。`)
     }
     if (replaceAll) {
       next = next.split(oldText).join(newText)
@@ -1097,30 +1097,30 @@ function applyTextReplacements(text, edits, replaceAllDefault) {
 }
 
 /**
- * Apply a canvas edit call: text replacements (old_string/new_string or edits)
+ * Apply a canvas edit call: text replacements (oldString/newString or edits)
  * and/or numeric transforms (transpose/shift on a line range), plus optional
  * bpm/title. Everything is validated before pushSnapshot/state mutation, so
  * failures leave the canvas file and undo snapshots untouched.
  * @returns {{ changedLines: number[] }}
  */
-export function applyCanvasTextEdits(state, { edits = [], replaceAll = false, syllables, range, transpose, shift, bpm, title } = {}) {
+export function applyCanvasTextEdits(state, { edits = [], replaceAll = false, syllableLines, range, transpose, shift, bpm, title } = {}) {
   const textEdits = Array.isArray(edits) ? edits : []
   const hasText = textEdits.length > 0
-  const syllableEdits = syllables === undefined ? [] : syllables
-  if (!Array.isArray(syllableEdits)) throw new Error('canvas_edit 的 syllables 必须是数组，每项 { line, syllables, language? }。')
-  if (syllables !== undefined && syllableEdits.length === 0) throw new Error('canvas_edit 的 syllables 不能是空数组。')
+  const syllableEdits = syllableLines === undefined ? [] : syllableLines
+  if (!Array.isArray(syllableEdits)) throw new Error('svs_canvas_edit 的 syllableLines 必须是数组，每项 { line, syllables, language? }。')
+  if (syllableLines !== undefined && syllableEdits.length === 0) throw new Error('svs_canvas_edit 的 syllableLines 不能是空数组。')
   const hasSyllables = syllableEdits.length > 0
   const hasTranspose = transpose !== undefined
   const hasShift = shift !== undefined
   const hasTitle = title !== undefined && String(title).trim() !== ''
   if (hasSyllables && (hasText || hasTranspose || hasShift)) {
-    throw new Error('canvas_edit 不能在同一次调用里混用 syllables 与 old_string/edits/transpose/shift；请分两次调用。')
+    throw new Error('svs_canvas_edit 不能在同一次调用里混用 syllableLines 与 oldString/edits/transpose/shift；请分两次调用。')
   }
   if (hasText && (hasTranspose || hasShift)) {
-    throw new Error('canvas_edit 不能在同一次调用里混用 old_string/edits 与 transpose/shift；请分两次调用。')
+    throw new Error('svs_canvas_edit 不能在同一次调用里混用 oldString/edits 与 transpose/shift；请分两次调用。')
   }
   if (!hasText && !hasTranspose && !hasShift && !hasSyllables && bpm === undefined && !hasTitle) {
-    throw new Error('canvas_edit 需要 old_string/new_string（或 edits）、syllables、transpose/shift、bpm、title 至少一项。')
+    throw new Error('svs_canvas_edit 需要 oldString/newString（或 edits）、syllableLines、transpose/shift、bpm、title 至少一项。')
   }
   let nextBpm
   if (bpm !== undefined) {
@@ -1148,18 +1148,18 @@ export function applyCanvasTextEdits(state, { edits = [], replaceAll = false, sy
     const seen = new Set()
     for (const [index, entry] of syllableEdits.entries()) {
       if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
-        throw new Error(`syllables 第 ${index + 1} 项必须是 { line, syllables, language? } 对象。`)
+        throw new Error(`syllableLines 第 ${index + 1} 项必须是 { line, syllables, language? } 对象。`)
       }
       const lineNo = Number(entry.line)
       if (!Number.isInteger(lineNo) || lineNo < 1 || lineNo > lines.length) {
-        throw new Error(`syllables 第 ${index + 1} 项的 line 必须是 1..${lines.length} 的整数行号（收到 ${JSON.stringify(entry.line)}）；本次编辑未写入。`)
+        throw new Error(`syllableLines 第 ${index + 1} 项的 line 必须是 1..${lines.length} 的整数行号（收到 ${JSON.stringify(entry.line)}）；本次编辑未写入。`)
       }
-      if (seen.has(lineNo)) throw new Error(`syllables 里第 ${lineNo} 行重复了，每行最多给一项。`)
+      if (seen.has(lineNo)) throw new Error(`syllableLines 里第 ${lineNo} 行重复了，每行最多给一项。`)
       seen.add(lineNo)
       const raw = typeof entry.syllables === 'string' ? entry.syllables.trim() : ''
-      if (raw === '') throw new Error(`syllables 第 ${lineNo} 行的 syllables 必须是非空字符串。`)
+      if (raw === '') throw new Error(`syllableLines 第 ${lineNo} 行的 syllables 必须是非空字符串。`)
       if (entry.language !== undefined && entry.language !== null && typeof entry.language !== 'string') {
-        throw new Error(`syllables 第 ${lineNo} 行的 language 必须是语言短码字符串（如 "zh"、"en"）。`)
+        throw new Error(`syllableLines 第 ${lineNo} 行的 language 必须是语言短码字符串（如 "zh"、"en"）。`)
       }
       const sel = resolveRange(`p${lineNo}`, lines)
       const lineNotes = notes.slice(sel.first, sel.last + 1)
@@ -1172,7 +1172,7 @@ export function applyCanvasTextEdits(state, { edits = [], replaceAll = false, sy
         const choices = slots < count && slots > 0
           ? `每音一个（含 "-"）共 ${count} 个，或只写 ${slots} 个发声位（系统按「词」原位补 "-"）`
           : `每音一个（含 "-"）共 ${count} 个`
-        throw new Error(`syllables 第 ${lineNo} 行有 ${count} 个音符，但给了 ${tokens.length} 个音节；须一音符一个（${choices}）。本次编辑未写入。`)
+        throw new Error(`syllableLines 第 ${lineNo} 行有 ${count} 个音符，但给了 ${tokens.length} 个音节；须一音符一个（${choices}）。本次编辑未写入。`)
       }
       const overrideLanguage = normalizeLanguage(entry.language)
       const lineLanguage = overrideLanguage
@@ -1181,7 +1181,7 @@ export function applyCanvasTextEdits(state, { edits = [], replaceAll = false, sy
         || 'zh'
       for (const [k, token] of expanded.entries()) {
         if (isZhLanguage(lineLanguage) && HANZI.test(token)) {
-          throw new Error(`syllables 第 ${lineNo} 行第 ${k + 1} 个音节是汉字 ${JSON.stringify(token)}；zh 须写无声调拼音（例如 "hang"），其它语言写对应演唱音节。本次编辑未写入。`)
+          throw new Error(`syllableLines 第 ${lineNo} 行第 ${k + 1} 个音节是汉字 ${JSON.stringify(token)}；zh 须写无声调拼音（例如 "hang"），其它语言写对应演唱音节。本次编辑未写入。`)
         }
         notes[sel.first + k] = { ...notes[sel.first + k], pinyin: token }
       }
@@ -1288,7 +1288,7 @@ export function applySyllableCache(state, updates) {
 /**
  * Render the canvas view as numbered editable source lines (no derived fields
  * inside a line): each phrase is one `N→ @start [tag] | 音: ... | 词: ...` line
- * that can be copied straight into `canvas_edit` old_string.
+ * that can be copied straight into `svs_canvas_edit` oldString.
  * `onlyLines` restricts the view to those 1-based line numbers — used to echo
  * every line touched by an edit instead of the first screen.
  */
@@ -1338,7 +1338,7 @@ export function renderCanvasView(state, { range, maxLines, onlyLines } = {}) {
   if (omitted > 0) {
     const lastShown = selectedLineNumbers[selectedLineNumbers.length - 1]
     tail.push(picked.length > 0
-      ? `（另有 ${omitted} 个改动行未显示；用 canvas_read 传 range 分段查看）`
+      ? `（另有 ${omitted} 个改动行未显示；用 svs_canvas_read 传 range 分段查看）`
       : `（其余 ${omitted} 行省略；用 range "p${lastShown + 1}..p${sel.to}" 分段查看）`)
   }
   const beatsPerBar = beatsPerBarOf(state)
@@ -1502,7 +1502,7 @@ function identicalMelodyHint(state, lines) {
     }
     return `第 ${parts.join('、')} 行`
   }).join('；')
-  return `提示：${spans}旋律完全相同。如果这是你的本意，可安全忽略；否则直接用 canvas_edit 微调其中一两行的个别音符即可（同音节数换 seed 重生成往往还是同一旋律）。`
+  return `提示：${spans}旋律完全相同。如果这是你的本意，可安全忽略；否则直接用 svs_canvas_edit 微调其中一两行的个别音符即可（同音节数换 seed 重生成往往还是同一旋律）。`
 }
 
 /**

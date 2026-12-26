@@ -400,5 +400,5 @@ function oovAdvice(problem) {
   const match = /E_OOV_CHAR:\s*unsupported character '(.+?)'(?:\s*in line (\d+))?/i.exec(text)
   if (match === null) return ''
   const where = match[2] === undefined ? '' : `第 ${Number(match[2]) + 1} 行`
-  return `。${where}含旋律服务不支持的字符 ${JSON.stringify(match[1])}：歌词行只收汉字，标点/空白自动清洗；请改同音汉字，或改用 syllableCounts + syllables 生成后用 canvas_edit 改展示歌词。`
+  return `。${where}含旋律服务不支持的字符 ${JSON.stringify(match[1])}：歌词行只收汉字，标点/空白自动清洗；请改同音汉字，或改用 syllableCounts + syllables 生成后用 svs_canvas_edit 改展示歌词。`
 }

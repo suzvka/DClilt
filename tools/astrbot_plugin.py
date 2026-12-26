@@ -16,7 +16,7 @@ PLUGIN = ROOT / 'adapters' / 'astrbot'
 OUT = ROOT / 'astrbot_plugin_dclilt.zip'
 FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 PLUGIN_FILES = ['main.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'logo.png']
-TOOL_NAMES = {'svs', 'svs_sing', 'svs_melody', 'svs_canvas', 'canvas_read', 'canvas_edit'}
+TOOL_NAMES = {'svs', 'svs_sing', 'svs_melody', 'svs_canvas', 'svs_canvas_read', 'svs_canvas_edit'}
 
 # Runtime dependencies of the shared core. The AstrBot ZIP is extracted
 # straight into the plugin directory without npm, so the packages the core
@@ -56,8 +56,13 @@ def catalog(node='node'):
     if names != TOOL_NAMES:
         raise SystemExit(f'Unexpected catalog: {sorted(names)}')
     sing = next(tool for tool in tools if tool['name'] == 'svs_sing')
-    if 'lines' not in sing['parameters']['properties']:
-        raise SystemExit('catalog is missing the svs_sing lines field')
+    sing_props = sing['parameters']['properties']
+    if 'syllableLines' not in sing_props or 'lines' in sing_props:
+        raise SystemExit('catalog is missing the svs_sing syllableLines field')
+    edit = next(tool for tool in tools if tool['name'] == 'svs_canvas_edit')
+    edit_props = edit['parameters']['properties']
+    if not {'oldString', 'newString', 'replaceAll', 'syllableLines'} <= set(edit_props) or {'old_string', 'new_string', 'replace_all', 'syllables'} & set(edit_props):
+        raise SystemExit('catalog is missing the svs_canvas_edit camelCase fields')
     return json.dumps(tools, ensure_ascii=False)
 
 

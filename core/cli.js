@@ -1630,7 +1630,7 @@ export function helpText() {
     'svs audio <jobId> [--mode voice|file] [--json]（按合成任务 id 找回或发送已缓存音频；voice=语音消息，file=音频文件）',
     'svs guide [list|<name>] [--json]（技能库：内置+用户技能；guide compose=乐段旋律创作/参数指南，写新歌前先读）',
     'svs guide install <目录|SKILL.md|URL> [--name N] [--force] | remove <name>（添加/删除用户技能；URL 须指向原始 SKILL.md 文本）',
-    '创作与一切修改请用画布工具（模型工具入口已收敛）：svs_melody 生成写画布；canvas_read 查看源文本、canvas_edit 改音高/时值/词/移调/平移；svs_canvas 管理草稿生命周期（load 载入曲库曲目 / undo / clear / save 入库）；svs_sing({canvas:true}) 试听画布。',
+    '创作与一切修改请用画布工具（模型工具入口已收敛）：svs_melody 生成写画布；svs_canvas_read 查看源文本、svs_canvas_edit 改音高/时值/词/移调/平移；svs_canvas 管理草稿生命周期（load 载入曲库曲目 / undo / clear / save 入库）；svs_sing({canvas:true}) 试听画布。',
     '（本机 CLI 仍可用 compose/edit/lyrics update 管理本地谱面；模型工具 svs 会拒绝这三个命令并指引画布。）',
     'svs usage [--json]（查合成账户配额与用量：套餐、窗口、已用/剩余 credits、调用与音频/GPU 时长；只读）',
     'svs import analyze <file|sha256> | learn <sha256> <candId> [--title T] [--name F] [--transpose N]',

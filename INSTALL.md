@@ -27,7 +27,7 @@ python --version  # 仅 AstrBot 一键脚本需要；Linux 无 python 时试 pyt
     `node_path` 填 Node 的绝对路径。注意 `install-astrbot.py --node <路径>` 只影响安装脚本自检，**不会**改变插件运行时用的 Node。
 - **DCsynth 声库名 + Token**：唱歌必需，安装不需要。装完若用户没给，**向用户索取，不要编造**
   （Token 存配置键 `dcsynthToken`，也可用环境变量 `DCSYNTH_API_TOKEN`）。
-- **开启写入（可选）**：聊天里让 agent 学新歌、用画布创作/改歌（`svs_melody`、`canvas_edit`、`svs_canvas`）需要打开 `allow_writes`；默认只读（可看曲库、唱已有歌，也可用 `canvas_read` 看草稿）。
+- **开启写入（可选）**：聊天里让 agent 学新歌、用画布创作/改歌（`svs_melody`、`svs_canvas_edit`、`svs_canvas`）需要打开 `allow_writes`；默认只读（可看曲库、唱已有歌，也可用 `svs_canvas_read` 看草稿）。
 
 ---
 
@@ -122,7 +122,7 @@ dsh plugin --profile web add dsh-dclilt
 ```
 
 - 安装后即挂载，无需重启。
-- **验证**：打开 **设置 → 歌声合成**，能看到曲库面板；工具 `svs`、`svs_sing`、`svs_melody`（乐段旋律创作写画布）、`svs_canvas`（画布生命周期）、`canvas_read` / `canvas_edit`（画布源文本读写）已注册。
+- **验证**：打开 **设置 → 歌声合成**，能看到曲库面板；工具 `svs`、`svs_sing`、`svs_melody`（乐段旋律创作写画布）、`svs_canvas`（画布生命周期）、`svs_canvas_read` / `svs_canvas_edit`（画布源文本读写）已注册。
 - **配置**：在设置页的 **合成服务设置** 填声库名与 Token（同样先向用户索取，不要编造）。
 - 如果 `add dsh-dclilt` 报找不到包（404 / not found）：说明当前环境的包源里没有发布 `dsh-dclilt`，**不要重复重试或猜测其它包名**，
   如实告诉用户该安装通道当前不可用。
@@ -133,8 +133,8 @@ dsh plugin --profile web add dsh-dclilt
 ## 3. 验收清单（全部完成后才算装好）
 
 - [ ] AstrBot：插件运行环境有 Node ≥ 22.19（Docker 用 `docker exec <容器> node --version` 验证）。
-- [ ] AstrBot：插件列表中 `astrbot_plugin_dclilt` 已启用，日志出现 `SVS ready:`；工具 `svs`、`svs_sing`、`canvas_read` 出现
-  （`allow_writes` 解锁乐段旋律创作 `svs_melody`、画布编辑 `canvas_edit` / 生命周期 `svs_canvas` 与曲库管理写操作）；「SVS 曲库」页面可打开。
+- [ ] AstrBot：插件列表中 `astrbot_plugin_dclilt` 已启用，日志出现 `SVS ready:`；工具 `svs`、`svs_sing`、`svs_canvas_read` 出现
+  （`allow_writes` 解锁乐段旋律创作 `svs_melody`、画布编辑 `svs_canvas_edit` / 生命周期 `svs_canvas` 与曲库管理写操作）；「SVS 曲库」页面可打开。
 - [ ] 验证命令 `song list --json` 返回 JSON（不是报错）。
 - [ ] DSH：设置页可见「歌声合成」；工具已注册。
 - [ ] 已向用户确认：声库名、DCsynth Token（`dcsynthToken` / `DCSYNTH_API_TOKEN`）、是否需要 `allow_writes`。

@@ -102,7 +102,7 @@ export function prepareMelodyInput(args) {
       const offenders = lyricOffenders(line)
       if (offenders.length > 0) {
         const shown = offenders.slice(0, 6).join('、')
-        throw new Error(`lines 第 ${index + 1} 行含旋律服务不支持的字符「${shown}${offenders.length > 6 ? '…' : ''}」：中文歌词行只收汉字，标点/空白会自动清洗，字母、数字会被拒（E_OOV_CHAR）。请改写成同音汉字，或改用 syllableCounts + syllables 驱动生成（落画后再用 canvas_edit 改展示歌词）。本次未调用旋律服务。`)
+        throw new Error(`lines 第 ${index + 1} 行含旋律服务不支持的字符「${shown}${offenders.length > 6 ? '…' : ''}」：中文歌词行只收汉字，标点/空白会自动清洗，字母、数字会被拒（E_OOV_CHAR）。请改写成同音汉字，或改用 syllableCounts + syllables 驱动生成（落画后再用 svs_canvas_edit 改展示歌词）。本次未调用旋律服务。`)
       }
     })
   } else {

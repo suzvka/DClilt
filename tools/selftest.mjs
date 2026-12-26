@@ -145,10 +145,33 @@ const cleanup = () => {
   rmSync(tempHome, { recursive: true, force: true })
 }
 
+// The shim mirrors the real `defineTool` output shape: the property map the
+// host passes in becomes a JSON Schema object rooted at `type: "object"`, with
+// per-property `required: true` flags folded into a top-level `required` array.
+const shimIndex = `export function defineTool(definition) {
+  const properties = {}
+  const required = []
+  for (const [name, node] of Object.entries(definition.parameters ?? {})) {
+    if (node !== null && typeof node === 'object' && node.required === true) {
+      const { required: _required, ...rest } = node
+      properties[name] = rest
+      required.push(name)
+    } else {
+      properties[name] = node
+    }
+  }
+  return {
+    ...definition,
+    parameters: { type: 'object', properties, ...(required.length === 0 ? {} : { required }) },
+    async execute(...args) { return definition.execute(...args) },
+  }
+}
+`
+
 if (!usingRealTools) {
   mkdirSync(shimDir, { recursive: true })
   writeFileSync(join(shimDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-tools', type: 'module', main: 'index.js' }))
-  writeFileSync(join(shimDir, 'index.js'), 'export function defineTool(definition) { return { ...definition, async execute(...args) { return definition.execute(...args) } } }\n')
+  writeFileSync(join(shimDir, 'index.js'), shimIndex)
   installedShim = true
 }
 
@@ -2527,7 +2550,7 @@ try {
   const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]))
   await check('provides ctx.svs and registers six tools', () => {
     assert.ok(published instanceof SvsService)
-    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['canvas_edit', 'canvas_read', 'svs', 'svs_canvas', 'svs_melody', 'svs_sing'])
+    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['svs', 'svs_canvas', 'svs_canvas_edit', 'svs_canvas_read', 'svs_melody', 'svs_sing'])
   })
   await check('registers the /svs route', () => {
     assert.equal(routes.length, 1)
@@ -2834,7 +2857,7 @@ try {
   await check('svs_sing submits asynchronously and caches audio under jobId', async () => {
     library.writeConfig({ synthProvider: 'mock' })
     published.registerSynth(createMockSynth())
-    const submitted = await byName.svs_sing.execute({ songId: song.id, range: 'p1', lines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }], language: 'zh' }, { signal: new AbortController().signal })
+    const submitted = await byName.svs_sing.execute({ songId: song.id, range: 'p1', syllableLines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }], language: 'zh' }, { signal: new AbortController().signal })
     assert.equal(submitted.status, 'pending')
     assert.match(submitted.jobId, /^j_[a-z0-9]+_[0-9a-f]{8}$/)
     const value = await settleAudio(submitted)
@@ -2849,13 +2872,13 @@ try {
     const defaults = await singAndCollect({
       songId: song.id,
       range: 'p1',
-      lines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }],
+      syllableLines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }],
     })
     assert.equal(defaults.status, 'ready')
     assert.equal(defaults.notes, 8)
     const mixed = await singAndCollect({
       songId: song.id,
-      lines: [
+      syllableLines: [
         { line: 1, syllables: syllablesOf(song.lines[0].notes), language: 'zh' },
         { line: 2, syllables: 'la 行 la la', language: 'en' },
       ],
@@ -2863,12 +2886,12 @@ try {
     assert.equal(mixed.status, 'ready')
     assert.equal(mixed.notes, 12)
     await assert.rejects(
-      () => byName.svs_sing.execute({ songId: song.id, lines: lineEntries(), language: 'bad code' }, { signal: new AbortController().signal }),
+      () => byName.svs_sing.execute({ songId: song.id, syllableLines: lineEntries(), language: 'bad code' }, { signal: new AbortController().signal }),
       /not a language code/,
     )
   })
   await check('svs_sing keeps the silence of the whole song and reports the rests', async () => {
-    const value = await singAndCollect({ songId: song.id, lines: lineEntries(), language: 'zh' })
+    const value = await singAndCollect({ songId: song.id, syllableLines: lineEntries(), language: 'zh' })
     assert.equal(value.status, 'ready')
     assert.equal(value.notes, 12)
     assert.equal(value.rests, 1)
@@ -2877,7 +2900,7 @@ try {
     assert.equal(value.warning, undefined)
   })
   await check('svs_sing takes the lyrics line by line and a breath', async () => {
-    const value = await singAndCollect({ songId: song.id, lines: lineEntries(), breatheAfter: [8], language: 'zh' })
+    const value = await singAndCollect({ songId: song.id, syllableLines: lineEntries(), breatheAfter: [8], language: 'zh' })
     assert.equal(value.status, 'ready')
     assert.equal(value.notes, 12)
     assert.equal(value.rests, 2)
@@ -2890,10 +2913,10 @@ try {
       // No range: naming one line must not shrink the song to that line, so the
       // other line is still reported as missing its confirmed syllables.
       await assert.rejects(
-        () => byName.svs_sing.execute({ songId: '标题测试曲', lines: [{ line: 2, syllables: syllablesOf(4) }], language: 'zh' }, { signal: new AbortController().signal }),
+        () => byName.svs_sing.execute({ songId: '标题测试曲', syllableLines: [{ line: 2, syllables: syllablesOf(4) }], language: 'zh' }, { signal: new AbortController().signal }),
         /缺少已确认的演唱音节.*第 1 行/,
       )
-      const value = await singAndCollect({ songId: '标题测试曲', range: 'p2', lines: [{ line: 2, syllables: syllablesOf(4) }], language: 'zh' })
+      const value = await singAndCollect({ songId: '标题测试曲', range: 'p2', syllableLines: [{ line: 2, syllables: syllablesOf(4) }], language: 'zh' })
       assert.equal(value.status, 'ready')
       assert.equal(value.notes, 4)
       assert.equal(value.title, '标题测试曲')
@@ -2905,7 +2928,7 @@ try {
     const variantId = `v${library.getSong(song.id).variants.length + 1}`
     const variant = JSON.parse(await run(`edit ${song.id} --name early --json`, JSON.stringify([{ kind: 'shift', range: 'p2', beats: -2.5 }])))
     assert.equal(variant.variantId, variantId)
-    const value = await singAndCollect({ songId: song.id, variantId, lines: [{ line: 1, syllables: syllablesOf(song.notes.length) }], language: 'zh' })
+    const value = await singAndCollect({ songId: song.id, variantId, syllableLines: [{ line: 1, syllables: syllablesOf(song.notes.length) }], language: 'zh' })
     assert.match(value.warning, /note 8 was shortened by 0\.5 beat\(s\) because note 9 starts before it ends/)
   })
   await check('svs_sing treats an empty variantId as the original score', async () => {
@@ -2913,7 +2936,7 @@ try {
       songId: song.id,
       variantId: '',
       range: 'p1',
-      lines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }],
+      syllableLines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }],
       language: 'zh',
     })
     assert.equal(value.status, 'ready')
@@ -2925,7 +2948,7 @@ try {
         songId: song.id,
         variantId: 'v99',
         range: 'p1',
-        lines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }],
+        syllableLines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }],
         language: 'zh',
       }, { signal: new AbortController().signal }),
       /available variants: v\d+/,
@@ -2938,7 +2961,7 @@ try {
           songId: bare.id,
           variantId: 'v1',
           range: 'p1',
-          lines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }],
+          syllableLines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }],
           language: 'zh',
         }, { signal: new AbortController().signal }),
         /has no variants; omit variantId/,
@@ -2962,7 +2985,7 @@ try {
         () => byName.svs_sing.execute({
           songId: song.id,
           range: 'p1',
-          lines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }],
+          syllableLines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }],
           language: 'zh',
         }, { signal: new AbortController().signal }),
         /API Token/,
@@ -3009,7 +3032,7 @@ try {
     assert.match(before, /可安全忽略/)
     // Editing one of the three lines leaves only a 2-line motif: no hint afterwards.
     const changed = canvasMod.applyCanvasTextEdits(state, {
-      edits: [{ old_string: '@4 [主歌] | 音: C4:1 D4:1 E4:1 F4:1', new_string: '@4 [主歌] | 音: C4:1 D4:1 E4:1 G4:1' }],
+      edits: [{ oldString: '@4 [主歌] | 音: C4:1 D4:1 E4:1 F4:1', newString: '@4 [主歌] | 音: C4:1 D4:1 E4:1 G4:1' }],
     })
     assert.deepEqual(changed.changedLines, [2])
     const after = canvasMod.renderCanvasView(state, {}).text
@@ -3052,17 +3075,17 @@ try {
     assert.match(offGridText, /p2: 4\.5 5\.5 6\.5 7\.5/)
 
     // Deleting a melisma '-' note must not shift later syllables' cached pinyin.
-    await byName.canvas_edit.execute({
-      old_string: '@4 [主歌] | 音: C4:1 D4:1 E4:1 F4:1 | 词: 云 - 在 醒',
-      new_string: '@4 [主歌] | 音: D4:0.5 E4:0.5 F4:1 | 词: 云 在 醒',
+    await byName.svs_canvas_edit.execute({
+      oldString: '@4 [主歌] | 音: C4:1 D4:1 E4:1 F4:1 | 词: 云 - 在 醒',
+      newString: '@4 [主歌] | 音: D4:0.5 E4:0.5 F4:1 | 词: 云 在 醒',
     }, { signal: new AbortController().signal, agent: { id: sessionId } })
     const afterMelisma = canvasMod.readCanvas(sessionId)
     assert.deepEqual(afterMelisma.notes.slice(4, 7).map((n) => n.pinyin), ['yun', 'zai', 'xing'], 'LCS matching preserves pinyin after removing a continuation note')
 
     // One batch touching all 12 lines echoes every changed line (not just the first 8).
     const currentLines = canvasMod.canvasSourceLines(canvasMod.readCanvas(sessionId))
-    const batch = await byName.canvas_edit.execute({
-      edits: currentLines.map((src) => ({ old_string: src, new_string: src.replace(/:1/g, ':0.5') })),
+    const batch = await byName.svs_canvas_edit.execute({
+      edits: currentLines.map((src) => ({ oldString: src, newString: src.replace(/:1/g, ':0.5') })),
     }, { signal: new AbortController().signal, agent: { id: sessionId } })
     assert.match(batch.view, /12→ /, 'all 12 changed lines are echoed')
     assert.doesNotMatch(batch.view, /个改动行未显示/)
@@ -3107,7 +3130,7 @@ try {
       assert.equal(created.writtenRange, 'p1..p2')
       assert.match(created.view, /1→ @0 \[副歌\]/)
       assert.match(created.view, /行拍区间/)
-      assert.match(created.hint, /补一次拼音 lines/, 'Chinese melody without syllables warns pinyin cache is incomplete')
+      assert.match(created.hint, /补一次拼音 syllableLines/, 'Chinese melody without syllables warns pinyin cache is incomplete')
       const rendered = byName.svs_melody.output.render({}, created)[0].text
       assert.match(rendered, /1→ @0/)
       assert.match(rendered, /片段 fr_/)
@@ -3122,7 +3145,7 @@ try {
       const withPinyin = await byName.svs_melody.execute({
         title: '雪山测试', lines: ['雪山啊你听我说', '风从你肩头过'], syllables: ['xue shan a ni ting wo shuo', 'feng cong ni jian tou guo'], intent: { section: 'verse' },
       }, { signal: ctx.signal, agent: { id: 'melody-view-ready-test' } })
-      assert.match(withPinyin.hint, /音节已就绪，无需 lines/)
+      assert.match(withPinyin.hint, /音节已就绪，无需 syllableLines/)
     } finally {
       globalThis.fetch = originalFetch
       library.writeConfig({ providers: prev.providers, synthProvider: prev.synthProvider })
@@ -3195,7 +3218,7 @@ try {
         (error) => {
           assert.match(error.message, /E_OOV_CHAR: unsupported character 'T' in line 0/)
           assert.match(error.message, /第 1 行含旋律服务不支持的字符 "T"/)
-          assert.match(error.message, /canvas_edit 改展示歌词/)
+          assert.match(error.message, /svs_canvas_edit 改展示歌词/)
           return true
         },
       )
@@ -3345,7 +3368,7 @@ try {
       assert.equal(library.readLibrary().songs.length, beforeCount, 'svs_melody must not write into the library')
       assert.equal(captured.url, 'https://melody.example.test/v1/melody/generate')
       assert.match(byName.svs_melody.output.render({}, created)[0].text, /p1\.\.p2/)
-      const createdView = await byName.canvas_read.execute({}, s1)
+      const createdView = await byName.svs_canvas_read.execute({}, s1)
       assert.match(createdView.view, /1→ @0 \[副歌\] \| 音: C4:1 D4:0\.5 E4:0\.5 F4:1 G4:1 A4:1 \| 词: 云 - 开 风 初 起/)
       assert.match(createdView.view, /2→ @6 \[副歌\] \| 音: E4:1 D4:1 C4:1 D4:1 C4:2 \| 词: 山 水 一 程 歌/)
       assert.match(createdView.view, /\[副歌\]/)
@@ -3364,22 +3387,22 @@ try {
         'existing canvas lines must stay untouched by independent appends',
       )
       // Lines 1/3 and 2/4 are identical pairs (a motif): no repetition hint.
-      const appendedView = await byName.canvas_read.execute({}, s1)
+      const appendedView = await byName.svs_canvas_read.execute({}, s1)
       assert.doesNotMatch(appendedView.view, /旋律完全相同/)
 
-      // Another session sees an empty canvas; canvas_read accepts plain-number and p-prefixed ranges.
-      const otherRead = await byName.canvas_read.execute({}, s2)
+      // Another session sees an empty canvas; svs_canvas_read accepts plain-number and p-prefixed ranges.
+      const otherRead = await byName.svs_canvas_read.execute({}, s2)
       assert.equal(otherRead.lines, 0)
       assert.match(otherRead.view, /画布当前为空/)
-      const fullRead = await byName.canvas_read.execute({}, s1)
+      const fullRead = await byName.svs_canvas_read.execute({}, s1)
       assert.equal(fullRead.lines, 4)
       assert.match(fullRead.view, /3→ @16 \[副歌\] \| 音: C4:1 D4:0\.5 E4:0\.5 F4:1 G4:1 A4:1 \| 词: 云 - 开 风 初 起/)
-      const rangeRead = await byName.canvas_read.execute({ range: '2' }, s1)
+      const rangeRead = await byName.svs_canvas_read.execute({ range: '2' }, s1)
       assert.equal(rangeRead.lines, 4)
       assert.match(rangeRead.view, /2→ @6 \[副歌\]/)
       assert.doesNotMatch(rangeRead.view, /1→ @0/)
       assert.equal(rangeRead.range, '2')
-      const pRangeRead = await byName.canvas_read.execute({ range: 'p3..p4' }, s1)
+      const pRangeRead = await byName.svs_canvas_read.execute({ range: 'p3..p4' }, s1)
       assert.match(pRangeRead.view, /4→ @22 \[副歌\]/)
       assert.doesNotMatch(pRangeRead.view, /1→ @0/)
 
@@ -3393,17 +3416,17 @@ try {
       await assert.rejects(() => byName.svs.execute({ command: '"lyrics" update sq_x' }, {}), /画布/)
       await assert.rejects(() => byName.svs.execute({ command: '--ops [{"kind":"transpose","semitones":3}] edit sq_x' }, {}), /画布/)
 
-      // String replacement: a line-number gutter in old_string is stripped, pitch
+      // String replacement: a line-number gutter in oldString is stripped, pitch
       // changes leave durations alone, and a full lyric row edit keeps '-' slots.
-      const edited = await byName.canvas_edit.execute({
-        old_string: '1→ @0 [副歌] | 音: C4:1 D4:0.5 E4:0.5 F4:1 G4:1 A4:1 | 词: 云 - 开 风 初 起',
-        new_string: '@0 [副歌] | 音: C4:1 D4:0.5 E4:0.5 E4:1 G4:1 A4:1 | 词: 明 - 月 照 大 江',
+      const edited = await byName.svs_canvas_edit.execute({
+        oldString: '1→ @0 [副歌] | 音: C4:1 D4:0.5 E4:0.5 F4:1 G4:1 A4:1 | 词: 云 - 开 风 初 起',
+        newString: '@0 [副歌] | 音: C4:1 D4:0.5 E4:0.5 E4:1 G4:1 A4:1 | 词: 明 - 月 照 大 江',
       }, s1)
       assert.match(edited.view, /1→ @0 \[副歌\] \| 音: C4:1 D4:0\.5 E4:0\.5 E4:1 G4:1 A4:1 \| 词: 明 - 月 照 大 江/)
       assert.doesNotMatch(edited.view, /2→ @6/, 'edit only echoes changed lines')
-      await assert.rejects(() => byName.canvas_edit.execute({
-        old_string: '@6 [副歌] | 音: E4:1 D4:1 C4:1 D4:1 C4:2 | 词: 山 水 一 程 歌',
-        new_string: '@6 [副歌] | 音: E4:1 D4:1 C4:1 D4:1 C4:2 | 词: 山 水 一 程 歌 多',
+      await assert.rejects(() => byName.svs_canvas_edit.execute({
+        oldString: '@6 [副歌] | 音: E4:1 D4:1 C4:1 D4:1 C4:2 | 词: 山 水 一 程 歌',
+        newString: '@6 [副歌] | 音: E4:1 D4:1 C4:1 D4:1 C4:2 | 词: 山 水 一 程 歌 多',
       }, s1), /第 2 行有 5 个音符.*6 个 token/)
       // The failed edit left no snapshot behind: one undo reverts the successful batch.
       const undone = await byName.svs_canvas.execute({ action: 'undo' }, s1)
@@ -3420,18 +3443,18 @@ try {
         { line: 3, syllables: 'yun kai feng chu qi' },
         { line: 4, syllables: 'shan shui yi cheng ge' },
       ]
-      const firstSing = await byName.svs_sing.execute({ canvas: true, lines: lines2pinyin, language: 'zh' }, s1)
+      const firstSing = await byName.svs_sing.execute({ canvas: true, syllableLines: lines2pinyin, language: 'zh' }, s1)
       assert.equal((await settleAudio(firstSing)).status, 'ready')
-      await assert.rejects(() => byName.svs_sing.execute({ canvas: true, lines: [{ line: 1, syllables: 'only three' }] }, s1), /第 1 行有 6 个音符.*5 个发声位/)
+      await assert.rejects(() => byName.svs_sing.execute({ canvas: true, syllableLines: [{ line: 1, syllables: 'only three' }] }, s1), /第 1 行有 6 个音符.*5 个发声位/)
       const cachedState = canvasMod.readCanvas('canvas-session-1')
       assert.equal(cachedState.notes[0].pinyin, 'yun')
       assert.equal(cachedState.notes[1].pinyin, '-')
 
       // Pitch-only edit keeps cached pinyin intact: a re-sing with NO lines reuses cache
       // but must still render the changed pitch instead of hitting the old job.
-      await byName.canvas_edit.execute({
-        old_string: '@6 [副歌] | 音: E4:1 D4:1 C4:1 D4:1 C4:2',
-        new_string: '@6 [副歌] | 音: F4:1 D4:1 C4:1 D4:1 C4:2',
+      await byName.svs_canvas_edit.execute({
+        oldString: '@6 [副歌] | 音: E4:1 D4:1 C4:1 D4:1 C4:2',
+        newString: '@6 [副歌] | 音: F4:1 D4:1 C4:1 D4:1 C4:2',
       }, s1)
       const afterPatch = canvasMod.readCanvas('canvas-session-1')
       assert.equal(afterPatch.notes[6].midi, 65)
@@ -3442,14 +3465,14 @@ try {
       assert.equal((await settleAudio(cachedResing)).status, 'ready')
 
       // Changing line 4 lyrics invalidates only line 4's pinyin cache.
-      const line4Read = await byName.canvas_read.execute({ range: '4' }, s1)
+      const line4Read = await byName.svs_canvas_read.execute({ range: '4' }, s1)
       const line4Source = /^4→ (.+)$/m.exec(line4Read.view)[1]
-      await byName.canvas_edit.execute({
-        old_string: line4Source,
-        new_string: line4Source.replace('词: 山 水 一 程 歌', '词: 江 湖 夜 雨 灯'),
+      await byName.svs_canvas_edit.execute({
+        oldString: line4Source,
+        newString: line4Source.replace('词: 山 水 一 程 歌', '词: 江 湖 夜 雨 灯'),
       }, s1)
       await assert.rejects(() => byName.svs_sing.execute({ canvas: true, language: 'zh' }, s1), /第 4 行/)
-      const partial = await byName.svs_sing.execute({ canvas: true, language: 'zh', lines: [{ line: 4, syllables: 'jiang hu ye yu deng' }] }, s1)
+      const partial = await byName.svs_sing.execute({ canvas: true, language: 'zh', syllableLines: [{ line: 4, syllables: 'jiang hu ye yu deng' }] }, s1)
       assert.equal((await settleAudio(partial)).status, 'ready')
 
       // Save explicitly writes to the library once.
@@ -3475,7 +3498,7 @@ try {
       assert.match(loaded.view, /1→ @0 \[库曲\] \| 音: /)
       assert.match(loaded.hint, new RegExp(`songId: "${savedSongId}"`))
       assert.match(loaded.hint, /只含原曲第 1-1 行/, 'partial load warns before whole-song overwrite')
-      await byName.canvas_edit.execute({ range: 'p1', transpose: 2 }, s2)
+      await byName.svs_canvas_edit.execute({ range: 'p1', transpose: 2 }, s2)
       assert.equal(library.getSong(savedSongId).notes[0].midi, 60, 'original library song untouched')
 
       // save with explicit songId overwrites that library song in place (same id, count unchanged).
@@ -3543,7 +3566,7 @@ try {
       )
       assert.equal(canvasMod.readCanvas(sessionId).sourceNoteOffset, 0, 'save folds the loaded slice into the record and drops the offset')
       // A later plain save tracks the same annotations on the record's own note numbering.
-      await byName.canvas_edit.execute({ range: 'p1', transpose: 1 }, sPart)
+      await byName.svs_canvas_edit.execute({ range: 'p1', transpose: 1 }, sPart)
       await byName.svs_canvas.execute({ action: 'save' }, sPart)
       assert.deepEqual(
         library.getSong(copy.id).annotations.map((annotation) => `${annotation.line}:${annotation.text}`),
@@ -3567,11 +3590,11 @@ try {
     state.tags = Array.from({ length: 12 }, () => '主歌')
     canvasMod.writeCanvas(state)
 
-    const edited = await byName.canvas_edit.execute({
+    const edited = await byName.svs_canvas_edit.execute({
       edits: [
-        { old_string: '@0 [主歌] | 音: C4:1 C4:1 C4:1 C4:1', new_string: '@0 [主歌] | 音: D4:1 C4:1 C4:1 C4:1' },
-        // A gutter-prefixed old_string copied straight from canvas_read is accepted.
-        { old_string: '12→ @44 [主歌] | 音: C4:1 C4:1 C4:1 C4:1', new_string: '@44 [主歌] | 音: E4:1 C4:1 C4:1 C4:1' },
+        { oldString: '@0 [主歌] | 音: C4:1 C4:1 C4:1 C4:1', newString: '@0 [主歌] | 音: D4:1 C4:1 C4:1 C4:1' },
+        // A gutter-prefixed oldString copied straight from svs_canvas_read is accepted.
+        { oldString: '12→ @44 [主歌] | 音: C4:1 C4:1 C4:1 C4:1', newString: '@44 [主歌] | 音: E4:1 C4:1 C4:1 C4:1' },
       ],
     }, sMulti)
     assert.match(edited.view, /^1→ @0 \[主歌\] \| 音: D4:1 C4:1 C4:1 C4:1 \| 词: 风 风 风 风$/m)
@@ -3580,18 +3603,18 @@ try {
     assert.equal('range' in edited, false)
 
     // A single top-level replacement echoes only that line.
-    const single = await byName.canvas_edit.execute({
-      old_string: '@8 [主歌] | 音: C4:1 C4:1 C4:1 C4:1',
-      new_string: '@8 [主歌] | 音: F4:1 C4:1 C4:1 C4:1',
+    const single = await byName.svs_canvas_edit.execute({
+      oldString: '@8 [主歌] | 音: C4:1 C4:1 C4:1 C4:1',
+      newString: '@8 [主歌] | 音: F4:1 C4:1 C4:1 C4:1',
     }, sMulti)
     assert.match(single.view, /^3→ @8 \[主歌\] \| 音: F4:1 C4:1 C4:1 C4:1/m)
     assert.doesNotMatch(single.view, /^1→ @0/m)
 
-    // Rewrite the canvas with an old stamp: canvas_read flags the stale draft and
+    // Rewrite the canvas with an old stamp: svs_canvas_read flags the stale draft and
     // a different-title melody refuses to append before calling the service.
     const staleAt = new Date(Date.now() - 30 * 3_600_000).toISOString()
     writeFileSync(canvasMod.canvasPath(sessionId), JSON.stringify({ ...state, updatedAt: staleAt }), 'utf8')
-    const shown = await byName.canvas_read.execute({}, sMulti)
+    const shown = await byName.svs_canvas_read.execute({}, sMulti)
     assert.match(shown.view, /最后修改于约 30 小时前/)
     const originalFetch = globalThis.fetch
     let melodyCalls = 0
@@ -3628,23 +3651,23 @@ try {
     finalLines[5] = '@32 [副歌] | 音: F4:0.5 F4:0.5 G4:0.5 A4:0.75 B4:0.25 A4:0.5 G4:0.5 E4:3.5 | 词: 把 眼 泪 藏 进 - 风 里'
     finalLines[6] = '@40 [副歌] | 音: F4:0.5 F4:0.5 A4:0.5 C5:0.75 B4:0.25 A4:0.5 G4:0.5 E4:0.5 E4:0.25 G4:0.5 R:0.25 F4:2.5 E4:0.5 | 词: 挥 着 手 没 能 - 喊 出 你 - 名 字'
 
-    // Seed one line, then expand it into the 8-line sheet through a multi-line new_string.
+    // Seed one line, then expand it into the 8-line sheet through a multi-line newString.
     const seed = canvasMod.createCanvas({ session: sessionId, title: '站台晚风', bpm: 76, language: 'zh' })
     seed.notes = [{ midi: 60, pitch: 'C4', start: 0, dur: 1, syllable: '占', pinyin: 'zhan', groupId: 'g1' }]
     seed.breaks = []
     seed.tags = ['主歌']
     const seeded = canvasMod.applyCanvasTextEdits(seed, {
-      edits: [{ old_string: '@0 [主歌] | 音: C4:1 | 词: 占', new_string: preLines.join('\n') }],
+      edits: [{ oldString: '@0 [主歌] | 音: C4:1 | 词: 占', newString: preLines.join('\n') }],
     })
-    assert.deepEqual(seeded.changedLines, [1, 2, 3, 4, 5, 6, 7, 8], 'multi-line new_string inserts lines and echoes them all')
+    assert.deepEqual(seeded.changedLines, [1, 2, 3, 4, 5, 6, 7, 8], 'multi-line newString inserts lines and echoes them all')
     seed.notes.forEach((note, index) => { note.pinyin = `p${index}` })
     canvasMod.writeCanvas(seed)
 
-    const result = await byName.canvas_edit.execute({
+    const result = await byName.svs_canvas_edit.execute({
       edits: [
-        { old_string: 'G3:0.5 A3:0.5 | 词: 像 不 肯', new_string: 'G3:0.5 A3:2.5 | 词: 像 不 肯' },
-        { old_string: 'G4:0.5 E4:0.5 | 词: 把 眼 泪', new_string: 'G4:0.5 E4:3.5 | 词: 把 眼 泪' },
-        { old_string: 'F4:0.75 R:1.75 E4:0.5', new_string: 'F4:2.5 E4:0.5' },
+        { oldString: 'G3:0.5 A3:0.5 | 词: 像 不 肯', newString: 'G3:0.5 A3:2.5 | 词: 像 不 肯' },
+        { oldString: 'G4:0.5 E4:0.5 | 词: 把 眼 泪', newString: 'G4:0.5 E4:3.5 | 词: 把 眼 泪' },
+        { oldString: 'F4:0.75 R:1.75 E4:0.5', newString: 'F4:2.5 E4:0.5' },
       ],
     }, sReplay)
     const edited = canvasMod.readCanvas(sessionId)
@@ -3665,7 +3688,7 @@ try {
     assert.equal(edited.notes[70].start, 48.5)
   })
 
-  await check('canvas editor: unique match, replace_all, batch rollback, overlap guard, transpose/shift', async () => {
+  await check('canvas editor: unique match, replaceAll, batch rollback, overlap guard, transpose/shift', async () => {
     const canvasMod = await import('../core/canvas.js')
     const sessionId = 'canvas-editor-semantics'
     const sEdit = { signal: new AbortController().signal, agent: { id: sessionId } }
@@ -3682,21 +3705,21 @@ try {
       return JSON.stringify(rest)
     }
 
-    // Duplicate old_string is rejected without touching the canvas or snapshots.
+    // Duplicate oldString is rejected without touching the canvas or snapshots.
     const base = snapshot()
-    await assert.rejects(() => byName.canvas_edit.execute({ old_string: 'C4:1', new_string: 'D4:1' }, sEdit), /出现 8 次/)
+    await assert.rejects(() => byName.svs_canvas_edit.execute({ oldString: 'C4:1', newString: 'D4:1' }, sEdit), /出现 8 次/)
     assert.equal(snapshot(), base, 'failed edit must not touch the canvas')
     // Batch atomicity: first edit is valid, second is missing -> nothing applies.
-    await assert.rejects(() => byName.canvas_edit.execute({
+    await assert.rejects(() => byName.svs_canvas_edit.execute({
       edits: [
-        { old_string: '@0 [主歌] | 音: C4:1 C4:1', new_string: '@0 [主歌] | 音: D4:1 C4:1' },
-        { old_string: '不存在片段', new_string: 'x' },
+        { oldString: '@0 [主歌] | 音: C4:1 C4:1', newString: '@0 [主歌] | 音: D4:1 C4:1' },
+        { oldString: '不存在片段', newString: 'x' },
       ],
-    }, sEdit), /第 2 条编辑未找到 old_string/)
+    }, sEdit), /第 2 条编辑未找到 oldString/)
     assert.equal(snapshot(), base, 'failed batch must roll back everything')
     await assert.rejects(() => byName.svs_canvas.execute({ action: 'show' }, sEdit), /must be one of.*load.*undo.*clear.*save|未知 action/)
-    // replace_all replaces every identical line; one snapshot covers the batch.
-    const replaced = await byName.canvas_edit.execute({ old_string: 'C4:1 C4:1', new_string: 'E4:1 E4:1', replace_all: true }, sEdit)
+    // replaceAll replaces every identical line; one snapshot covers the batch.
+    const replaced = await byName.svs_canvas_edit.execute({ oldString: 'C4:1 C4:1', newString: 'E4:1 E4:1', replaceAll: true }, sEdit)
     assert.equal(canvasMod.readCanvas(sessionId).notes.filter((note) => note.midi === 64).length, 8)
     assert.equal(canvasMod.readCanvas(sessionId).snapshots.length, 1)
     assert.match(replaced.view, /^1→ .*E4:1 E4:1/m)
@@ -3704,34 +3727,34 @@ try {
     assert.equal(canvasMod.readCanvas(sessionId).snapshots.length, 0)
 
     // Lengthening line 1 past line 2's @start is rejected rather than silently moving line 2.
-    await assert.rejects(() => byName.canvas_edit.execute({
-      old_string: '@0 [主歌] | 音: C4:1 C4:1 | 词: 风 风', new_string: '@0 [主歌] | 音: C4:1 C4:5 | 词: 风 风',
+    await assert.rejects(() => byName.svs_canvas_edit.execute({
+      oldString: '@0 [主歌] | 音: C4:1 C4:1 | 词: 风 风', newString: '@0 [主歌] | 音: C4:1 C4:5 | 词: 风 风',
     }, sEdit), /第 1 行末音结束于拍 6，越过第 2 行起拍 @4/)
     assert.equal(snapshot(), base)
 
     // Explicit @ edit and line deletion/insertion work through plain text replacement.
-    const moved = await byName.canvas_edit.execute({
-      old_string: '@4 [主歌] | 音: C4:1 C4:1 | 词: 风 风',
-      new_string: '@5 [主歌] | 音: C4:1 C4:1 | 词: 风 风',
+    const moved = await byName.svs_canvas_edit.execute({
+      oldString: '@4 [主歌] | 音: C4:1 C4:1 | 词: 风 风',
+      newString: '@5 [主歌] | 音: C4:1 C4:1 | 词: 风 风',
     }, sEdit)
     assert.match(moved.view, /^2→ @5 \[主歌\]/m)
     assert.equal(canvasMod.readCanvas(sessionId).notes[2].start, 5)
-    const removed = await byName.canvas_edit.execute({
-      old_string: '\n@12 [主歌] | 音: C4:1 C4:1 | 词: 风 风',
-      new_string: '',
+    const removed = await byName.svs_canvas_edit.execute({
+      oldString: '\n@12 [主歌] | 音: C4:1 C4:1 | 词: 风 风',
+      newString: '',
     }, sEdit)
     assert.equal(canvasMod.readCanvas(sessionId).notes.length, 6)
     assert.match(removed.view, /^3→ @8 /m, 'after deleting line 4, the third line keeps its source and is echoed')
-    const inserted = await byName.canvas_edit.execute({
-      old_string: '@0 [主歌] | 音: C4:1 C4:1 | 词: 风 风',
-      new_string: '@0 [主歌] | 音: C4:1 C4:1 | 词: 风 风\n@2 [主歌] | 音: D4:1 D4:1 | 词: 风 风',
+    const inserted = await byName.svs_canvas_edit.execute({
+      oldString: '@0 [主歌] | 音: C4:1 C4:1 | 词: 风 风',
+      newString: '@0 [主歌] | 音: C4:1 C4:1 | 词: 风 风\n@2 [主歌] | 音: D4:1 D4:1 | 词: 风 风',
     }, sEdit)
     assert.match(inserted.view, /^2→ @2 \[主歌\] \| 音: D4:1 D4:1 \| 词: 风 风/m)
     assert.equal(canvasMod.readCanvas(sessionId).tags.length, 4)
 
     // transpose / shift touch only the selected range, echo changed lines, reject overlap/mixing.
     const beforeTransform = JSON.stringify(canvasMod.readCanvas(sessionId).notes)
-    const transposed = await byName.canvas_edit.execute({ range: '2..3', transpose: -2 }, sEdit)
+    const transposed = await byName.svs_canvas_edit.execute({ range: '2..3', transpose: -2 }, sEdit)
     const afterTranspose = canvasMod.readCanvas(sessionId)
     assert.equal(afterTranspose.notes[0].midi, 60, 'line 1 untouched by transpose range 2..3')
     assert.equal(afterTranspose.notes[2].midi, 60, 'inserted D4 in line 2 transposed -2')
@@ -3743,12 +3766,12 @@ try {
     assert.match(transposed.view, /^3→ /m)
     assert.doesNotMatch(transposed.view, /^1→ /m)
     assert.doesNotMatch(transposed.view, /^4→ /m)
-    const shifted = await byName.canvas_edit.execute({ range: '4', shift: 0.5 }, sEdit)
+    const shifted = await byName.svs_canvas_edit.execute({ range: '4', shift: 0.5 }, sEdit)
     assert.equal(canvasMod.readCanvas(sessionId).notes[6].start, 8.5)
     assert.match(shifted.view, /^4→ @8\.5 /m)
-    await assert.rejects(() => byName.canvas_edit.execute({ range: '2', shift: -5 }, sEdit), /小于 0 拍/)
-    await assert.rejects(() => byName.canvas_edit.execute({
-      old_string: '@0 [主歌] | 音: C4:1 C4:1', new_string: '@0 [主歌] | 音: D4:1 C4:1', transpose: 2,
+    await assert.rejects(() => byName.svs_canvas_edit.execute({ range: '2', shift: -5 }, sEdit), /小于 0 拍/)
+    await assert.rejects(() => byName.svs_canvas_edit.execute({
+      oldString: '@0 [主歌] | 音: C4:1 C4:1', newString: '@0 [主歌] | 音: D4:1 C4:1', transpose: 2,
     }, sEdit), /不能在同一次调用里混用/)
     assert.notEqual(JSON.stringify(canvasMod.readCanvas(sessionId).notes), beforeTransform)
   })
@@ -3837,10 +3860,10 @@ try {
     })
     try {
       choose('bank-a')
-      const first = await singAndCollect({ songId: song.id, lines: lineEntries(), language: 'zh' })
+      const first = await singAndCollect({ songId: song.id, syllableLines: lineEntries(), language: 'zh' })
       assert.equal(first.status, 'ready')
       choose('bank-b')
-      const second = await singAndCollect({ songId: song.id, lines: lineEntries(), language: 'zh' })
+      const second = await singAndCollect({ songId: song.id, syllableLines: lineEntries(), language: 'zh' })
       assert.equal(second.status, 'ready')
       assert.notEqual(second.jobId, first.jobId)
       assert.deepEqual([...new Set(singers)], ['bank-a', 'bank-b'])
@@ -3858,11 +3881,11 @@ try {
     published.registerSynth(nearly)
     try {
       library.writeConfig({ synthProvider: 'short' })
-      const lost = await singAndCollect({ songId: song.id, lines: lineEntries(), language: 'zh' })
+      const lost = await singAndCollect({ songId: song.id, syllableLines: lineEntries(), language: 'zh' })
       assert.match(lost.warning, /the audio covers 1\.0s of the 7\.0s score, so the service may have dropped rests/)
       // A little under the score is an ordinary release, not a lost rest.
       library.writeConfig({ synthProvider: 'nearly' })
-      const kept = await singAndCollect({ songId: song.id, lines: lineEntries(), language: 'zh' })
+      const kept = await singAndCollect({ songId: song.id, syllableLines: lineEntries(), language: 'zh' })
       assert.equal(kept.warning, undefined)
     } finally {
       library.writeConfig({ synthProvider: 'mock' })
@@ -3935,7 +3958,7 @@ try {
   })
   await check('selecting a new provider routes singing through it', async () => {
     library.writeConfig({ synthProvider: 'thirdparty' })
-    const value = await singAndCollect({ songId: song.id, lines: lineEntries(), language: 'en' })
+    const value = await singAndCollect({ songId: song.id, syllableLines: lineEntries(), language: 'en' })
     assert.equal(value.status, 'ready')
     assert.equal(value.provider, 'thirdparty')
     assert.equal(value.url, 'https://example.test/rendered.mp3')
@@ -3980,7 +4003,7 @@ try {
   }
 
   library.writeConfig({ synthProvider: 'gated' })
-  await check('svs_sing sings a cached library song without lines and names missing lines otherwise', async () => {
+  await check('svs_sing sings a cached library song without syllableLines and names missing lines otherwise', async () => {
     const cached = await byName.svs_sing.execute({ songId: song.id, language: 'zh' }, { signal: openSignal() })
     assert.equal(cached.status, 'pending', JSON.stringify(cached))
     const fresh = JSON.parse(await run('compose --json', JSON.stringify({ title: 'Uncached Lines', bpm: 100, lines: [{ notes: 'C4:1 D4:1', lyrics: '晚 风' }] })))
@@ -3995,18 +4018,18 @@ try {
   })
   let pendingJobId = ''
   await check('svs_sing immediately answers pending with a unique jobId', async () => {
-    const value = await byName.svs_sing.execute({ songId: song.id, lines: lineEntries(), language: 'zh' }, { signal: openSignal() })
+    const value = await byName.svs_sing.execute({ songId: song.id, syllableLines: lineEntries(), language: 'zh' }, { signal: openSignal() })
     assert.equal(value.status, 'pending', JSON.stringify(value))
     assert.match(value.jobId, /^j_[a-z0-9]+_[0-9a-f]{8}$/)
     pendingJobId = value.jobId
   })
   await check('the same request reuses the running job', async () => {
-    const value = await byName.svs_sing.execute({ songId: song.id, lines: lineEntries(), language: 'zh' }, { signal: openSignal() })
+    const value = await byName.svs_sing.execute({ songId: song.id, syllableLines: lineEntries(), language: 'zh' }, { signal: openSignal() })
     assert.equal(value.jobId, pendingJobId)
   })
   await check('a finished job is announced through the dsh agent with its jobId', async () => {
     /** @type {any[]} */ const steers = []
-    const value = await byName.svs_sing.execute({ songId: song.id, lines: lineEntries(), language: 'zh' }, {
+    const value = await byName.svs_sing.execute({ songId: song.id, syllableLines: lineEntries(), language: 'zh' }, {
       signal: openSignal(),
       agent: { steer: (message) => { steers.push(message) } },
     })
@@ -4029,14 +4052,14 @@ try {
     assert.ok(text.includes('https://example.test/gated.mp3'))
   })
   await check('a settled render is reused instead of rendered again', async () => {
-    const value = await byName.svs_sing.execute({ songId: song.id, lines: lineEntries(), language: 'zh' }, { signal: openSignal() })
+    const value = await byName.svs_sing.execute({ songId: song.id, syllableLines: lineEntries(), language: 'zh' }, { signal: openSignal() })
     assert.equal(value.status, 'ready')
     assert.equal(value.jobId, pendingJobId)
     assert.equal(value.url, 'https://example.test/gated.mp3')
   })
   await check('a different request starts a different job', async () => {
     resetGate()
-    const value = await byName.svs_sing.execute({ songId: song.id, range: 'p1', lines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }], language: 'zh' }, { signal: openSignal() })
+    const value = await byName.svs_sing.execute({ songId: song.id, range: 'p1', syllableLines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }], language: 'zh' }, { signal: openSignal() })
     assert.equal(value.status, 'pending')
     assert.notEqual(value.jobId, pendingJobId)
     openGate()
@@ -4044,7 +4067,7 @@ try {
   await check('a different syllable sequence starts a different job', async () => {
     resetGate()
     const alt = lineEntries().map((entry, idx) => idx === 1 ? { ...entry, syllables: syllablesOf(song.lines[1].notes - 1) + ' ha' } : entry)
-    const value = await byName.svs_sing.execute({ songId: song.id, lines: alt, language: 'zh' }, { signal: openSignal() })
+    const value = await byName.svs_sing.execute({ songId: song.id, syllableLines: alt, language: 'zh' }, { signal: openSignal() })
     assert.equal(value.status, 'pending')
     assert.notEqual(value.jobId, pendingJobId)
     openGate()
@@ -4055,7 +4078,7 @@ try {
   await check('a provider failure wakes the dsh agent and fails svs audio', async () => {
     library.writeConfig({ synthProvider: 'broken' })
     /** @type {any[]} */ const steers = []
-    const submitted = await byName.svs_sing.execute({ songId: song.id, lines: lineEntries(), language: 'zh' }, {
+    const submitted = await byName.svs_sing.execute({ songId: song.id, syllableLines: lineEntries(), language: 'zh' }, {
       signal: openSignal(),
       agent: { steer: (message) => { steers.push(message) } },
     })
@@ -4180,12 +4203,14 @@ try {
   })
   await check('invoke rejects an unknown tool with the available names', async () => {
     await assert.rejects(() => embedded.invoke('svs_nope', {}), /unknown svs tool .*svs, svs_sing/)
+    await assert.rejects(() => embedded.invoke('canvas_read', {}), /unknown svs tool "canvas_read"/)
+    await assert.rejects(() => embedded.invoke('canvas_edit', {}), /unknown svs tool "canvas_edit"/)
   })
   await check('invoke reports a finished render through the settle hook', async () => {
     library.writeConfig({ synthProvider: 'gated' })
     resetGate()
     /** @type {any[]} */ const announced = []
-    const value = await embedded.invoke('svs_sing', { songId: song.id, lines: lineEntries(), language: 'zh' }, { onSettled: (ready) => { announced.push(ready) } })
+    const value = await embedded.invoke('svs_sing', { songId: song.id, syllableLines: lineEntries(), language: 'zh' }, { onSettled: (ready) => { announced.push(ready) } })
     assert.equal(value.status, 'pending')
     openGate()
     await settleWithin(() => announced.length > 0, 'the core settle hook')
@@ -4211,7 +4236,7 @@ try {
   await check('dispose aborts jobs started through the core', async () => {
     library.writeConfig({ synthProvider: 'gated' })
     resetGate()
-    const value = await embedded.invoke('svs_sing', { songId: song.id, range: 'p1', lines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }], language: 'zh' })
+    const value = await embedded.invoke('svs_sing', { songId: song.id, range: 'p1', syllableLines: [{ line: 1, syllables: syllablesOf(song.lines[0].notes) }], language: 'zh' })
     assert.equal(value.status, 'pending')
     const handle = embedded.jobs.get(value.jobId)
     embedded.dispose()
@@ -4478,7 +4503,7 @@ try {
   })
   await check('media route serves rendered bytes', async () => {
     library.writeConfig({ synthProvider: 'mock' })
-    const sung = await singAndCollect({ songId: song.id, lines: lineEntries(), language: 'zh' })
+    const sung = await singAndCollect({ songId: song.id, syllableLines: lineEntries(), language: 'zh' })
     const name = sung.url.split('/svs/media/')[1]
     assert.equal(name, `${sung.jobId}.wav`)
     const res = fakeResponse()
@@ -4887,7 +4912,7 @@ try {
     library.writeConfig({ synthProvider: 'mock' })
     const sung = await singAndCollect({
       songId: composedId,
-      lines: [{ line: 1, syllables: 'wan feng qing' }, { line: 2, syllables: 'chui guo le' }],
+      syllableLines: [{ line: 1, syllables: 'wan feng qing' }, { line: 2, syllables: 'chui guo le' }],
       language: 'zh',
     })
     assert.equal(sung.status, 'ready')
@@ -4903,7 +4928,7 @@ try {
     const sungVariant = await singAndCollect({
       songId: composedId,
       variantId: 'v1',
-      lines: [{ line: 1, syllables: 'wan feng qing' }, { line: 2, syllables: 'chui guo le' }],
+      syllableLines: [{ line: 1, syllables: 'wan feng qing' }, { line: 2, syllables: 'chui guo le' }],
       language: 'zh',
     })
     assert.equal(sungVariant.status, 'ready')
@@ -5204,17 +5229,17 @@ try {
     assert.deepEqual(JSON.parse(await run('guide list --json')).guides.map((guide) => guide.name), ['compose'])
   })
 
-  await check('CLI --read-only allows canvas_read but refuses canvas_edit', () => {
+  await check('CLI --read-only allows svs_canvas_read but refuses svs_canvas_edit', () => {
     const roDir = join(tempHome, 'readonly-canvas')
     const runTool = (name, input) => spawnSync(
       process.execPath,
       [join(root, 'bin', 'svs.mjs'), '--data-dir', roDir, 'tool', name, '--read-only'],
       { encoding: 'utf8', input: JSON.stringify(input) },
     )
-    const read = runTool('canvas_read', {})
+    const read = runTool('svs_canvas_read', {})
     assert.equal(read.status, 0, read.stderr || read.stdout)
     assert.match(read.stdout, /画布当前为空/)
-    const edit = runTool('canvas_edit', { old_string: 'x', new_string: 'y' })
+    const edit = runTool('svs_canvas_edit', { oldString: 'x', newString: 'y' })
     assert.notEqual(edit.status, 0)
     assert.match(edit.stderr + edit.stdout, /Read-only library/)
     const show = spawnSync(
@@ -5342,7 +5367,7 @@ try {
       songId: id,
       range: 'p1..p2',
       language: 'zh',
-      lines: [
+      syllableLines: [
         { line: 1, syllables: 'wan feng qing' },
         { line: 2, syllables: 'yue liang' },
       ],
@@ -5378,7 +5403,7 @@ try {
       variantId: 'v1',
       range: 'p2',
       language: 'zh',
-      lines: [{ line: 2, syllables: 'la la' }],
+      syllableLines: [{ line: 2, syllables: 'la la' }],
     })
     assert.equal(variantP2.status, 'ready')
     assert.equal(variantP2.notes, 2)
@@ -5403,7 +5428,7 @@ try {
       variantId: 'v1',
       range: 'p1',
       language: 'zh',
-      lines: [{ line: 1, syllables: 'la la la' }],
+      syllableLines: [{ line: 1, syllables: 'la la la' }],
     })
     assert.equal(variantP1.status, 'ready')
     assert.equal(variantP1.notes, 3)
@@ -5426,7 +5451,7 @@ try {
         return true
       },
     )
-    const updatedLine = await singAndCollect({ songId: id, language: 'zh', lines: [{ line: 1, syllables: 'xin ge ci' }] })
+    const updatedLine = await singAndCollect({ songId: id, language: 'zh', syllableLines: [{ line: 1, syllables: 'xin ge ci' }] })
     assert.equal(updatedLine.status, 'ready')
     assert.equal(updatedLine.notes, 5, 'no range: the whole song renders with line 2 reused from cache')
     const afterLyricsUpdate = await singAndCollect({ songId: id, language: 'zh' })
@@ -5443,7 +5468,7 @@ try {
         return true
       },
     )
-    const updatedLine2 = await singAndCollect({ songId: id, language: 'zh', lines: [{ line: 2, syllables: 'yue liang' }] })
+    const updatedLine2 = await singAndCollect({ songId: id, language: 'zh', syllableLines: [{ line: 2, syllables: 'yue liang' }] })
     assert.equal(updatedLine2.status, 'ready')
     assert.equal(updatedLine2.notes, 5, 'no range: the whole song renders with line 1 reused from cache')
     const afterNoteUpdate = await singAndCollect({ songId: id, language: 'zh' })
@@ -5465,7 +5490,7 @@ try {
       [join(root, 'bin', 'svs.mjs'), '--data-dir', library.svsHome(), 'tool', 'svs_sing', '--read-only'],
       {
         encoding: 'utf8',
-        input: JSON.stringify({ songId: roId, language: 'zh', lines: [{ line: 1, syllables: 'wan feng' }] }),
+        input: JSON.stringify({ songId: roId, language: 'zh', syllableLines: [{ line: 1, syllables: 'wan feng' }] }),
       },
     )
     assert.equal(child.status, 0, child.stderr || child.stdout)
@@ -5508,7 +5533,7 @@ try {
       songId: mixedId,
       range: 'p1..p2',
       language: 'zh',
-      lines: [
+      syllableLines: [
         { line: 1, syllables: 'wan feng' },
         { line: 2, syllables: 'la li lu', language: 'en' },
       ],
@@ -5519,13 +5544,13 @@ try {
     assert.deepEqual(mixedNotes.map((note) => note.syllable), ['wan', 'feng', 'la', 'li', 'lu'])
     assert.deepEqual(mixedNotes.map((note) => note.language ?? ''), ['', '', 'en', 'en', 'en'])
     assert.equal(lastCapture().language, 'zh')
-    // Line 2 written as English syllables needs no explicit lines: lexical fallback keeps its stored language.
+    // Line 2 written as English syllables needs no explicit syllableLines: lexical fallback keeps its stored language.
     synthRequests.length = 0
     const mixedLexical = await singAndCollect({
       songId: mixedId,
       range: 'all',
       language: 'zh',
-      lines: [{ line: 1, syllables: 'wan feng' }],
+      syllableLines: [{ line: 1, syllables: 'wan feng' }],
     })
     assert.equal(mixedLexical.status, 'ready')
     assert.equal(mixedLexical.notes, 5)
@@ -5665,7 +5690,7 @@ try {
       () => byName.svs_sing.execute({ canvas: true }, zhSession),
       /缺少已确认的演唱音节.*第 1 行（2 音 \/ 2 发声位）/,
     )
-    const edited = await byName.canvas_edit.execute({ syllables: [{ line: 1, syllables: 'wan feng' }] }, zhSession)
+    const edited = await byName.svs_canvas_edit.execute({ syllableLines: [{ line: 1, syllables: 'wan feng' }] }, zhSession)
     assert.match(edited.view, /1→ @0 /)
     const editedState = canvasRefactor.readCanvas(zhSessionId)
     assert.deepEqual(editedState.notes.map((note) => note.syllable), ['晚', '风'], 'syllable edits must not touch written lyrics')
@@ -5693,12 +5718,12 @@ try {
     const mixPath = canvasRefactor.canvasPath(mixSessionId)
     const mixBefore = readFileSync(mixPath, 'utf8')
     await assert.rejects(
-      () => byName.canvas_edit.execute({
-        old_string: '@0 [主歌] | 音: C4:1 | 词: 晚',
-        new_string: '@0 [主歌] | 音: C4:1 | 词: 风',
-        syllables: [{ line: 1, syllables: 'wan' }],
+      () => byName.svs_canvas_edit.execute({
+        oldString: '@0 [主歌] | 音: C4:1 | 词: 晚',
+        newString: '@0 [主歌] | 音: C4:1 | 词: 风',
+        syllableLines: [{ line: 1, syllables: 'wan' }],
       }, mixSession),
-      /不能在同一次调用里混用 syllables/,
+      /不能在同一次调用里混用 syllableLines/,
     )
     assert.equal(readFileSync(mixPath, 'utf8'), mixBefore)
     assert.equal(canvasRefactor.readCanvas(mixSessionId).snapshots.length, 0)
@@ -5721,7 +5746,7 @@ try {
     const firstLangSing = await singAndCollect({
       songId: langId,
       range: 'p1..p2',
-      lines: [
+      syllableLines: [
         { line: 1, syllables: 'wan feng' },
         { line: 2, syllables: 'mwun leung', language: 'en' },
       ],
@@ -5736,10 +5761,10 @@ try {
     assert.equal(replayLangSing.notes, 4)
     const replayNotes = singNotesOf(lastCapture())
     assert.deepEqual(replayNotes.map((note) => note.syllable), ['wan', 'feng', 'mwun', 'leung'])
-    assert.deepEqual(replayNotes.map((note) => note.language ?? ''), ['', '', 'en', 'en'], 'the confirmed line language replays without lines[].language')
+    assert.deepEqual(replayNotes.map((note) => note.language ?? ''), ['', '', 'en', 'en'], 'the confirmed line language replays without syllableLines[].language')
     assert.equal(lastCapture().language, 'zh')
 
-    // Canvas: svs_sing lines with a language override persist it on the line's notes.
+    // Canvas: svs_sing syllableLines with a language override persist it on the line's notes.
     const langCanvasId = 'refactor-canvas-language'
     const langCanvas = { signal: new AbortController().signal, agent: { id: langCanvasId } }
     writeCanvasState(langCanvasId, {
@@ -5756,7 +5781,7 @@ try {
       canvas: true,
       range: 'p2',
       language: 'zh',
-      lines: [{ line: 2, syllables: 'mwun leung', language: 'en' }],
+      syllableLines: [{ line: 2, syllables: 'mwun leung', language: 'en' }],
     }, langCanvas)
     assert.equal(canvasLineSing.status, 'ready')
     assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.language ?? ''), ['en', 'en'])
@@ -5768,9 +5793,9 @@ try {
     assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.syllable), ['wan', 'feng', 'mwun', 'leung'])
     assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.language ?? ''), ['', '', 'en', 'en'])
 
-    // canvas_edit syllables: a language equal to the canvas default drops the stored override;
+    // svs_canvas_edit syllableLines: a language equal to the canvas default drops the stored override;
     // a different language persists on the line's notes.
-    const cleared = await byName.canvas_edit.execute({ syllables: [{ line: 2, syllables: 'yue liang', language: 'zh' }] }, langCanvas)
+    const cleared = await byName.svs_canvas_edit.execute({ syllableLines: [{ line: 2, syllables: 'yue liang', language: 'zh' }] }, langCanvas)
     assert.match(cleared.view, /2→ /)
     assert.deepEqual(canvasRefactor.readCanvas(langCanvasId).notes.map((note) => note.language ?? ''), ['', '', '', ''])
     synthRequests.length = 0
@@ -5778,7 +5803,7 @@ try {
     assert.equal(canvasAfterClear.status, 'ready')
     assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.syllable), ['wan', 'feng', 'yue', 'liang'])
     assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.language ?? ''), ['', '', '', ''])
-    await byName.canvas_edit.execute({ syllables: [{ line: 2, syllables: 'moon leung', language: 'en' }] }, langCanvas)
+    await byName.svs_canvas_edit.execute({ syllableLines: [{ line: 2, syllables: 'moon leung', language: 'en' }] }, langCanvas)
     assert.deepEqual(canvasRefactor.readCanvas(langCanvasId).notes.map((note) => note.language ?? ''), ['', '', 'en', 'en'])
     synthRequests.length = 0
     const canvasEditSing = await singAndCollect({ canvas: true }, langCanvas)
@@ -5802,7 +5827,7 @@ try {
     const fragLangSing = await singAndCollect({
       fragmentId: storedLangFragment.id,
       range: 'p2',
-      lines: [{ line: 2, syllables: 'mwun leung', language: 'en' }],
+      syllableLines: [{ line: 2, syllables: 'mwun leung', language: 'en' }],
     }, fragLangSession)
     assert.equal(fragLangSing.status, 'ready')
     assert.deepEqual(fragmentsRefactor.readFragment(storedLangFragment.id, fragLangSessionId).notes.map((note) => note.language ?? ''), ['', 'en', 'en'])
@@ -5962,8 +5987,8 @@ try {
         /syllables 字符串仅用于 notes/,
       )
       await assert.rejects(
-        () => byName.svs_sing.execute({ notes: 'C4:1', syllables: 'do', bpm: 120, lines: [{ line: 1, syllables: 'do' }] }, inlineSession),
-        /不接受 lines/,
+        () => byName.svs_sing.execute({ notes: 'C4:1', syllables: 'do', bpm: 120, syllableLines: [{ line: 1, syllables: 'do' }] }, inlineSession),
+        /不接受 syllableLines/,
       )
     } finally {
       library.writeConfig({ synthProvider: previous })
@@ -6097,7 +6122,7 @@ try {
         fragmentId: fragment.fragmentId,
         range: 'p1..p2',
         language: 'zh',
-        lines: [
+        syllableLines: [
           { line: 1, syllables: 'yun kai feng' },
           { line: 2, syllables: 'shan shui' },
         ],
@@ -6138,9 +6163,9 @@ try {
         storedFragment.notes.map((note) => [note.midi, note.start, note.dur, note.syllable, note.pinyin]),
       )
       const sourceLine2 = fragment.source.split('\n')[1]
-      const editedFromSource = await byName.canvas_edit.execute({
-        old_string: sourceLine2,
-        new_string: '@3 [主歌] | 音: G4:1 A4:1 | 词: 江 湖',
+      const editedFromSource = await byName.svs_canvas_edit.execute({
+        oldString: sourceLine2,
+        newString: '@3 [主歌] | 音: G4:1 A4:1 | 词: 江 湖',
       }, fragSession)
       assert.match(editedFromSource.view, /2→ @3 \[主歌\] \| 音: G4:1 A4:1 \| 词: 江 湖/)
       const afterSourceEdit = canvasRefactor.readCanvas(fragSessionId)
@@ -6298,7 +6323,7 @@ try {
     const { createTools } = await import('../core/tools.js')
     const rawTools = createTools({ service: published, jobs: {} })
     const rawByName = Object.fromEntries(rawTools.map((tool) => [tool.name, tool]))
-    assert.deepEqual(Object.keys(rawByName).sort(), ['canvas_edit', 'canvas_read', 'svs', 'svs_canvas', 'svs_melody', 'svs_sing'])
+    assert.deepEqual(Object.keys(rawByName).sort(), ['svs', 'svs_canvas', 'svs_canvas_edit', 'svs_canvas_read', 'svs_melody', 'svs_sing'])
     const melodyRaw = rawByName.svs_melody
     assert.deepEqual(melodyRaw.parameters.required, ['title'])
     assert.equal(melodyRaw.parameters.additionalProperties, false)
@@ -6349,6 +6374,33 @@ try {
     assert.equal(convertedOutput.properties.fragmentId.required, true)
     const singParams = dshSchemaRefactor.toDshParameters(rawByName.svs_sing.parameters)
     assert.notEqual(singParams.songId?.required, true)
+  })
+
+  await check('tool schemas advertise svs_ tool names and camelCase parameter names only', async () => {
+    const { createTools } = await import('../core/tools.js')
+    const rawTools = createTools({ service: published, jobs: {} })
+    const rawByName = Object.fromEntries(rawTools.map((tool) => [tool.name, tool]))
+    for (const tool of rawTools) {
+      assert.match(tool.name, /^svs(?:_[a-z][a-z0-9]*)*$/)
+      collectSchemaNodes(tool.parameters, (node) => {
+        if (node.properties === undefined || typeof node.properties !== 'object') return
+        for (const key of Object.keys(node.properties)) {
+          assert.match(key, /^[a-z][a-zA-Z0-9]*$/, `${tool.name} parameter ${key} must be camelCase`)
+        }
+      })
+    }
+    const singProps = rawByName.svs_sing.parameters.properties
+    assert.equal(singProps.syllableLines.type, 'array')
+    assert.equal(singProps.lines, undefined)
+    const editProps = rawByName.svs_canvas_edit.parameters.properties
+    assert.equal(editProps.oldString.type, 'string')
+    assert.equal(editProps.newString.type, 'string')
+    assert.equal(editProps.replaceAll.type, 'boolean')
+    assert.equal(editProps.syllableLines.type, 'array')
+    for (const retired of ['old_string', 'new_string', 'replace_all', 'syllables']) {
+      assert.equal(editProps[retired], undefined, `svs_canvas_edit must not advertise ${retired}`)
+    }
+    assert.deepEqual(Object.keys(editProps.edits.items.properties).sort(), ['newString', 'oldString', 'replaceAll'])
   })
 
   library.writeConfig({

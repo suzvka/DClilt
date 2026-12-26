@@ -92,6 +92,10 @@ library.putSong(song)
 /* ------------------------------------------------------------------- checks */
 
 const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]))
+assert.deepEqual(Object.keys(byName).sort(), ['svs', 'svs_canvas', 'svs_canvas_edit', 'svs_canvas_read', 'svs_melody', 'svs_sing'])
+for (const tool of tools) {
+  assert.match(tool.name, /^svs(?:_[a-z][a-z0-9]*)*$/, `${tool.name} must live in the svs_* family`)
+}
 assert.equal(typeof routes[0].auth, 'function', 'DSH 0.3 route auth rule must be declared')
 assert.equal(routes[0].auth({ headers: { host: '127.0.0.1:3080' } }), 'anonymous')
 assert.equal(routes[0].auth({ headers: { host: 'voice.example' } }), 'required')
@@ -138,12 +142,12 @@ const singLines = song.lines.map((line, index) => ({
   line: index + 1,
   syllables: Array.from({ length: line.last - line.first + 1 }, () => 'la').join(' '),
 }))
-const submitted = await byName.svs_sing.execute({ songId: song.id, lines: singLines, language: 'zh' }, { signal })
+const submitted = await byName.svs_sing.execute({ songId: song.id, syllableLines: singLines, language: 'zh' }, { signal })
 contract(byName.svs_sing, submitted)
-contract(byName.svs_sing, await byName.svs_sing.execute({ songId: song.id, lines: singLines }, { signal }))
+contract(byName.svs_sing, await byName.svs_sing.execute({ songId: song.id, syllableLines: singLines }, { signal }))
 // Non-integer etaSeconds on a real async pending result: estimateSeconds rounds to 0.1s.
 const floatSong = JSON.parse((await run('compose --json', JSON.stringify({ title: 'Contract Float ETA', bpm: 96, lines: [{ notes: 'C4:1 D4:1 E4:2', lyrics: '啦 啦 啦' }] }))).output)
-const floatSubmitted = await byName.svs_sing.execute({ songId: floatSong.songId, lines: [{ line: 1, syllables: 'la la la' }] }, { signal })
+const floatSubmitted = await byName.svs_sing.execute({ songId: floatSong.songId, syllableLines: [{ line: 1, syllables: 'la la la' }] }, { signal })
 assert.equal(floatSubmitted.status, 'pending')
 assert.ok(!Number.isInteger(floatSubmitted.etaSeconds), `expected fractional etaSeconds, got ${floatSubmitted.etaSeconds}`)
 contract(byName.svs_sing, floatSubmitted)
@@ -192,7 +196,7 @@ assert.equal('songId' in melodyResult, false)
 assert.equal(melodyResult.lineCount, 1)
 assert.equal(melodyResult.noteCount, 3)
 assert.match(melodyResult.fragmentId, /^fr_/)
-assert.match((await byName.canvas_read.execute({}, {})).view, /晚 - 风/)
+assert.match((await byName.svs_canvas_read.execute({}, {})).view, /晚 - 风/)
 assert.ok(melodyResult.writtenRange)
 // Model svs tool refuses edit/compose/lyrics update.
 await assert.rejects(() => byName.svs.execute({ command: 'edit ' + song.id }, {}), /画布/)
@@ -257,16 +261,16 @@ try {
   library.writeConfig({ providers: previousProviders })
 }
 assert.equal(library.readLibrary().songs.length, beforeCount)
-contract(byName.canvas_read, await byName.canvas_read.execute({}, cs))
-contract(byName.canvas_read, await byName.canvas_read.execute({ range: 'p1' }, cs))
-contract(byName.canvas_edit, await byName.canvas_edit.execute({
-  edits: [{ old_string: '词: 晚 - 风', new_string: '词: 月 - 明' }],
+contract(byName.svs_canvas_read, await byName.svs_canvas_read.execute({}, cs))
+contract(byName.svs_canvas_read, await byName.svs_canvas_read.execute({ range: 'p1' }, cs))
+contract(byName.svs_canvas_edit, await byName.svs_canvas_edit.execute({
+  edits: [{ oldString: '词: 晚 - 风', newString: '词: 月 - 明' }],
 }, cs))
-contract(byName.canvas_edit, await byName.canvas_edit.execute({
-  syllables: [{ line: 1, syllables: 'wan feng' }],
+contract(byName.svs_canvas_edit, await byName.svs_canvas_edit.execute({
+  syllableLines: [{ line: 1, syllables: 'wan feng' }],
 }, cs))
 contract(byName.svs_sing, await byName.svs_sing.execute({ canvas: true }, cs))
-contract(byName.canvas_edit, await byName.canvas_edit.execute({ bpm: 91 }, cs))
+contract(byName.svs_canvas_edit, await byName.svs_canvas_edit.execute({ bpm: 91 }, cs))
 contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'undo' }, cs))
 contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'apply', fragmentId: fragmentMelody.fragmentId }, cs))
 contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'undo' }, cs))
@@ -279,7 +283,7 @@ library.writeConfig({ synthProvider: 'mock' })
 await byName.svs_canvas.execute({ action: 'clear' }, cs)
 contract(byName.svs_canvas, await byName.svs_canvas.execute({ action: 'load', songId: song.id }, cs))
 const cLines = song.lines.map((l, i) => ({ line: i + 1, syllables: Array.from({ length: l.last - l.first + 1 }, () => 'la').join(' ') }))
-contract(byName.svs_sing, await byName.svs_sing.execute({ canvas: true, lines: cLines }, cs))
+contract(byName.svs_sing, await byName.svs_sing.execute({ canvas: true, syllableLines: cLines }, cs))
 contract(byName.svs_sing, await byName.svs_sing.execute({ canvas: true }, cs))
 
 // The other branches of the svs_sing union.

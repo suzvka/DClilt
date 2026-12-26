@@ -264,10 +264,10 @@ async def check(folder, port):
     ctx = SimpleNamespace(context=SimpleNamespace(event=event, agent_session=session_ref))
     sing = tools['svs_sing']
     svs_cli = tools['svs']
-    assert set(tools) == {'svs', 'svs_sing', 'canvas_read'}, tools
+    assert set(tools) == {'svs', 'svs_sing', 'svs_canvas_read'}, tools
     assert 'jobId' not in sing.parameters['properties']
-    assert 'lines' in sing.parameters['properties'], sing.parameters
-    assert {'songId', 'canvas', 'fragmentId', 'notes', 'syllables', 'bpm', 'meter', 'range', 'lines', 'language'} <= set(sing.parameters['properties']), sing.parameters
+    assert 'syllableLines' in sing.parameters['properties'], sing.parameters
+    assert {'songId', 'canvas', 'fragmentId', 'notes', 'syllables', 'bpm', 'meter', 'range', 'syllableLines', 'language'} <= set(sing.parameters['properties']), sing.parameters
     assert sing.parameters['required'] == []
     assert '作曲 skill' in sing.description and 'fragmentId' in sing.parameters['properties'], sing.description
     assert 'canvas' in sing.parameters['properties']
@@ -303,11 +303,11 @@ async def check(folder, port):
     assert not is_read(f'song delete {song} --yes')
 
     # Synchronous validation failure rejects immediately without waking.
-    await fails(sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'only_one'}], language='zh'), '第 1 行有 2 个音符')
+    await fails(sing.call(ctx, songId=song, syllableLines=[{'line': 1, 'syllables': 'only_one'}], language='zh'), '第 1 行有 2 个音符')
     assert len(wakeups) == 0
 
     # Async submit returns immediately with jobId; plugin does NOT auto-send.
-    submitted = await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh')
+    submitted = await sing.call(ctx, songId=song, syllableLines=[{'line': 1, 'syllables': 'la la'}], language='zh')
     assert '已提交' in submitted, submitted
     match = re.search(r'jobId:\s*(j_[a-z0-9]+_[0-9a-f]{8})', submitted)
     assert match is not None, submitted
@@ -366,7 +366,7 @@ async def check(folder, port):
 
     # Delivery permission and platform refusal fail the tool call.
     ctx.context.send_to_user = False
-    await fails(sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh'), '禁止发送音频')
+    await fails(sing.call(ctx, songId=song, syllableLines=[{'line': 1, 'syllables': 'la la'}], language='zh'), '禁止发送音频')
     await fails(svs_cli.call(ctx, command=f'audio {job_id} --mode file'), '禁止发送音频')
     ctx.context.send_to_user = True
     service.send_message = AsyncMock(return_value=False)
@@ -383,7 +383,7 @@ async def check(folder, port):
     # A render that misses the deadline wakes the agent with failure, and the child is gone.
     wakeups.clear()
     bot.wait = 30
-    timed = await sing.call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh')
+    timed = await sing.call(ctx, songId=song, syllableLines=[{'line': 1, 'syllables': 'la la'}], language='zh')
     assert '已提交' in timed, timed
     timed_id = re.search(r'jobId:\s*(j_[a-z0-9]+_[0-9a-f]{8})', timed).group(1)
     for _ in range(100):
@@ -404,8 +404,8 @@ async def check(folder, port):
     old = load(folder, legacy=True, data_dir=home)(old_service, {'wait_ms': 5000})
     assert [r.route for r in old_service.routes] == [
         f'/{PLUGIN_NAME}/rpc', f'/{PLUGIN_NAME}/analyze'], old_service.routes
-    assert set(old_tools) == {'svs', 'svs_sing', 'canvas_read'}, old_tools
-    old_res = await old_tools['svs_sing'].call(ctx, songId=song, lines=[{'line': 1, 'syllables': 'la la'}], language='zh')
+    assert set(old_tools) == {'svs', 'svs_sing', 'svs_canvas_read'}, old_tools
+    old_res = await old_tools['svs_sing'].call(ctx, songId=song, syllableLines=[{'line': 1, 'syllables': 'la la'}], language='zh')
     assert '合成完成' in old_res and 'audio ' in old_res, old_res
     assert old_service.send_message.await_count == 0
     old_id = re.search(r'jobId:\s*(j_[a-z0-9]+_[0-9a-f]{8})', old_res).group(1)
@@ -422,15 +422,15 @@ async def check(folder, port):
     # allow_writes unlocks the library's write verbs through svs.
     write_tools = {}
     writer = load(folder, data_dir=home)(host(write_tools), {'allow_writes': True, 'wait_ms': 5000})
-    assert set(write_tools) == {'svs', 'svs_melody', 'svs_sing', 'svs_canvas', 'canvas_read', 'canvas_edit'}, write_tools
+    assert set(write_tools) == {'svs', 'svs_melody', 'svs_sing', 'svs_canvas', 'svs_canvas_read', 'svs_canvas_edit'}, write_tools
     # Legacy edit / compose / lyrics update on the model svs tool redirect to the canvas.
     await fails(write_tools['svs'].call(ctx, command=f'edit {song} --name high --json'), '画布')
     await fails(write_tools['svs'].call(ctx, command='compose --json'), '画布')
     await fails(write_tools['svs'].call(ctx, command=f'lyrics update {song}'), '画布')
 
     # svs_melody writes into the session canvas via subprocess; library is untouched.
-    assert 'svs_melody' not in tools and 'svs_canvas' not in tools and 'canvas_edit' not in tools, 'read-only AstrBot instance must not register canvas write tools'
-    assert 'canvas_read' in default_tools, 'read-only AstrBot instance should expose canvas_read'
+    assert 'svs_melody' not in tools and 'svs_canvas' not in tools and 'svs_canvas_edit' not in tools, 'read-only AstrBot instance must not register canvas write tools'
+    assert 'svs_canvas_read' in default_tools, 'read-only AstrBot instance should expose svs_canvas_read'
     melody_tool = write_tools['svs_melody']
     assert melody_tool.execution_timeout >= 120 and {'lines', 'syllableCounts', 'target', 'syllables', 'range'} <= set(melody_tool.parameters['properties'])
     config_path = home / 'config.json'
@@ -446,14 +446,14 @@ async def check(folder, port):
         raw_melody = await melody_tool.call(
             ctx, title='桥接旋律段', lines=['晚风轻轻吹', '月亮慢慢睡'],
             intent={'section': 'verse', 'mood': 'positive', 'tempo': 92, 'key': 'C'}, seed=11)
-        # svs_melody canvas now returns its written-line view directly (no extra canvas_read turn needed).
+        # svs_melody canvas now returns its written-line view directly (no extra svs_canvas_read turn needed).
         assert isinstance(raw_melody, str) and '画布《桥接旋律段》' in raw_melody, raw_melody
         assert '词: 晚 - 风 轻' in raw_melody and '行拍区间' in raw_melody, raw_melody
         assert '片段 fr_' in raw_melody and 'seed ' in raw_melody, raw_melody
-        # canvas_read reads the same session's draft (not the anonymous empty session).
-        read_view = await write_tools['canvas_read'].call(ctx)
+        # svs_canvas_read reads the same session's draft (not the anonymous empty session).
+        read_view = await write_tools['svs_canvas_read'].call(ctx)
         assert '画布当前为空' not in read_view and '词: 晚 - 风 轻' in read_view, read_view
-        ranged_view = await write_tools['canvas_read'].call(ctx, range='p1')
+        ranged_view = await write_tools['svs_canvas_read'].call(ctx, range='p1')
         assert '1→' in ranged_view and '词: 晚 - 风 轻' in ranged_view, ranged_view
         listed_after = await write_tools['svs'].call(ctx, command='song list --json')
         count_after = len(json.loads(listed_after)['songs'] if 'songs' in json.loads(listed_after) else json.loads(listed_after))
@@ -468,9 +468,9 @@ async def check(folder, port):
         assert '词: 晚 - 风 轻' in fragment['source'], fragment['source']
         assert fragment['notes'][0]['pinyin'] == 'wan' and fragment['notes'][1]['pinyin'] == '-', fragment['notes']
 
-        # Canvas text edit (new_string replaces lyric tokens) and undo through the bridge.
-        edited_view = await write_tools['canvas_edit'].call(
-            ctx, old_string='词: 晚 - 风 轻', new_string='词: 夜 - 雨 声')
+        # Canvas text edit (newString replaces lyric tokens) and undo through the bridge.
+        edited_view = await write_tools['svs_canvas_edit'].call(
+            ctx, oldString='词: 晚 - 风 轻', newString='词: 夜 - 雨 声')
         assert '夜 - 雨 声' in edited_view, edited_view
         undone_view = await write_tools['svs_canvas'].call(ctx, action='undo')
         assert '晚 - 风 轻' in undone_view, undone_view
@@ -482,14 +482,14 @@ async def check(folder, port):
         # Another AstrBot session (different unified_msg_origin) has its own isolated canvas.
         ctx_other = SimpleNamespace(context=SimpleNamespace(
             event=SimpleNamespace(unified_msg_origin='test:group:99', role='member'), send_to_user=True))
-        other_view = await write_tools['canvas_read'].call(ctx_other)
+        other_view = await write_tools['svs_canvas_read'].call(ctx_other)
         assert '画布当前为空' in other_view, other_view
 
         # Canvas singing through AstrBot _submit_sing passes --session and caches pinyin.
         # Line 1 is 「晚 - 风 轻」(4 notes, 3 slots): only its singing slots are sent,
         # and the melisma "-" is filled in place automatically.
         sung1 = await write_tools['svs_sing'].call(
-            ctx, canvas=True, lines=[{'line': 1, 'syllables': 'wan feng qing'}, {'line': 2, 'syllables': 'yue liang man'}])
+            ctx, canvas=True, syllableLines=[{'line': 1, 'syllables': 'wan feng qing'}, {'line': 2, 'syllables': 'yue liang man'}])
         assert '已提交' in sung1, sung1
         sung2 = await write_tools['svs_sing'].call(ctx, canvas=True)
         assert 'jobId' in sung2, sung2
@@ -806,7 +806,7 @@ async def main():
         allowed = {'string', 'text', 'int', 'float', 'bool', 'list', 'file', 'object', 'template_list', 'dict'}
         assert all(item['type'] in allowed and item.get('description') for item in schema.values()), schema
         catalog = json.loads(archive.read('catalog.json'))
-        assert [tool['name'] for tool in catalog] == ['svs', 'svs_sing', 'svs_melody', 'svs_canvas', 'canvas_read', 'canvas_edit'], catalog
+        assert [tool['name'] for tool in catalog] == ['svs', 'svs_sing', 'svs_melody', 'svs_canvas', 'svs_canvas_read', 'svs_canvas_edit'], catalog
         assert all({'name', 'description', 'parameters'} <= set(tool) for tool in catalog)
         panel = archive.read('views/library/svs-panel.js').decode('utf-8')
         assert "customElements.define('svs-panel'" in panel
