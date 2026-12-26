@@ -82,6 +82,14 @@ StudioDoc v2 document and never touches DCsynth credentials.
   `beatNotes`/`withMergedCanvasNotes` helpers (which would clobber note ids and
   extension fields). `breaks` / `tags` / `annotations` are remapped server-side
   by surviving note ids unless explicit `breaks` are supplied.
+- **Confirmed syllables on open**: `getSong` (HTTP `/songs?id=` and the AstrBot
+  `song` op) fills each note's `pinyin` from the confirmed line cache (sidecar)
+  for lines that were already sung successfully, without persisting the copy.
+  The workbench surfaces `pinyin` as the sung syllable and prefers a valid
+  syllable over a Hanzi lyric. Opening and saving also give every syllable
+  carrier a unique `groupId` (old scores reused per-line ids across sections,
+  which omni-score would treat as melisma members) and close gaps inside a
+  melisma group so no rest splits the group.
 - **Segment render**: the server re-validates every request, maps each segment
   back to DCsynth wire notes (group carrier syllable, `-` for melisma tails,
   `SP`/`AP` for rests, per-note language overrides) and returns a WAV fitted to

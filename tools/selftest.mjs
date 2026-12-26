@@ -2121,7 +2121,10 @@ try {
   const docModel = await import('../web/editor-src/doc-model.js')
   const editorBackendModule = await import('../web/editor-src/backend.js')
   const { decodeWav: decodeWavPcm } = await import('../core/wav.js')
-  const { emptyCurves: omniEmptyCurves, defaultCurveStep: omniDefaultCurveStep } = await import('@yungui/omni-score')
+  const {
+    emptyCurves: omniEmptyCurves, defaultCurveStep: omniDefaultCurveStep,
+    resolveTimeline: omniResolveTimeline, splitSegments: omniSplitSegments, buildSegmentPayloadDetailed: omniBuildSegmentPayloadDetailed,
+  } = await import('@yungui/omni-score')
 
   await check('file-lock supports reentrant sync sections and times out on a live foreign lock', () => {
     const lockPath = join(tempHome, 'locks', 'unit-test.lock')
@@ -2423,13 +2426,117 @@ try {
     assert.equal(editorBackendModule.resolveDcliltSyllable('-', '', 'zh').unknown, true)
 
     const wavBytes = encodeWav(new Float32Array(4410).fill(0.25), 44100)
+    let renderBody = null
+    let renderOptions = null
     const backend = editorBackendModule.createEditorBackend({
-      renderSegment: async () => wavBytes,
+      renderSegment: async (body, options) => {
+        renderBody = body
+        renderOptions = options
+        return wavBytes
+      },
     })
-    const out = await backend.renderSegment({ segment: {}, payload: {}, config: {} })
+    const abort = new AbortController()
+    const out = await backend.renderSegment({ segment: {}, payload: {}, config: {}, signal: abort.signal })
+    assert.equal(renderBody.signal, undefined, 'render body must stay structured-cloneable (AstrBot bridge postMessage)')
+    assert.equal(renderOptions.signal, abort.signal, 'signal travels in the options argument only')
     assert.equal(out.sampleRate, 44100)
     assert.equal(out.samples.length, 4410)
     assert.equal(editorBackendModule.resolveDcliltSyllable.length >= 2, true)
+  })
+
+  await check('reused groupIds from old scores are made unique on load/save; "-" tails and merged members keep their group', async () => {
+    const docModule = await import('../core/document.js')
+    const collideDoc = {
+      version: 2, name: 'collide', tempo: 120, ticksPerBeat: 1000,
+      tracks: [{
+        id: 'vt_main', kind: 'vocal', language: 'zh',
+        notes: [
+          { id: 'a1', start: 0, length: 500, midi: 60, lyric: 'da', pinyin: '', groupId: 'g1' },
+          { id: 'a2', start: 500, length: 500, midi: 62, lyric: '-', pinyin: '', groupId: 'g1' },
+          { id: 'b1', start: 1000, length: 500, midi: 64, lyric: 'dao', pinyin: '', groupId: 'g1' },
+          { id: 'b2', start: 1500, length: 500, midi: 65, lyric: '-', pinyin: '', groupId: 'g1' },
+          { id: 'c1', start: 2000, length: 500, midi: 67, lyric: 'ji', pinyin: '', groupId: 'g2' },
+          { id: 'c2', start: 2500, length: 500, midi: 69, lyric: '', pinyin: '', groupId: 'g2' },
+        ],
+      }],
+    }
+    const savedDoc = docModule.normalizeScoreDoc(collideDoc)
+    assert.deepEqual(savedDoc.tracks[0].notes.map((n) => n.groupId), ['g1', 'g1', 'b1', 'b1', 'g2', 'g2'])
+    const again = docModule.normalizeScoreDoc(savedDoc)
+    assert.deepEqual(again.tracks[0].notes.map((n) => n.groupId), ['g1', 'g1', 'b1', 'b1', 'g2', 'g2'], 'group id normalization is idempotent')
+
+    const prepared = docModel.prepareEditorDoc(collideDoc, { title: 'collide', language: 'zh' })
+    assert.deepEqual(prepared.tracks[0].notes.map((n) => n.groupId), ['g1', 'g1', 'b1', 'b1', 'g2', 'g2'])
+
+    const gapped = docModel.prepareEditorDoc({
+      version: 2, name: 'gapped', tempo: 120, ticksPerBeat: 1000,
+      tracks: [{
+        id: 'vt_main', kind: 'vocal', language: 'zh',
+        notes: [
+          { id: 'a', start: 0, length: 600, midi: 60, lyric: 'shuo', pinyin: '', groupId: 'g1' },
+          { id: 'b', start: 601, length: 500, midi: 62, lyric: '-', pinyin: '', groupId: 'g1' },
+          { id: 'c', start: 1500, length: 500, midi: 64, lyric: 'nin', pinyin: '', groupId: 'g2' },
+        ],
+      }],
+    }, { title: 'gapped', language: 'zh' })
+    assert.equal(gapped.tracks[0].notes[0].length, 601, 'a gap inside a melisma group is closed so the tail stays in its group')
+    assert.equal(gapped.tracks[0].notes[2].start, 1500, 'gaps between groups are untouched')
+  })
+
+  await check('workbench resolves Hanzi lyrics via pinyin; editorSongView fills sidecar line syllables for playback', async () => {
+    const docModule = await import('../core/document.js')
+    const syllables = await import('../core/syllables.js')
+    const filledResolve = editorBackendModule.resolveDcliltSyllable('行', 'hang', 'zh')
+    assert.equal(filledResolve.unknown, false)
+    assert.equal(filledResolve.pinyin, 'hang')
+    assert.deepEqual(filledResolve.tokens, ['hang'])
+    assert.equal(editorBackendModule.resolveDcliltSyllable('行', '行', 'zh').unknown, true)
+
+    const id = 'sq_piano_sidecar'
+    const scoreDoc = docModule.studioDocFromNotes([
+      { id: 'n1', start: 0, length: 1000, midi: 60, lyric: '东' },
+      { id: 'n2', start: 1000, length: 1000, midi: 62, lyric: '-' },
+      { id: 'n3', start: 2000, length: 1000, midi: 64, lyric: '街' },
+    ], { name: 'sidecar', tempo: 120, ticksPerBeat: 1000, language: 'zh' })
+    const now = new Date().toISOString()
+    library.putSong({
+      id, title: 'sidecar', intro: '', language: 'zh', score: scoreDoc, breaks: [], annotations: [],
+      createdAt: now, updatedAt: now, manual: {}, formatVersion: 8, scorePath: `scores/${id}.osr`,
+    })
+    try {
+      const song = library.getSong(id)
+      const tokens = ['dong', '-', 'jie']
+      syllables.writeSyllableLines(id, undefined, [{
+        fingerprint: syllables.lineFingerprint(docModule.beatNotesOfDoc(song.score)),
+        syllables: tokens,
+        languages: ['zh', 'zh', 'zh'],
+      }])
+      const view = workspace.editorSongView(song)
+      assert.deepEqual(view.score.tracks[0].notes.map((n) => n.pinyin), tokens)
+      assert.deepEqual(view.notes.map((n) => n.pinyin), tokens)
+      assert.deepEqual(song.score.tracks[0].notes.map((n) => n.pinyin), ['', '', ''], 'stored score stays untouched')
+
+      const editorDoc = docModel.prepareEditorDoc(view.score, { title: 'sidecar', language: 'zh' })
+      const track = editorDoc.tracks[0]
+      const timeline = omniResolveTimeline(editorDoc, 0, 1 << 26, track.id)
+      const segments = omniSplitSegments(timeline, 0.2)
+      const resolve = (lyric, pinyin) => editorBackendModule.resolveDcliltSyllable(lyric, pinyin, 'zh')
+      const unknown = []
+      const sung = []
+      for (const segment of segments) {
+        const { payload } = omniBuildSegmentPayloadDetailed(segment, resolve, { language: 'zh', trackLanguage: 'zh' })
+        unknown.push(...payload.unknown)
+        const request = segmentRender.buildSegmentSynthRequest(segment, payload, {
+          bpm: editorDoc.tempo, ticksPerBeat: editorDoc.ticksPerBeat, language: 'zh', meter: [4, 4],
+        })
+        sung.push(...request.notes.filter((n) => n.role === 'sing').map((n) => n.syllable))
+      }
+      assert.deepEqual(unknown, [])
+      assert.deepEqual(sung, tokens)
+    } finally {
+      rmSync(syllables.syllableCachePath(id, undefined), { force: true })
+      library.removeSong(id)
+    }
   })
 
   await check('svs-api.mjs bridges canvases, score.save and optimistic conflicts', async () => {
@@ -6443,6 +6550,8 @@ try {
     assert.equal(osr.tempo, 120)
     assert.equal(osr.ticksPerBeat, 1000)
     assert.equal(vocalNotesOf(osr).length, 42)
+    assert.equal(vocalNotesOf(osr)[0].lyric, '呐')
+    assert.equal(vocalNotesOf(osr)[0].pinyin, 'na', 'placeholder lyric carries its confirmed syllable')
     assert.equal(stored.source.sha256, '4d1b0c0b18bb232515e019ff055e410f932031cac4bfce3aa37b74dbfe5cc4d7')
     assert.equal(existsSync(join(freshLibrary, 'sources', `${stored.source.sha256}.mid`)), true)
   })

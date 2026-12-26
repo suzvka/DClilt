@@ -24,7 +24,6 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createSvs, editSong, seedExamples } from './core/index.js'
-import { songView } from './core/document.js'
 import { midiFileName, songMidi } from './core/export/midi-exporter.js'
 import { clearMedia, getSong, listSongs, mediaPath, mediaUsage, readConfig, removeSong } from './core/library.js'
 import { toDshParameters, toDshSchema } from './dsh-schema.js'
@@ -33,7 +32,7 @@ import { probeConnectionUsage } from './core/usage.js'
 import { ERROR_CODES, svsError } from './core/errors.js'
 import { listCanvases } from './core/canvas.js'
 import {
-  SONG_EDITOR_CAPS, loadCanvasDocument, saveCanvasDocument, saveSongScore,
+  SONG_EDITOR_CAPS, editorSongView, loadCanvasDocument, saveCanvasDocument, saveSongScore,
 } from './core/score-workspace.js'
 import { renderEditorSegment } from './core/segment-render.js'
 
@@ -377,7 +376,7 @@ async function route(service, req, res) {
     if (req.method === 'GET') {
       const song = getSong(url.searchParams.get('id') ?? '')
       if (song === undefined) { sendJson(res, 404, { error: 'no such song' }); return }
-      sendJson(res, 200, { song: songView(song) })
+      sendJson(res, 200, { song: editorSongView(song) })
       return
     }
     if (req.method === 'POST') {

@@ -16,7 +16,7 @@ import {
   canvasSummary, pushSnapshot, readCanvasByKey, updateCanvasByKey,
 } from './canvas.js'
 import {
-  PRIMARY_TRACK_ID, beatNotesOfDoc, docNotes, normalizeBreaks, normalizeScoreDoc, songView, withDocLanguage,
+  PRIMARY_TRACK_ID, beatNotesOfDoc, docNotes, normalizeBreaks, normalizeScoreDoc, primaryVocalTrack, songView, withDocLanguage,
 } from './document.js'
 import { ERROR_CODES, svsError } from './errors.js'
 import { buildLines } from './lines.js'
@@ -24,6 +24,7 @@ import {
   getSong, MAX_INTRO, MAX_TITLE, putSong, withLibraryLock,
 } from './library.js'
 import { assertPathSegment } from './score-files.js'
+import { lookupLineSyllables } from './syllables.js'
 import { normalizeLanguage, parseLanguageCode } from './languages.js'
 
 /** `capabilities.songEditor` flags advertised by every host adapter. */
@@ -291,6 +292,43 @@ export function saveSongScore(id, patch) {
   } catch (error) {
     throw asInvalid(error)
   }
+}
+
+/**
+ * Song view for the piano workbench: fill each note's confirmed syllable from
+ * the line cache (sidecar) so a song that was already sung once opens ready to
+ * play without entering syllables again. Returns a derived clone; the stored
+ * score is never modified.
+ *
+ * @param {object} song hydrated song record from `getSong`
+ */
+export function editorSongView(song) {
+  const view = songView(song)
+  const score = view.score
+  const track = score !== null && typeof score === 'object' ? primaryVocalTrack(score) : undefined
+  const notes = track && Array.isArray(track.notes) ? track.notes : []
+  const beatNotes = Array.isArray(view.notes) ? view.notes : []
+  const lines = Array.isArray(view.lines) ? view.lines : []
+  if (notes.length === 0 || notes.length !== beatNotes.length || lines.length === 0) return view
+  const filled = notes.map((note) => ({ ...note }))
+  let changed = false
+  for (const line of lines) {
+    const hit = lookupLineSyllables(song.id, undefined, beatNotes.slice(line.first, line.last + 1))
+    if (hit === null) continue
+    for (let index = line.first; index <= line.last; index++) {
+      const token = hit.syllables[index - line.first]
+      if (filled[index].pinyin !== token) {
+        filled[index].pinyin = token
+        changed = true
+      }
+    }
+  }
+  if (!changed) return view
+  const nextScore = {
+    ...score,
+    tracks: score.tracks.map((item) => (item === track ? { ...track, notes: filled } : item)),
+  }
+  return { ...view, score: nextScore, notes: beatNotesOfDoc(nextScore) }
 }
 
 /**

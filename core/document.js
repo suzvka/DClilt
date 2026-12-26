@@ -88,10 +88,30 @@ export function isStudioDocV2(doc) {
     && doc.tracks.length > 0
 }
 
+/**
+ * A group id no earlier syllable group claimed. Old scores reused per-line ids
+ * (`g1`, `g2`, …) across sections; omni-score groups notes by `groupId` for
+ * the whole track, so a reused id would turn later syllables into melisma
+ * members of the first group. Falls back to the note id, which is already unique.
+ * @param {string} base
+ * @param {Set<string>} used
+ * @returns {string}
+ */
+function freshGroupId(base, used) {
+  let candidate = base
+  let serial = 1
+  while (candidate === '' || used.has(candidate)) {
+    candidate = `${base}~${serial}`
+    serial += 1
+  }
+  return candidate
+}
+
 /** Normalize a studio note array in place-free fashion, preserving extensions. */
 function normalizeStudioNotes(notes, { ppq = DOC_TICKS_PER_BEAT } = {}) {
   const safePpq = positive(ppq, DOC_TICKS_PER_BEAT)
   const usedIds = new Set()
+  const usedGroups = new Set()
   const out = []
   for (const [index, raw] of (Array.isArray(notes) ? notes : []).entries()) {
     if (raw === null || typeof raw !== 'object') {
@@ -124,8 +144,14 @@ function normalizeStudioNotes(notes, { ppq = DOC_TICKS_PER_BEAT } = {}) {
     const pinyin = typeof raw.pinyin === 'string' ? raw.pinyin : ''
     const { language: rawLanguage, ...rest } = raw
     const language = normalizeLanguage(rawLanguage)
+    const lyricTrimmed = lyric.trim()
     let groupId = typeof raw.groupId === 'string' && raw.groupId !== '' ? raw.groupId : id
-    if (lyric.trim() === '-' && out.length > 0) groupId = out[out.length - 1].groupId
+    if (lyricTrimmed === '-' && out.length > 0) {
+      groupId = out[out.length - 1].groupId
+    } else if (lyricTrimmed !== '') {
+      if (usedGroups.has(groupId)) groupId = freshGroupId(id, usedGroups)
+      usedGroups.add(groupId)
+    }
     out.push({
       ...rest,
       id,
@@ -324,7 +350,7 @@ export function withStudioNotes(doc, notes, options = {}) {
 export function withBeatNotes(doc, beatNotes, options = {}) {
   const base = normalizeScoreDoc(doc, options)
   const ppq = base.ticksPerBeat
-  const notes = studioNotesFromBeatNotes(beatNotes, { ppq })
+  const notes = normalizeStudioNotes(studioNotesFromBeatNotes(beatNotes, { ppq }), { ppq })
   const track = primaryVocalTrack(base)
   return {
     ...base,

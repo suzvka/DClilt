@@ -22,7 +22,6 @@ import { createSvs } from '../core/index.js'
 import { seedExamples } from '../core/examples.js'
 import { editSong } from '../core/editing.js'
 import { midiFileName, songMidi } from '../core/export/midi-exporter.js'
-import { songView } from '../core/document.js'
 import { ERROR_CODES, svsError } from '../core/errors.js'
 import { clearMedia, getSong, listSongs, mediaUsage, readConfig, removeSong } from '../core/library.js'
 import { publicConfig, saveSettings } from '../core/settings.js'
@@ -30,7 +29,7 @@ import { connectionOf } from '../core/providers.js'
 import { probeConnectionUsage } from '../core/usage.js'
 import { listCanvases } from '../core/canvas.js'
 import {
-  SONG_EDITOR_CAPS, loadCanvasDocument, saveCanvasDocument, saveSongScore,
+  SONG_EDITOR_CAPS, editorSongView, loadCanvasDocument, saveCanvasDocument, saveSongScore,
 } from '../core/score-workspace.js'
 import { renderEditorSegment } from '../core/segment-render.js'
 
@@ -64,7 +63,7 @@ async function dispatch(svs, request) {
     case 'song': {
       const song = getSong(requireString(request.id, 'id'))
       if (song === undefined) throw svsError(ERROR_CODES.NOT_FOUND, 'no such song')
-      return { song: songView(song) }
+      return { song: editorSongView(song) }
     }
     case 'edit':
       return { song: editSong(requireString(request.id, 'id'), request.patch ?? {}) }

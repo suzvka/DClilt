@@ -18,15 +18,18 @@ function isZh(language) {
 }
 
 export function resolveDcliltSyllable(lyric, pinyin, language = 'zh') {
-  const token = String(lyric || pinyin || '').trim()
-  const valid = token !== ''
+  const candidates = [lyric, pinyin].map((value) => String(value ?? '').trim())
+  const valid = (token) => token !== ''
     && token !== '-'
     && !/[\s\r\n]/.test(token)
     && !(isZh(language) && HANZI_RE.test(token))
+  // Written Hanzi lyrics keep the confirmed syllable in `pinyin` (confirmed
+  // line cache / canvas notes); prefer whichever field is a valid syllable.
+  const token = candidates.find(valid) ?? candidates.find((value) => value !== '') ?? ''
   return {
     pinyin: token,
-    tokens: valid ? [token] : [],
-    unknown: !valid,
+    tokens: valid(token) ? [token] : [],
+    unknown: !valid(token),
   }
 }
 
@@ -107,7 +110,6 @@ export function createEditorBackend(transport, options = {}) {
           noteLanguages: config?.noteLanguages ?? {},
           ...(typeof config?.voice === 'string' && config.voice !== '' ? { voice: config.voice } : {}),
         },
-        signal,
       }, { signal })
       const { samples, sampleRate } = decodeWav(bytes)
       return { samples, sampleRate }
