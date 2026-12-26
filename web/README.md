@@ -85,7 +85,7 @@ never touches DCsynth credentials.
 | `getCanvas(key)` | opaque `key` | `{ canvas, score, updatedAt }` (404/`not-found` if absent) |
 | `saveCanvas(key, patch)` | `{ score, expectedUpdatedAt, title?, language?, breaks? }` | `{ canvas, score, updatedAt }` |
 | `saveSongScore(id, patch)` | `{ score, expectedUpdatedAt, title?, language? }` | `{ song }` (full `songView` with the new `updatedAt`) |
-| `renderSegment(body, { signal }?)` | `{ segment, payload, config }` | WAV bytes as `Uint8Array` (`audio/wav` over HTTP, base64 over the AstrBot bridge) |
+| `renderSegment(body, { signal }?)` | `{ segment, payload, config }` | `{ bytes: Uint8Array, offsetSec }` (built-in HTTP / AstrBot transports; `createEditorBackend` also accepts a bare `Uint8Array` meaning `offsetSec = 0`). WAV comes from `audio/wav` + `x-segment-offset-sec` header over HTTP or `base64` + `offsetSec` over the AstrBot bridge |
 | `predictDurations(body, { signal }?)` | `{ segment, payload, config }` | `{ durations: number[] }` — seconds per flattened phoneme token (rests included), same order/length as `payload.syllables` |
 
 - **Canvas `key` vs `session`**: the canvas directory stores `<key>.json` and
@@ -116,11 +116,16 @@ never touches DCsynth credentials.
   `SP` context at each non-rest phrase edge (`headPadSeconds`/`tailPadSeconds`,
   forwarded in `segment` and `payload`) and builds DS word groups whose phoneme
   durations sum to each word's note budget (leading consonants before the first
-  beat, vowels on note starts); rendered samples are cropped by those edge pads
-  before length fitting, and predicted durations have their edge SP tokens
+  beat, vowels on note starts). State-path renders keep the head pad in the
+  waveform (it contains the first syllable's pre-beat consonants such as `x`),
+  crop only the tail SP pad, and report `offsetSec = -headPadSeconds` so
+  omni-score schedules them at `segment.startSec - headPadSeconds` (vowels land
+  on note starts, `x` sounds before the beat); non-state `notes` renders remain
+  body-only (`offsetSec = 0`). Predicted durations have their edge SP tokens
   trimmed so `durations` still matches the unpadded `payload.syllables` tokens.
-  Piano-roll interactions (blank-click focus reset and right-edge `ew-resize`
-  cursor) come from `@yungui/omni-score` defaults without local overrides. The render
+  Phoneme-lane block positions (`views[].blocks`) and blank-click focus reset /
+  right-edge `ew-resize` cursor come from `@yungui/omni-score` defaults without
+  local overrides. The render
   config forwards the source's real `meter` (`canvas.meter`, or `song.meter` /
   `score.meter`, falling back to `[4, 4]`). `signal` is honoured: the HTTP
   transport passes it to `fetch`; the AstrBot page bridge rejects immediately on

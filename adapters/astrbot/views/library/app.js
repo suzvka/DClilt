@@ -101,7 +101,7 @@ const transport = {
     const signal = options?.signal
     if (signal?.aborted) throw abortError(signal)
     const value = await withAbort(rpc('segment.render', { body }), signal)
-    return base64Bytes(value?.base64)
+    return { bytes: base64Bytes(value?.base64), offsetSec: Number(value?.offsetSec) || 0 }
   },
   predictDurations: async (body, options = {}) => {
     const signal = options?.signal

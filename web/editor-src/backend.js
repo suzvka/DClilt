@@ -87,6 +87,9 @@ function wirePayload(payload) {
     // Per-phoneme seconds planned by omni-score; the server turns them into
     // DCsynth RenderState `phonemeDurations` so boundary edits affect audio.
     ...(Array.isArray(payload?.effective) ? { effective: payload.effective } : {}),
+    // 扁平 DS 时间线用户偏移基线与稀疏键值：渲染端 buildPhrasePhonemeLayout 复算同一份 phonemeDurations
+    ...(Array.isArray(payload?.baseEffective) ? { baseEffective: payload.baseEffective } : {}),
+    ...(Array.isArray(payload?.userOffsets) ? { userOffsets: payload.userOffsets } : {}),
     ...(Number.isFinite(payload?.headPadSeconds) ? { headPadSeconds: payload.headPadSeconds } : {}),
     ...(Number.isFinite(payload?.tailPadSeconds) ? { tailPadSeconds: payload.tailPadSeconds } : {}),
   }
@@ -104,7 +107,7 @@ function wireConfig(config) {
 }
 
 /**
- * @param {object} transport Host transport with `renderSegment(body, { signal }) -> Uint8Array` (WAV),
+ * @param {object} transport Host transport with `renderSegment(body, { signal }) -> Uint8Array | { bytes: Uint8Array, offsetSec?: number }` (WAV),
  *   optionally `predictDurations(body, { signal }) -> Promise<number[] | null>` (per-phoneme seconds)
  *   and optionally `getLexicon(language) -> Promise<{ table, tokens, entries }>`.
  * @param {{
@@ -238,13 +241,18 @@ export function createEditorBackend(transport, options = {}) {
 
   if (typeof transport?.renderSegment === 'function') {
     backend.renderSegment = async ({ segment, payload, config, signal }) => {
-      const bytes = await transport.renderSegment({
+      const result = await transport.renderSegment({
         segment: wireSegment(segment),
         payload: wirePayload(payload),
         config: wireConfig(config),
       }, { signal })
+      // transport 可返回 Uint8Array（段体起点即 samples[0]）或 { bytes, offsetSec }（保留头边距时 offsetSec < 0）
+      const bytes = result instanceof Uint8Array ? result : result?.bytes
+      const offsetSec = result instanceof Uint8Array || !Number.isFinite(Number(result?.offsetSec))
+        ? 0
+        : Number(result.offsetSec)
       const { samples, sampleRate } = decodeWav(bytes)
-      return { samples, sampleRate }
+      return { samples, sampleRate, ...(offsetSec !== 0 ? { offsetSec } : {}) }
     }
   }
 

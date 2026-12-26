@@ -352,6 +352,7 @@ async function route(service, req, res) {
         'content-type': 'audio/wav',
         'content-length': String(bytes.byteLength),
         'cache-control': 'no-store',
+        'x-segment-offset-sec': String(rendered.offsetSec ?? 0),
       })
       res.end(bytes)
     } finally {

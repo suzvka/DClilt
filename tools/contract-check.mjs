@@ -205,7 +205,7 @@ await assert.rejects(() => byName.svs.execute({ command: 'compose' }, {}), /画�
 // svs_canvas contract checks across actions.
 const cs = { signal, agent: { id: 'contract-canvas' } }
 const beforeCount = library.readLibrary().songs.length
-// Fragment target returns the full raw melody for the session without touching a canvas.
+// Fragment target returns summary metadata for the session without touching a canvas.
 let fragmentMelody
 const prevFetch1 = globalThis.fetch
 globalThis.fetch = async () => Response.json({
@@ -229,12 +229,11 @@ try {
   assert.equal(fragmentMelody.lyricProxy, true)
   assert.equal(fragmentMelody.lineCount, 1)
   assert.equal(fragmentMelody.noteCount, 3)
-  assert.equal(fragmentMelody.notes[0].pinyin, 'la')
-  assert.equal(fragmentMelody.notes[1].syllable, '-')
-  assert.equal(fragmentMelody.notes[1].pinyin, '-')
-  assert.equal(fragmentMelody.notes[2].pinyin, 'li')
-  assert.match(fragmentMelody.source, /@0 \[主歌\]/)
+  assert.equal(fragmentMelody.notes, undefined)
+  assert.equal(fragmentMelody.source, undefined)
+  assert.match(fragmentMelody.pitchRange, /C4–E4/)
   assert.match(byName.svs_melody.output.render({}, fragmentMelody)[0].text, /Contract Fragment/)
+  assert.doesNotMatch(byName.svs_melody.output.render({}, fragmentMelody)[0].text, /词:|"notes"/)
   contract(byName.svs_sing, await byName.svs_sing.execute({ fragmentId: fragmentMelody.fragmentId }, cs))
 } finally {
   globalThis.fetch = prevFetch1

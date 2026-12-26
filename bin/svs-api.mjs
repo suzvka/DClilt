@@ -107,6 +107,7 @@ async function dispatch(svs, request) {
         base64: Buffer.from(rendered.wav.buffer, rendered.wav.byteOffset, rendered.wav.byteLength).toString('base64'),
         sampleRate: rendered.sampleRate,
         seconds: rendered.seconds,
+        offsetSec: rendered.offsetSec ?? 0,
       }
     }
     case 'segment.predict':

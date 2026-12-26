@@ -446,10 +446,12 @@ async def check(folder, port):
         raw_melody = await melody_tool.call(
             ctx, title='桥接旋律段', lines=['晚风轻轻吹', '月亮慢慢睡'],
             intent={'section': 'verse', 'mood': 'positive', 'tempo': 92, 'key': 'C'}, seed=11)
-        # svs_melody canvas now returns its written-line view directly (no extra svs_canvas_read turn needed).
-        assert isinstance(raw_melody, str) and '画布《桥接旋律段》' in raw_melody, raw_melody
-        assert '词: 晚 - 风 轻' in raw_melody and '行拍区间' in raw_melody, raw_melody
-        assert '片段 fr_' in raw_melody and 'seed ' in raw_melody, raw_melody
+        # svs_melody canvas returns a compact summary only, never the raw source view.
+        assert isinstance(raw_melody, str) and '词:' not in raw_melody and '行拍区间' not in raw_melody, raw_melody
+        summary_melody = json.loads(raw_melody)
+        assert summary_melody['writtenRange'] == 'p1..p2' and summary_melody['lineCount'] == 2, summary_melody
+        assert summary_melody['fragmentId'].startswith('fr_') and summary_melody['pitchRange'], summary_melody
+        assert not ({'view', 'notes', 'source', 'breaks', 'tags'} & summary_melody.keys()), summary_melody
         # svs_canvas_read reads the same session's draft (not the anonymous empty session).
         read_view = await write_tools['svs_canvas_read'].call(ctx)
         assert '画布当前为空' not in read_view and '词: 晚 - 风 轻' in read_view, read_view
@@ -459,14 +461,14 @@ async def check(folder, port):
         count_after = len(json.loads(listed_after)['songs'] if 'songs' in json.loads(listed_after) else json.loads(listed_after))
         assert count_after == count_before, 'svs_melody must not add library songs'
 
-        # Fragment target returns the full raw melody (notes/breaks/source) without touching the canvas.
+        # Fragment target returns summary metadata only (notes/source stay on disk, out of LLM context).
         raw_fragment = await melody_tool.call(
             ctx, title='桥接旋律片段', target='fragment', lines=['晚风轻轻吹', '月亮慢慢睡'],
             syllables=['wan feng qing', 'yue liang man'], seed=5)
         fragment = json.loads(raw_fragment)
-        assert fragment['target'] == 'fragment' and fragment['notes'] and fragment['source'], fragment
-        assert '词: 晚 - 风 轻' in fragment['source'], fragment['source']
-        assert fragment['notes'][0]['pinyin'] == 'wan' and fragment['notes'][1]['pinyin'] == '-', fragment['notes']
+        assert fragment['target'] == 'fragment' and fragment['noteCount'] > 0 and fragment['pitchRange'], fragment
+        assert not ({'view', 'notes', 'source', 'breaks', 'tags'} & fragment.keys()), fragment
+        assert '词:' not in raw_fragment, raw_fragment
 
         # Canvas text edit (newString replaces lyric tokens) and undo through the bridge.
         edited_view = await write_tools['svs_canvas_edit'].call(

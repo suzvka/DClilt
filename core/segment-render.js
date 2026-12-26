@@ -11,10 +11,13 @@
  * - per-note language overrides via `config.noteLanguages`.
  *
  * Phrase edge SP context (omni-score `headPadSeconds`/`tailPadSeconds`) is part
- * of the `state` phoneme timeline and cropped out of the returned samples.
- * The returned waveform is strictly fitted to `[startSec, endSec)` in samples
- * so omni-score's player can schedule every segment at `segment.startSec`
- * without overlaps or drift. Fitted WAVs are cached on disk in
+ * of the `state` phoneme timeline. The head pad holds the first syllable's
+ * pre-beat consonants (e.g. `x` before `in`), so state renders KEEP the head
+ * pad and crop only the tail SP pad: samples span `[startSec - headPad, endSec)`
+ * and `offsetSec = -headPadSeconds` tells omni-score where to schedule them.
+ * Non-state (notes) renders stay body-only `[startSec, endSec)` with `offsetSec`
+ * 0. Adjacent segment windows never overlap because `splitSegments` only breaks
+ * at gaps >= headPad + tailPad. Fitted WAVs are cached on disk in
  * `<svsHome>/segment-cache` so stateless subprocess hosts (AstrBot) reuse them.
  *
  * @module svs/core/segment-render
@@ -357,7 +360,9 @@ function validateEditorRequest(provider, request) {
 }
 
 /**
- * Render one omni-score segment to exact-length WAV bytes via a registered synth provider.
+ * Render one omni-score segment to WAV bytes via a registered synth provider.
+ * State renders keep the head SP pad (containing pre-beat consonants) and crop the tail
+ * pad, returning `offsetSec = -headPadSeconds`; non-state renders are body-only (`offsetSec` 0).
  *
  * @param {object} service `SvsService` instance (for provider resolution).
  * @param {{ segment: object, payload: object, config?: object }} input
@@ -367,8 +372,9 @@ export async function renderEditorSegment(service, input, options = {}) {
   const { segment, payload, config = {} } = input ?? {}
   const { request, headPadSeconds, tailPadSeconds } = buildSegmentRenderPlan(segment, payload, config)
   const expectedSeconds = Number(segment.endSec) - Number(segment.startSec)
+  const offsetSec = headPadSeconds > 0 ? -headPadSeconds : 0
 
-  if (request.notes.length === 0) return silenceWavResult(expectedSeconds)
+  if (request.notes.length === 0) return { ...silenceWavResult(expectedSeconds), offsetSec }
 
   const { provider, globalConfig } = resolveEditorProvider(service, request, config)
   // Per-note carrier language overrides are part of the audio identity too;
@@ -377,6 +383,8 @@ export async function renderEditorSegment(service, input, options = {}) {
 
   const providerKey = `${provider.id}|${typeof provider.cacheKey === 'function' ? provider.cacheKey(request) : ''}`
   const signature = phraseSignature(providerKey, {
+    // Bump when the returned audio window changes so cached body-only WAVs are never mislabelled.
+    renderWindow: 'body-plus-head-pad-v1',
     notes: request.notes,
     lyrics: request.lyrics,
     bpm: request.bpm,
@@ -395,18 +403,22 @@ export async function renderEditorSegment(service, input, options = {}) {
     } catch (error) {
       throw svsError(ERROR_CODES.UPSTREAM, `合成服务返回了无法解码的 WAV：${error instanceof Error ? error.message : String(error)}`)
     }
-    const targetLength = Math.max(1, Math.round(expectedSeconds * decoded.sampleRate))
-    // 先裁掉 phonemeState 补出的首尾 SP 上下文（首音节韵母在边距后起点），再精确对齐段长
-    const bodySamples = cropEdgeSamples(decoded.samples, decoded.sampleRate, headPadSeconds, tailPadSeconds)
-    const fitted = fitSamples(bodySamples, targetLength)
+    const targetLength = Math.max(1, Math.round((expectedSeconds + headPadSeconds) * decoded.sampleRate))
+    // 保留头边距（首音节声母 x 在拍点前的头 SP 词预算内发声），只裁掉尾部补出的 SP；韵母仍对齐段起点。
+    const windowSamples = tailPadSeconds > 0
+      ? cropEdgeSamples(decoded.samples, decoded.sampleRate, 0, tailPadSeconds)
+      : decoded.samples
+    const fitted = fitSamples(windowSamples, targetLength)
     const wav = encodeWav(fitted, decoded.sampleRate)
-    return { wav, sampleRate: decoded.sampleRate, seconds: targetLength / decoded.sampleRate, ...(source ? { log: source } : {}) }
+    return { wav, sampleRate: decoded.sampleRate, seconds: targetLength / decoded.sampleRate, offsetSec, ...(source ? { log: source } : {}) }
   }
 
   const cached = cache.get(signature)
   if (cached?.bytes instanceof Uint8Array) {
     try {
-      return fromBytes(cached.bytes)
+      // 缓存里存的已是最终成品波形：直接解码校验并原样返回，不能二次裁剪/拉伸。
+      const decoded = decodeWav(cached.bytes)
+      return { wav: cached.bytes, sampleRate: decoded.sampleRate, seconds: decoded.samples.length / decoded.sampleRate, offsetSec }
     } catch {
       // Corrupt/stale cache entry: re-render below rather than failing playback.
     }

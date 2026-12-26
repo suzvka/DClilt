@@ -684,7 +684,10 @@ export function httpTransport(base = '') {
         signal,
       })
       if (!response.ok) await read(response)
-      return new Uint8Array(await response.arrayBuffer())
+      return {
+        bytes: new Uint8Array(await response.arrayBuffer()),
+        offsetSec: Number(response.headers.get('x-segment-offset-sec')) || 0,
+      }
     },
     predictDurations: async (body, { signal } = {}) => {
       const value = await fetch(at('/editor/predict'), {

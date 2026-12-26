@@ -1112,7 +1112,8 @@ class SingingPlugin(Star):
                     data = await self.run(name, args, session=_session_of(agent))
             if 'output' in data:
                 return data['output']
-            if name in ('svs_melody', 'svs_canvas', 'svs_canvas_read', 'svs_canvas_edit') and isinstance(data.get('view'), str):
+            # svs_melody returns summary metadata only (compact JSON below), never raw source text.
+            if name in ('svs_canvas', 'svs_canvas_read', 'svs_canvas_edit') and isinstance(data.get('view'), str):
                 warn = f"\n注意：{data['warning']}" if data.get('warning') else ''
                 hint = f"\n{data['hint']}" if data.get('hint') else ''
                 return data['view'] + warn + hint

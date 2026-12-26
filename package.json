@@ -77,19 +77,28 @@
     "build:astrbot": "python tools/package-astrbot.py"
   },
   "dependencies": {
-    "@yungui/omni-score": "^0.2.2"
+    "@yungui/omni-score": "^0.2.5"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": "*"
   },
   "peerDependenciesMeta": {
-    "@deepseek-ai/dsh-tools": { "optional": true }
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    }
   },
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
-    "client": { "platform": "web" }
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
   },
-  "engines": { "node": ">=22.19", "dsh": ">=0.2.0-rc.2 <0.4.0-0" },
+  "engines": {
+    "node": ">=22.19",
+    "dsh": ">=0.2.0-rc.2 <0.4.0-0"
+  },
   "devDependencies": {
     "esbuild": "^0.25.12",
     "konva": "^10.10.0",

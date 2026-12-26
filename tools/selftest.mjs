@@ -2394,17 +2394,20 @@ try {
     }
   })
 
-  await check('renderEditorSegment crops phrase SP pads before fitting segment body samples', async () => {
+  await check('renderEditorSegment keeps head SP pad (pre-beat consonants), crops tail SP and offsets playback', async () => {
     const { SvsService } = await import('../core/service.js')
     const local = new SvsService()
-    // 边距 0.1s 静音 + 0.5s 有声体 + 0.1s 尾边距静音（0.7s @ 8kHz = 5600 samples）
+    // 头边距内 [0,300)=SP 静音、 [300,800)=拍点前声母信号 0.3；段体 [800,4800)=韵母信号 0.5；尾边距 [4800,5600)=0.9 应被裁掉
     const padded = new Float32Array(5600)
+    padded.fill(0.3, 300, 800)
     padded.fill(0.5, 800, 4800)
+    padded.fill(0.9, 4800, 5600)
+    let calls = 0
     const fake = {
       id: 'edge-crop-synth', label: 'edge-crop',
       capabilities: () => ({ pcm: true }),
-      cacheKey: () => 'edge-crop-v1',
-      synthesize: async () => ({ bytes: encodeWav(padded, 8000), format: 'wav' }),
+      cacheKey: () => 'edge-crop-v2',
+      synthesize: async () => { calls += 1; return { bytes: encodeWav(padded, 8000), format: 'wav' } },
     }
     local.registerSynth(fake)
     const previousProvider = library.readConfig().synthProvider
@@ -2423,12 +2426,22 @@ try {
         headPadSeconds: 0.1,
         tailPadSeconds: 0.1,
       }
-      const result = await segmentRender.renderEditorSegment(local, { segment, payload, config: { bpm: 120, ticksPerBeat: 1000, language: 'zh' } }, { retries: 0, cache })
-      const decoded = decodeWavPcm(result.wav)
-      assert.equal(decoded.samples.length, 4000, '返回段体 0.5s @ 8kHz，而非未裁边距的前 0.5s')
-      for (let i = 0; i < decoded.samples.length; i += 1) {
-        assert.ok(Math.abs(decoded.samples[i] - 0.5) < 1e-3, `sample ${i} should be body signal after cropping both SP pads`)
+      const config = { bpm: 120, ticksPerBeat: 1000, language: 'zh' }
+      const assertWindow = (wav) => {
+        const decoded = decodeWavPcm(wav)
+        assert.equal(decoded.samples.length, 4800, '保留 0.1s 头边距 + 0.5s 段体 = 0.6s @ 8kHz')
+        assert.ok(Math.abs(decoded.samples[100]) < 1e-3, '头 SP 静音保留在起点前')
+        assert.ok(Math.abs(decoded.samples[500] - 0.3) < 1e-3, '拍点前声母信号未被裁掉')
+        assert.ok(Math.abs(decoded.samples[800] - 0.5) < 1e-3, '韵母起点恰在波形 0.1s 处（排程到 startSec - 0.1 后即音符起点）')
+        assert.ok(Math.abs(decoded.samples[4799] - 0.5) < 1e-3, '尾边距信号已裁掉')
       }
+      const result = await segmentRender.renderEditorSegment(local, { segment, payload, config }, { retries: 0, cache })
+      assert.ok(Math.abs(result.offsetSec + 0.1) < 1e-9, 'offsetSec = -headPadSeconds')
+      assertWindow(result.wav)
+      const cachedResult = await segmentRender.renderEditorSegment(local, { segment, payload, config }, { retries: 0, cache })
+      assert.equal(calls, 1, 'identical segment must hit cache without calling synth again')
+      assert.ok(Math.abs(cachedResult.offsetSec + 0.1) < 1e-9)
+      assertWindow(cachedResult.wav)
     } finally {
       library.writeConfig({ synthProvider: previousProvider })
     }
@@ -2500,6 +2513,17 @@ try {
     assert.equal(renderBody.segment.notes[0].durSec, 1, 'note seconds travel for phrase SP layout')
     assert.equal(out.sampleRate, 44100)
     assert.equal(out.samples.length, 4410)
+    assert.equal(out.offsetSec, undefined, 'legacy Uint8Array transport defaults to offset 0')
+
+    const paddedBackend = editorBackendModule.createEditorBackend({
+      renderSegment: async () => ({ bytes: wavBytes, offsetSec: -0.1 }),
+    })
+    const paddedOut = await paddedBackend.renderSegment({
+      segment: { startSec: 0, endSec: 1, startTick: 0, headPadSeconds: 0.1, tailPadSeconds: 0.1, notes: [] },
+      payload: {},
+      config: {},
+    })
+    assert.equal(paddedOut.offsetSec, -0.1, 'transport offsetSec is forwarded to omni-score')
     assert.equal(editorBackendModule.resolveDcliltSyllable.length >= 2, true)
 
     const baseSegment = { startSec: 0, endSec: 1, startTick: 0, notes: [{ id: 'n1', startTick: 0, endTick: 1000, midi: 60, lyric: '行', pinyin: 'hang', rest: false, groupId: 'g1' }] }
@@ -3815,7 +3839,7 @@ try {
     assert.doesNotMatch(batch.view, /个改动行未显示/)
   })
 
-  await check('svs_melody returns written-line view, actionable range error and honest syllable hint', async () => {
+  await check('svs_melody returns summary receipt without raw source text, actionable range error and honest syllable hint', async () => {
     const sessionId = 'melody-view-range-test'
     const ctx = { signal: new AbortController().signal, agent: { id: sessionId } }
     const prev = library.readConfig()
@@ -3852,12 +3876,18 @@ try {
     try {
       const created = await byName.svs_melody.execute({ title: '雪山测试', lines: ['雪山啊你听我说', '风从你肩头过'], intent: { section: 'chorus', tempo: 84 } }, ctx)
       assert.equal(created.writtenRange, 'p1..p2')
-      assert.match(created.view, /1→ @0 \[副歌\]/)
-      assert.match(created.view, /行拍区间/)
+      assert.equal(created.view, undefined, 'summary receipt must not carry raw source view')
+      assert.equal(created.notes, undefined)
+      assert.equal(created.writtenNoteCount, 13)
+      assert.match(created.pitchRange, /66–74/)
       assert.match(created.hint, /补一次拼音 syllableLines/, 'Chinese melody without syllables warns pinyin cache is incomplete')
       const rendered = byName.svs_melody.output.render({}, created)[0].text
-      assert.match(rendered, /1→ @0/)
+      assert.match(rendered, /p1\.\.p2/)
       assert.match(rendered, /片段 fr_/)
+      assert.doesNotMatch(rendered, /1→ @0|词:/)
+      const readBack = await byName.svs_canvas_read.execute({ range: 'p1..p2' }, ctx)
+      assert.match(readBack.view, /1→ @0 \[副歌\]/)
+      assert.match(readBack.view, /行拍区间/)
 
       const before = fetchCalls
       await assert.rejects(
@@ -5358,6 +5388,7 @@ try {
         }), '/svs/api/editor/render', 'POST'), rawRes)
         assert.equal(rawRes.statusCode, 200, String(rawRes.raw))
         assert.equal(rawRes.headers['content-type'], 'audio/wav')
+        assert.equal(rawRes.headers['x-segment-offset-sec'], '0', 'non-state render carries explicit zero offset header')
         const { decodeWav: decWav } = await import('../core/wav.js')
         const decoded = decWav(new Uint8Array(rawRes.raw))
         assert.equal(decoded.samples.length, 4000, '0.5s at 8000Hz fitted exactly')
@@ -6625,7 +6656,8 @@ try {
       const fragment = await byName.svs_melody.execute({
         title: '英文片段', target: 'fragment', syllableCounts: [3], syllables: ['beau ti ful'], language: 'en', seed: 31,
       }, enFragSession)
-      assert.equal(fragment.notes.length, 3)
+      assert.equal(fragment.noteCount, 3)
+      assert.equal(fragment.notes, undefined)
       assert.equal(fragmentsRefactor.readFragment(fragment.fragmentId, enFragSessionId).language, 'en')
       synthRequests.length = 0
       const fragmentSing = await singAndCollect({ fragmentId: fragment.fragmentId }, enFragSession)
@@ -6795,7 +6827,7 @@ try {
     assert.equal(okPart.lyricProxy, false)
   })
 
-  await check('melody fragment: full raw return, source editing, fragment singing and canvas apply', async () => {
+  await check('melody fragment: summary-only return, stored fragment source editing, fragment singing and canvas apply', async () => {
     const prevConfig = library.readConfig()
     const originalFetch = globalThis.fetch
     let captured = null
@@ -6839,24 +6871,22 @@ try {
       assert.deepEqual(fragment.meter, [4, 4])
       assert.equal(fragment.bpm, 92)
       assert.equal(fragment.lyricProxy, false)
-      assert.deepEqual(fragment.intent, { section: 'verse', mood: 'positive', key: 'C' })
-      assert.deepEqual(fragment.breaks, [4])
-      assert.deepEqual(fragment.tags, ['主歌', '主歌'])
-      assert.equal(fragment.notes[0].start, 0)
-      assert.equal(fragment.notes[1].syllable, '-')
-      assert.equal(fragment.notes[1].pinyin, '')
-      assert.equal(fragment.notes[1].groupId, fragment.notes[0].groupId)
-      assert.notEqual(fragment.notes[2].groupId, fragment.notes[0].groupId)
-      assert.equal(
-        fragment.source,
-        '@0 [主歌] | 音: C4:1 D4:0.5 E4:0.5 F4:1 | 词: 云 - 开 风\n@3 [主歌] | 音: G4:1 A4:1 | 词: 山 水',
-      )
+      assert.equal(fragment.intent, undefined)
+      assert.equal(fragment.notes, undefined)
+      assert.equal(fragment.source, undefined)
+      const storedFragmentRaw = fragmentsRefactor.readFragment(fragment.fragmentId, fragSessionId)
+      assert.deepEqual(storedFragmentRaw.breaks, [4])
+      assert.deepEqual(storedFragmentRaw.tags, ['主歌', '主歌'])
+      assert.equal(storedFragmentRaw.notes[0].start, 0)
+      assert.equal(storedFragmentRaw.notes[1].syllable, '-')
+      assert.equal(storedFragmentRaw.notes[1].pinyin, '')
+      assert.equal(storedFragmentRaw.notes[1].groupId, storedFragmentRaw.notes[0].groupId)
+      assert.notEqual(storedFragmentRaw.notes[2].groupId, storedFragmentRaw.notes[0].groupId)
       assert.equal(canvasRefactor.readCanvas(fragSessionId), null, 'fragment target must not create or touch the canvas')
       const renderedText = byName.svs_melody.output.render({}, fragment)[0].text
-      const parsedRender = JSON.parse(renderedText)
-      assert.equal(parsedRender.fragmentId, fragment.fragmentId)
-      assert.equal(parsedRender.notes.length, 6)
-      assert.equal(parsedRender.source, fragment.source)
+      assert.match(renderedText, new RegExp(fragment.fragmentId))
+      assert.ok(renderedText.includes(fragment.pitchRange))
+      assert.doesNotMatch(renderedText, /词:|"notes"|1→/)
       assert.match(captured.url, /\/v1\/melody\/generate$/)
       assert.deepEqual(captured.body.lyrics.lines, ['云开风', '山水'])
       await assert.rejects(
@@ -6918,7 +6948,7 @@ try {
         placed.notes.map((note) => [note.midi, note.start, note.dur, note.syllable, note.pinyin]),
         storedFragment.notes.map((note) => [note.midi, note.start, note.dur, note.syllable, note.pinyin]),
       )
-      const sourceLine2 = fragment.source.split('\n')[1]
+      const sourceLine2 = applied.view.split('\n').find((row) => row.startsWith('2→ ')).replace(/^2→ /, '')
       const editedFromSource = await byName.svs_canvas_edit.execute({
         oldString: sourceLine2,
         newString: '@3 [主歌] | 音: G4:1 A4:1 | 词: 江 湖',
@@ -7011,7 +7041,7 @@ try {
     }
   })
   
-  await check('svs_melody syllableCounts placeholder, syllables mapping and canvas receipt with written-line view', async () => {
+  await check('svs_melody syllableCounts placeholder, syllables mapping and summary-only canvas receipt', async () => {
     const prevConfig = library.readConfig()
     const originalFetch = globalThis.fetch
     let captured = null
@@ -7057,12 +7087,13 @@ try {
       assert.equal(result.writtenRange, 'p1..p2')
       assert.equal(result.lineCount, 2)
       assert.equal(result.noteCount, 10)
-      assert.equal(typeof result.view, 'string')
-      assert.match(result.view, /1→ @0 \[副歌\]/)
+      assert.equal(result.view, undefined)
+      assert.equal(result.writtenNoteCount, 10)
+      assert.match(result.pitchRange, /\(\d+–\d+\)/)
       const text = byName.svs_melody.output.render({}, result)[0].text
       assert.match(text, /画布《无词旋律》/)
       assert.match(text, /占位字「啦」/)
-      assert.doesNotMatch(text, /"view"|谱面/)
+      assert.doesNotMatch(text, /"view"|谱面|1→ @0|词:/)
       const state = canvasRefactor.readCanvas(sessionId)
       assert.deepEqual(state.notes.slice(0, 5).map((note) => note.syllable), ['啦', '啦', '-', '啦', '啦'])
       assert.deepEqual(state.notes.slice(0, 5).map((note) => note.pinyin), ['beau', 'ti', '-', 'ful', 'love'])
@@ -7084,9 +7115,11 @@ try {
     assert.deepEqual(melodyRaw.parameters.required, ['title'])
     assert.equal(melodyRaw.parameters.additionalProperties, false)
     assert.equal(melodyRaw.parameters.properties.target.enum.join(','), 'canvas,fragment')
-    assert.equal(melodyRaw.output.properties.view.type, 'string')
-    assert.equal(melodyRaw.output.properties.notes.type, 'array')
-    assert.equal(melodyRaw.output.properties.notes.items.type, 'object')
+    assert.equal(melodyRaw.output.properties.pitchRange.type, 'string')
+    assert.equal(melodyRaw.output.properties.writtenRange.type, 'string')
+    assert.equal(melodyRaw.output.properties.view, undefined)
+    assert.equal(melodyRaw.output.properties.notes, undefined)
+    assert.equal(melodyRaw.output.properties.source, undefined)
     for (const tool of rawTools) {
       const params = dshSchemaRefactor.toDshParameters(tool.parameters)
       const converted = dshSchemaRefactor.toDshSchema(tool.output)
@@ -7125,7 +7158,7 @@ try {
     assert.notEqual(convertedParams.target?.required, true)
     const convertedOutput = dshSchemaRefactor.toDshSchema(melodyRaw.output)
     assert.equal(convertedOutput.additionalProperties, false)
-    assert.equal(convertedOutput.properties.notes.items.properties.midi.type, 'integer')
+    assert.equal(convertedOutput.properties.pitchRange.type, 'string')
     assert.equal(convertedOutput.properties.warning.required, undefined)
     assert.equal(convertedOutput.properties.fragmentId.required, true)
     const singParams = dshSchemaRefactor.toDshParameters(rawByName.svs_sing.parameters)

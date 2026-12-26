@@ -30,7 +30,7 @@ import { activeConnection } from './providers.js'
 import { DEFAULT_LANGUAGE, HANZI, isZhLanguage, normalizeLanguage, parseLanguageCode } from './languages.js'
 import { MELODY_MOODS, MELODY_SECTIONS, buildMelodyPart, describePitchRange, prepareMelodyInput, vocalRangeNotice } from './melody.js'
 import { lineFingerprint, lookupLineSyllables, writeSyllableLines } from './syllables.js'
-import { fragmentSourceText, readFragment, updateFragmentSyllables, writeFragment } from './fragments.js'
+import { readFragment, updateFragmentSyllables, writeFragment } from './fragments.js'
 import {
   applyCanvasTextEdits, applySyllableCache, canvasLines, canvasToSongRecord,
   createCanvas, loadSongIntoCanvas, normalizeSession, placeNotesOnCanvas, pushSnapshot,
@@ -654,8 +654,8 @@ function melodyTool({ service }) {
 - syllables：string[]，与 lines/syllableCounts 等长，每行用空格给出该行各发声位的实际演唱音节（数量=该行发声位数：lines 即汉字数，syllableCounts 即槽数），如 ["jian shi wu gai chao zhe tian bian fei"]、["beau ti ful"]；zh 写无声调拼音（不要汉字，多音字按语义定音）。写中文歌词时建议顺手一并给出，落画后直接零参试唱；不给则首唱前还要按提示补一次 syllableLines 拼音。英文/非中文唱词用 syllableCounts + syllables，或中文代理行 + syllables 覆盖成英文音节。
 - language：可选演唱语言短码（如 zh、en，默认 zh）；落盘到画布/片段后试唱即按该语言发送；用英文 syllables 时传 "en"（lines 仍用汉字或 syllableCounts）。
 【target 两种落点】
-- canvas（默认）：直接作用于当前会话画布（省略 range=追加新段；传 range 如 "p1..p4"=替换已存在的这些行，range 不能越界用来追加），返回回执 + 本次写入行的源文本 view（已含小节分界、行拍区间、逐音起始拍与全画布标签音域，无需紧接再调 svs_canvas_read）。每次调用均独立生成（不参考画布已有旋律），追加或替换只改动对应行，画布其它行不动。注意：intent.vocalRange/tempo 只是给服务的倾向/速度标记，实际音域以回执「音域分布」为准（整段偏离请求音区时 warning 会提示）；不传 syllables 时首次试唱需按提示补 syllableLines 拼音。
-- fragment：不落画布，存为当前会话片段并返回 fragmentId + 全部原始信息（pitchRange 实际音域、逐音 notes、breaks、tags、source 源文本、完整元数据）。用法：svs_sing({ fragmentId }) 试唱（中文未传 syllables 时首唱需按报错补一次 syllableLines 拼音）；或 svs_canvas({ action: "apply", fragmentId, range? }) 原文写入画布；或自行改写 source/notes 后配合 svs_canvas_edit 或 svs_sing({ notes, syllables }) 使用。
+- canvas（默认）：直接作用于当前会话画布（省略 range=追加新段；传 range 如 "p1..p4"=替换已存在的这些行，range 不能越界用来追加），只返回摘要回执（writtenRange、本次与全画布行/音数、本次音域 pitchRange、key/bpm/seed、warning、hint），不返回源文本原文；需要核对小节分界/重音或改音改词时再调 svs_canvas_read({ range: writtenRange }) 查看源文本。每次调用均独立生成（不参考画布已有旋律），追加或替换只改动对应行，画布其它行不动。注意：intent.vocalRange/tempo 只是给服务的倾向/速度标记，实际音域以回执 pitchRange/warning 为准（整段偏离请求音区时 warning 会提示）；不传 syllables 时首次试唱需按提示补 syllableLines 拼音。
+- fragment：不落画布，存为当前会话片段并返回 fragmentId + 摘要（pitchRange 实际音域、行/音数、时长、key/bpm/seed），不返回逐音 notes 与 source 原文。用法：svs_sing({ fragmentId }) 试唱（中文未传 syllables 时首唱需按报错补一次 syllableLines 拼音）；或 svs_canvas({ action: "apply", fragmentId, range? }) 写入画布（需要原文时再用 svs_canvas_read 查看、svs_canvas_edit 修改）。
 【intent 只能含以下 6 个可选字段，多传 422】
 - section：${MELODY_SECTIONS.join(' / ')} 旋律倾向：缺省 verse。需配合音域/情绪才能拉开对比。
 - mood：${MELODY_MOODS.join(' / ')}（缺省 neutral）。
@@ -667,7 +667,7 @@ function melodyTool({ service }) {
       type: 'object', additionalProperties: false, required: ['title'],
       properties: {
         title: { type: 'string', description: '标题。' },
-        target: { type: 'string', enum: ['canvas', 'fragment'], description: '落点：canvas（默认）直接写入当前会话画布；fragment 存为会话片段并返回完整原始旋律信息供自行使用。' },
+        target: { type: 'string', enum: ['canvas', 'fragment'], description: '落点：canvas（默认）直接写入当前会话画布并返回摘要；fragment 存为会话片段并返回 fragmentId 与摘要供试唱或落画。' },
         lines: {
           type: 'array', items: { type: 'string' },
           description: '中文歌词，一行一句；1–64 行，每行去标点后 1–127 字。只收汉字（标点/空白服务端清洗），字母/数字会被拒（E_OOV_CHAR）。与 syllableCounts 二选一。',
@@ -701,47 +701,26 @@ function melodyTool({ service }) {
     },
     output: {
       type: 'object', additionalProperties: false,
-      required: ['target', 'fragmentId', 'title', 'key', 'bpm', 'section', 'mood', 'seed', 'lineCount', 'noteCount', 'durationSec', 'hint'],
+      required: ['target', 'fragmentId', 'title', 'key', 'bpm', 'section', 'mood', 'seed', 'lineCount', 'noteCount', 'durationSec', 'pitchRange', 'hint'],
       properties: {
         target: { type: 'string', description: 'canvas 或 fragment。' },
-        fragmentId: { type: 'string', description: '本次生成的旋律片段 id（可 svs_sing({ fragmentId }) 试唱或 svs_canvas apply 落画）。' },
+        fragmentId: { type: 'string', description: '本次生成的旋律片段 id（可 svs_sing({ fragmentId }) 试唱或 svs_canvas apply 落画，完整数据已存片段）。' },
         title: { type: 'string', description: 'canvas：当前画布标题；fragment：片段标题。' },
         key: { type: 'string', description: '本次生成实际生效的调性。' },
         bpm: { type: 'number', description: 'canvas：当前画布 BPM；fragment：片段 BPM。' },
+        meter: { type: 'array', items: { type: 'integer' }, description: '拍号，如 [4,4]。' },
         section: { type: 'string', description: '本次生成段落标签。' },
         mood: { type: 'string', description: '本次生成情绪标签。' },
         seed: { type: 'integer', description: '本次实际使用的随机种子。' },
         lineCount: { type: 'integer', description: 'canvas：画布当前总行数；fragment：本片段行数。' },
         noteCount: { type: 'integer', description: 'canvas：画布当前总音符数；fragment：本片段音符数。' },
         durationSec: { type: 'number', description: 'canvas：画布总时长（秒）；fragment：本片段时长（秒）。' },
+        pitchRange: { type: 'string', description: '实际音域：canvas 为本次写入行，fragment 为本片段，如 "G4–E5(67–76)"。' },
         writtenRange: { type: 'string', description: '仅 canvas：本次写入画布的行范围，如 "p1..p4"。' },
-        view: { type: 'string', description: '仅 canvas：本次写入行的画布源文本视图（含小节分界、行拍区间、逐音起始拍与全画布标签音域）。' },
-        meter: { type: 'array', items: { type: 'integer' }, description: '仅 fragment：拍号，如 [4,4]。' },
-        intent: { type: 'object', description: '仅 fragment：本次请求的 intent 原样。' },
+        writtenLineCount: { type: 'integer', description: '仅 canvas：本次写入行数。' },
+        writtenNoteCount: { type: 'integer', description: '仅 canvas：本次写入音符数。' },
         lyricProxy: { type: 'boolean', description: '是否使用占位歌词（啦啦…）驱动生成；为 true 时请用 syllables 或自行改写唱词。' },
-        pitchRange: { type: 'string', description: '仅 fragment：本次旋律实际音域，如 "G4–E5(67–76)"。' },
-        notes: {
-          type: 'array',
-          description: '仅 fragment：逐音原始信息（首音 start 已归零）。',
-          items: {
-            type: 'object', additionalProperties: false,
-            required: ['midi', 'start', 'dur', 'syllable', 'pinyin', 'groupId'],
-            properties: {
-              midi: { type: 'integer' },
-              pitch: { type: 'string' },
-              start: { type: 'number' },
-              dur: { type: 'number' },
-              syllable: { type: 'string' },
-              pinyin: { type: 'string' },
-              groupId: { type: 'string' },
-              language: { type: 'string' },
-            },
-          },
-        },
-        breaks: { type: 'array', items: { type: 'integer' }, description: '仅 fragment：每行起始音符下标（第一个新行起）。' },
-        tags: { type: 'array', items: { type: 'string' }, description: '仅 fragment：每行段标签。' },
-        source: { type: 'string', description: '仅 fragment：无行号画布源文本（可直接粘作 svs_canvas_edit 的 oldString）。' },
-        warning: { type: 'string', description: '非致命提示（如服务端清洗标点、生僻字近似提示），有才返回。' },
+        warning: { type: 'string', description: '非致命提示（如服务端清洗标点、生僻字近似、音区偏离），有才返回。' },
         hint: { type: 'string', description: '下一步提示。' },
       },
     },
@@ -830,7 +809,9 @@ function melodyTool({ service }) {
         const lastNote = state.notes[state.notes.length - 1]
         const lastEnd = lastNote === undefined ? 0 : lastNote.start + lastNote.dur
         const durationSec = Math.round(((lastEnd * 60) / Math.max(1, state.bpm)) * 100) / 100
-        const view = renderCanvasView(state, { range: writtenRange, maxLines: 32 }).text
+        const writtenNoteCount = writtenLines.slice(writtenFrom - 1, writtenTo).reduce((sum, line) => sum + (line.last - line.first + 1), 0)
+        const firstWrittenNote = writtenLines[writtenFrom - 1].first
+        const writtenPitchRange = describePitchRange(state.notes.slice(firstWrittenNote, firstWrittenNote + writtenNoteCount))
         const missingPinyin = writtenLines.slice(writtenFrom - 1, writtenTo).some((line) => {
           const slice = state.notes.slice(line.first, line.last + 1)
           return pinyinCacheTokens(slice) === null && lexicalTokens(slice, melodyLanguage) === null
@@ -847,17 +828,20 @@ function melodyTool({ service }) {
           title: state.title,
           key: part.info.key,
           bpm: state.bpm,
+          meter: [...state.meter],
           section: part.info.section,
           mood: part.info.mood,
           seed: part.info.seed,
           writtenRange,
-          view,
+          writtenLineCount: writtenTo - writtenFrom + 1,
+          writtenNoteCount,
           lineCount: totalLines,
           noteCount: state.notes.length,
           durationSec,
+          pitchRange: writtenPitchRange,
           lyricProxy: part.lyricProxy,
           ...(warning === undefined ? {} : { warning }),
-          hint: `已写入画布第 ${writtenFrom}-${writtenTo} 行（未入库），片段 ${frag.id}，seed ${part.info.seed}（同参数传 seed 可复现）。上文 view 已是写入行源文本与拍位/小节分界/音域，无需紧接 svs_canvas_read；重音对齐核验看「小节分界」与「音起始拍」，改音/词用 svs_canvas_edit。${singTip}${proxyTip}`,
+          hint: `已写入画布`,
         }
       }
 
@@ -879,6 +863,11 @@ function melodyTool({ service }) {
       const lastNote = frag.notes[frag.notes.length - 1]
       const lastEnd = lastNote === undefined ? 0 : lastNote.start + lastNote.dur
       const durationSec = Math.round(((lastEnd * 60) / Math.max(1, frag.bpm)) * 100) / 100
+      const missingPinyin = pinyinCacheTokens(frag.notes) === null && lexicalTokens(frag.notes, melodyLanguage) === null
+      const singTip = missingPinyin
+        ? `试唱 svs_sing({ fragmentId: "${frag.id}", syllableLines: [...] })（首次需为这些行补一次拼音 syllableLines，或生成时给 syllables）。`
+        : `试唱 svs_sing({ fragmentId: "${frag.id}" })（音节已就绪）。`
+      const proxyTip = lyricProxy ? ' 片段歌词为占位字「啦」（演唱用你给的 syllables）。' : ''
       return {
         target: 'fragment',
         fragmentId: frag.id,
@@ -889,24 +878,21 @@ function melodyTool({ service }) {
         section: part.info.section,
         mood: part.info.mood,
         seed: part.info.seed,
-        intent: request.intent ?? {},
         lyricProxy,
         lineCount: frag.tags.length,
         noteCount: frag.notes.length,
         durationSec,
         pitchRange: describePitchRange(frag.notes),
-        notes: frag.notes.map((note) => ({ ...note })),
-        breaks: [...frag.breaks],
-        tags: [...frag.tags],
-        source: fragmentSourceText(frag),
         ...(warning === undefined ? {} : { warning }),
-        hint: `旋律片段 ${frag.id} 已存好（24 小时内有效，属当前会话）。用法：① 试唱 svs_sing({ fragmentId: "${frag.id}" })（缺音节时传一次 syllableLines，或生成时给 syllables）；② 原文写入画布 svs_canvas({ action: "apply", fragmentId: "${frag.id}" })（可带 range 替换指定行）；③ 自行改写：改 source 后配合 svs_canvas_edit，或改 notes 后自行组合 notes 字符串传给 svs_sing({ notes, syllables })。`,
+        hint: `旋律片段 ${frag.id} 已存好（24 小时内有效，属当前会话，未落画布）。回执仅含摘要、未附逐音 notes/source 原文（完整数据已存片段）。${singTip}落画：svs_canvas({ action: "apply", fragmentId: "${frag.id}" })（可带 range 替换指定行），落画后需要原文再用 svs_canvas_read 查看、svs_canvas_edit 修改。${proxyTip}`,
       }
     },
     render(value) {
-      if (value.target === 'fragment') return JSON.stringify(value, null, 2)
       const warning = value.warning === undefined ? '' : `\n注意：${value.warning}`
-      return `${value.view}${warning}\n${value.hint}`
+      if (value.target === 'fragment') {
+        return `旋律片段 ${value.fragmentId}《${value.title}》· ${value.lineCount} 行/${value.noteCount} 音/${value.durationSec}s · 音域 ${value.pitchRange} · ${value.key} ${value.bpm} BPM · ${value.section}/${value.mood} · seed ${value.seed}${warning}\n${value.hint}`
+      }
+      return `已写入画布《${value.title}》${value.writtenRange}（本次 ${value.writtenLineCount} 行/${value.writtenNoteCount} 音，音域 ${value.pitchRange}；全画布 ${value.lineCount} 行/${value.noteCount} 音/${value.durationSec}s）· ${value.key} ${value.bpm} BPM · ${value.section}/${value.mood} · seed ${value.seed} · 片段 ${value.fragmentId}${warning}\n${value.hint}`
     },
   }
 }
@@ -1116,7 +1102,7 @@ function canvasReadTool() {
         title: state.title, lines: view.totalLines, notes: view.totalNotes, durationSec: view.durationSec,
         view: stale === '' ? view.text : `${view.text}\n${stale}`,
         ...(rangeArg === undefined ? {} : { range: rangeArg }),
-        hint: '改音/时值/词用 svs_canvas_edit 的 oldString/newString（可粘上面对应片段）；词 token 对应「音」去掉 R 后的每个音符。',
+        hint: '',
       }
     },
     render(value) {
