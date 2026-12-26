@@ -1,0 +1,23 @@
+name: astrbot_plugin_dclilt
+display_name: DClilt Cloud SVS 歌声合成
+author: suzvka
+version: "0.3.1"
+desc: 让AI唱歌、改歌、写歌！
+short_desc: 让AI唱歌、改歌、写歌！
+logo: https://cdn.jsdelivr.net/gh/suzvka/astrbot_plugin_dclilt@main/logo.png
+repo: https://github.com/suzvka/astrbot_plugin_dclilt
+category: media
+tags:
+  - svs
+  - 歌声合成
+  - 作曲
+  - 作词
+  - 演唱
+  - 音乐
+  - midi
+  - 歌曲创作
+astrbot_version: ">=4.29,<5"
+views:
+  - name: library
+    target: plugin_page
+    title: DClilt 曲库

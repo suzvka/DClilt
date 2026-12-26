@@ -1,0 +1,434 @@
+{
+  "id": "sq_2394ea7933",
+  "title": "小星星",
+  "intro": "",
+  "language": "zh",
+  "source": {
+    "sha256": "4d1b0c0b18bb232515e019ff055e410f932031cac4bfce3aa37b74dbfe5cc4d7",
+    "name": "小星星_爱给网_aigei_com.mid",
+    "bytes": 829,
+    "importer": "midi",
+    "format": "midi"
+  },
+  "candidate": {
+    "id": "t2c0",
+    "label": "track 2 · ch 0"
+  },
+  "score": {
+    "version": 1,
+    "name": "小星星",
+    "tempo": 120,
+    "ticksPerBeat": 1000,
+    "notes": [
+      {
+        "id": "n1",
+        "start": 0,
+        "length": 1000,
+        "midi": 57,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n1"
+      },
+      {
+        "id": "n2",
+        "start": 1000,
+        "length": 1000,
+        "midi": 57,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n2"
+      },
+      {
+        "id": "n3",
+        "start": 2000,
+        "length": 1000,
+        "midi": 64,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n3"
+      },
+      {
+        "id": "n4",
+        "start": 3000,
+        "length": 1000,
+        "midi": 64,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n4"
+      },
+      {
+        "id": "n5",
+        "start": 4000,
+        "length": 1000,
+        "midi": 66,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n5"
+      },
+      {
+        "id": "n6",
+        "start": 5000,
+        "length": 1000,
+        "midi": 66,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n6"
+      },
+      {
+        "id": "n7",
+        "start": 6000,
+        "length": 2000,
+        "midi": 64,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n7"
+      },
+      {
+        "id": "n8",
+        "start": 8000,
+        "length": 1000,
+        "midi": 62,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n8"
+      },
+      {
+        "id": "n9",
+        "start": 9000,
+        "length": 1000,
+        "midi": 62,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n9"
+      },
+      {
+        "id": "n10",
+        "start": 10000,
+        "length": 1000,
+        "midi": 61,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n10"
+      },
+      {
+        "id": "n11",
+        "start": 11000,
+        "length": 1000,
+        "midi": 61,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n11"
+      },
+      {
+        "id": "n12",
+        "start": 12000,
+        "length": 1000,
+        "midi": 59,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n12"
+      },
+      {
+        "id": "n13",
+        "start": 13000,
+        "length": 1000,
+        "midi": 59,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n13"
+      },
+      {
+        "id": "n14",
+        "start": 14000,
+        "length": 2000,
+        "midi": 57,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n14"
+      },
+      {
+        "id": "n15",
+        "start": 16000,
+        "length": 1000,
+        "midi": 66,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n15"
+      },
+      {
+        "id": "n16",
+        "start": 17000,
+        "length": 1000,
+        "midi": 66,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n16"
+      },
+      {
+        "id": "n17",
+        "start": 18000,
+        "length": 1000,
+        "midi": 64,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n17"
+      },
+      {
+        "id": "n18",
+        "start": 19000,
+        "length": 1000,
+        "midi": 64,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n18"
+      },
+      {
+        "id": "n19",
+        "start": 20000,
+        "length": 1000,
+        "midi": 62,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n19"
+      },
+      {
+        "id": "n20",
+        "start": 21000,
+        "length": 1000,
+        "midi": 62,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n20"
+      },
+      {
+        "id": "n21",
+        "start": 22000,
+        "length": 2000,
+        "midi": 61,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n21"
+      },
+      {
+        "id": "n22",
+        "start": 24000,
+        "length": 1000,
+        "midi": 66,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n22"
+      },
+      {
+        "id": "n23",
+        "start": 25000,
+        "length": 1000,
+        "midi": 66,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n23"
+      },
+      {
+        "id": "n24",
+        "start": 26000,
+        "length": 1000,
+        "midi": 64,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n24"
+      },
+      {
+        "id": "n25",
+        "start": 27000,
+        "length": 1000,
+        "midi": 64,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n25"
+      },
+      {
+        "id": "n26",
+        "start": 28000,
+        "length": 1000,
+        "midi": 62,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n26"
+      },
+      {
+        "id": "n27",
+        "start": 29000,
+        "length": 1000,
+        "midi": 62,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n27"
+      },
+      {
+        "id": "n28",
+        "start": 30000,
+        "length": 2000,
+        "midi": 61,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n28"
+      },
+      {
+        "id": "n29",
+        "start": 32000,
+        "length": 1000,
+        "midi": 57,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n29"
+      },
+      {
+        "id": "n30",
+        "start": 33000,
+        "length": 1000,
+        "midi": 57,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n30"
+      },
+      {
+        "id": "n31",
+        "start": 34000,
+        "length": 1000,
+        "midi": 64,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n31"
+      },
+      {
+        "id": "n32",
+        "start": 35000,
+        "length": 1000,
+        "midi": 64,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n32"
+      },
+      {
+        "id": "n33",
+        "start": 36000,
+        "length": 1000,
+        "midi": 66,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n33"
+      },
+      {
+        "id": "n34",
+        "start": 37000,
+        "length": 1000,
+        "midi": 66,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n34"
+      },
+      {
+        "id": "n35",
+        "start": 38000,
+        "length": 2000,
+        "midi": 64,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n35"
+      },
+      {
+        "id": "n36",
+        "start": 40000,
+        "length": 1000,
+        "midi": 62,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n36"
+      },
+      {
+        "id": "n37",
+        "start": 41000,
+        "length": 1000,
+        "midi": 62,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n37"
+      },
+      {
+        "id": "n38",
+        "start": 42000,
+        "length": 1000,
+        "midi": 61,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n38"
+      },
+      {
+        "id": "n39",
+        "start": 43000,
+        "length": 1000,
+        "midi": 61,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n39"
+      },
+      {
+        "id": "n40",
+        "start": 44000,
+        "length": 1000,
+        "midi": 59,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n40"
+      },
+      {
+        "id": "n41",
+        "start": 45000,
+        "length": 1000,
+        "midi": 59,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n41"
+      },
+      {
+        "id": "n42",
+        "start": 46000,
+        "length": 2000,
+        "midi": 57,
+        "lyric": "呐",
+        "pinyin": "",
+        "groupId": "n42"
+      }
+    ]
+  },
+  "meter": [
+    4,
+    4
+  ],
+  "durationSec": 24,
+  "breaks": [
+    7,
+    14,
+    21,
+    28,
+    35
+  ],
+  "annotations": [],
+  "segmentation": {
+    "mode": "manual",
+    "gapBeats": 1.5,
+    "at": "2026-12-21T05:33:58.195Z"
+  },
+  "ingest": {
+    "pipelineVersion": 2,
+    "transpose": -12,
+    "phraseGapBeats": 1.5,
+    "createdAt": "2026-12-21T05:33:58.115Z"
+  },
+  "createdAt": "2026-12-21T05:33:58.115Z",
+  "updatedAt": "2026-12-21T05:33:58.195Z",
+  "manual": {
+    "lines": true
+  },
+  "diagnostics": [],
+  "variants": []
+}

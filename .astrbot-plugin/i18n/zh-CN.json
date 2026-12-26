@@ -1,0 +1,14 @@
+{
+  "views": {
+    "library": {
+      "title": "DClilt 曲库",
+      "description": "浏览、导入和编辑共享曲库；调整断行、逐音歌词与合成服务设置。"
+    }
+  },
+  "pages": {
+    "library": {
+      "title": "DClilt 曲库",
+      "description": "浏览、导入和编辑共享曲库；调整断行、逐音歌词与合成服务设置。"
+    }
+  }
+}
