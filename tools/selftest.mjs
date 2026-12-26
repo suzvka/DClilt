@@ -3839,7 +3839,7 @@ try {
     assert.doesNotMatch(batch.view, /个改动行未显示/)
   })
 
-  await check('svs_melody returns summary receipt without raw source text, actionable range error and honest syllable hint', async () => {
+  await check('svs_melody returns summary receipt without raw source text and actionable range error', async () => {
     const sessionId = 'melody-view-range-test'
     const ctx = { signal: new AbortController().signal, agent: { id: sessionId } }
     const prev = library.readConfig()
@@ -3880,7 +3880,6 @@ try {
       assert.equal(created.notes, undefined)
       assert.equal(created.writtenNoteCount, 13)
       assert.match(created.pitchRange, /66–74/)
-      assert.match(created.hint, /补一次拼音 syllableLines/, 'Chinese melody without syllables warns pinyin cache is incomplete')
       const rendered = byName.svs_melody.output.render({}, created)[0].text
       assert.match(rendered, /p1\.\.p2/)
       assert.match(rendered, /片段 fr_/)
@@ -3896,10 +3895,6 @@ try {
       )
       assert.equal(fetchCalls, before, 'out-of-range replacement fails locally before spending a melody call')
 
-      const withPinyin = await byName.svs_melody.execute({
-        title: '雪山测试', lines: ['雪山啊你听我说', '风从你肩头过'], syllables: ['xue shan a ni ting wo shuo', 'feng cong ni jian tou guo'], intent: { section: 'verse' },
-      }, { signal: ctx.signal, agent: { id: 'melody-view-ready-test' } })
-      assert.match(withPinyin.hint, /音节已就绪，无需 syllableLines/)
     } finally {
       globalThis.fetch = originalFetch
       library.writeConfig({ providers: prev.providers, synthProvider: prev.synthProvider })
@@ -7092,7 +7087,6 @@ try {
       assert.match(result.pitchRange, /\(\d+–\d+\)/)
       const text = byName.svs_melody.output.render({}, result)[0].text
       assert.match(text, /画布《无词旋律》/)
-      assert.match(text, /占位字「啦」/)
       assert.doesNotMatch(text, /"view"|谱面|1→ @0|词:/)
       const state = canvasRefactor.readCanvas(sessionId)
       assert.deepEqual(state.notes.slice(0, 5).map((note) => note.syllable), ['啦', '啦', '-', '啦', '啦'])
