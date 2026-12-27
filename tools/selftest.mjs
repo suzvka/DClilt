@@ -1295,6 +1295,51 @@ try {
     const provider = createDcsynthSynth(() => ({ dcsynthSinger: 'bank', synthKeyEnv: 'TEST_DCSYNTH_TOKEN' }))
     await assert.rejects(provider.synthesize({ notes: [{ midi: 72, start: 0, dur: 1, syllable: '行' }], lyrics: '行', bpm: 120, meter: [4, 4] }, new AbortController().signal), /只接收拼音音节/)
   })
+  await check('DCsynth reports missing token and singer together with safe onboarding steps', () => {
+    const provider = createDcsynthSynth(() => ({
+      providers: [{ id: 'dcsynth', builtin: true, name: 'DCsynth', baseUrl: 'https://example.test', token: '', singer: '', engine: 'diffsinger' }],
+      activeProvider: 'dcsynth',
+    }))
+    assert.throws(
+      () => provider.validate({ notes: [{ midi: 72, start: 0, dur: 1, syllable: 'wan' }], bpm: 120, meter: [4, 4] }),
+      (error) => {
+        assert.equal(error.code, 'missing-credential')
+        assert.deepEqual(error.missing, ['token', 'singer'])
+        assert.match(error.message, /\[MISSING_CREDENTIAL\]/)
+        assert.match(error.message, /https:\/\/example\.test\/web\/account/)
+        assert.match(error.message, /订阅免费版/)
+        assert.match(error.message, /只显示这一次/)
+        assert.match(error.message, /切勿让用户把 Token 发到聊天里/)
+        return true
+      },
+    )
+    const tokenOnly = createDcsynthSynth(() => ({ dcsynthSinger: 'bank' }))
+    assert.throws(
+      () => tokenOnly.validate({ notes: [{ midi: 72, start: 0, dur: 1, syllable: 'wan' }] }),
+      (error) => { assert.deepEqual(error.missing, ['token']); return true },
+    )
+    const singerOnly = createDcsynthSynth(() => ({ dcsynthToken: 'tok', dcsynthBaseUrl: 'https://example.test' }))
+    assert.throws(
+      () => singerOnly.validate({ notes: [{ midi: 72, start: 0, dur: 1, syllable: 'wan' }] }),
+      (error) => { assert.deepEqual(error.missing, ['singer']); return true },
+    )
+  })
+  await check('DCsynth maps 401 synthesis answers to invalid-credential guidance instead of generic upstream error', async () => {
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = async () => new Response('invalid key', { status: 401 })
+    try {
+      const provider = createDcsynthSynth(() => ({ dcsynthBaseUrl: 'https://example.test', dcsynthSinger: 'bank', dcsynthToken: 'bad-key' }))
+      const error = await provider.synthesize({ notes: [{ midi: 72, start: 0, dur: 1, syllable: 'wan' }], bpm: 120, meter: [4, 4] }, new AbortController().signal)
+        .then(() => undefined, (failure) => failure)
+      assert.equal(error.code, 'invalid-credential')
+      assert.equal(error.retryable, undefined)
+      assert.match(error.message, /\[INVALID_CREDENTIAL\]/)
+      assert.match(error.message, /重新生成/)
+      assert.match(error.message, /切勿让用户把新 Token 发到聊天里/)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
   await check('DCsynth offers mono PCM, so a score can be rendered phrase by phrase', () => {
     assert.equal(createDcsynthSynth(() => ({})).capabilities().pcm, true)
   })

@@ -21,6 +21,10 @@ export const ERROR_CODES = Object.freeze({
   BUSY: 'busy',
   /** A remote service answered badly. */
   UPSTREAM: 'upstream',
+  /** Required service credentials or voicebank are not configured yet. */
+  MISSING_CREDENTIAL: 'missing-credential',
+  /** Stored credentials were rejected by the remote service (401/403). */
+  INVALID_CREDENTIAL: 'invalid-credential',
 })
 
 /**

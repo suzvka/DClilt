@@ -3,10 +3,13 @@
 import asyncio
 import base64
 import importlib.util
+import io
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 from dataclasses import dataclass
@@ -239,6 +242,85 @@ async def check(folder, port):
     plugin_home = folder / 'plugin seeded'
     seeded_bot = load(folder, data_dir=plugin_home)(host({}), {'wait_ms': 5000})
     await seeded_bot.terminate()
+
+    # Shared portable Node bootstrap helpers (pure, no 50MB network download).
+    rt_mod = seeded_bot.__init__.__globals__['node_runtime']
+    assert rt_mod.platform_tag('Linux', 'x86_64') == 'linux-x64'
+    assert rt_mod.platform_tag('Windows', 'AMD64') == 'win-x64'
+    assert rt_mod.platform_tag('Linux', 'aarch64') == 'linux-arm64'
+    tag = rt_mod.platform_tag()
+    if tag.startswith('win-'):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as zf:
+            zf.writestr(f'node-v{rt_mod.BOOTSTRAP_NODE_VERSION}-{tag}/node.exe', b'FAKENODE')
+            zf.writestr(f'node-v{rt_mod.BOOTSTRAP_NODE_VERSION}-{tag}/npm.cmd', b'NOPE')
+        buf.seek(0)
+        archive = folder / 'fake-node.zip'
+        archive.write_bytes(buf.getvalue())
+        dest = folder / 'extracted-zip' / 'node.exe'
+    else:
+        archive = folder / 'fake-node.tar.gz'
+        with tarfile.open(archive, 'w:gz') as tf:
+            data = b'FAKENODE'
+            info = tarfile.TarInfo(f'node-v{rt_mod.BOOTSTRAP_NODE_VERSION}-{tag}/bin/node')
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+            extra = b'NOPE'
+            info2 = tarfile.TarInfo(f'node-v{rt_mod.BOOTSTRAP_NODE_VERSION}-{tag}/bin/npm')
+            info2.size = len(extra)
+            tf.addfile(info2, io.BytesIO(extra))
+        dest = folder / 'extracted-tar' / 'node'
+    rt_mod.extract_node_binary(archive, dest, tag)
+    assert dest.read_bytes() == b'FAKENODE'
+    assert not (dest.parent / 'npm').exists() and not (dest.parent / 'npm.cmd').exists()
+    if tag.startswith('linux-') or tag.startswith('darwin-'):
+        assert dest.stat().st_mode & 0o111, 'extracted node must be executable'
+
+    real_node = shutil.which('node') or 'node'
+    found_cfg = rt_mod.find_usable_node(folder, configured=real_node)
+    assert found_cfg is not None and found_cfg['source'] == 'config', found_cfg
+    found_fallback = rt_mod.find_usable_node(folder, configured=str(folder / 'missing-node-binary'))
+    assert found_fallback is not None and found_fallback['source'] == 'system', found_fallback
+
+    # When Node is absent and auto-download fails, chat LLM gets an actionable error.
+    # Patch the node_runtime module object actually referenced by this loaded main.py.
+    no_node_cls = load(folder, data_dir=folder / 'no-node-home')
+    rt_live = no_node_cls.ensure_node.__globals__['node_runtime']
+    with patch.object(rt_live, 'find_usable_node', return_value=None), \
+         patch.object(rt_live, 'ensure_node', side_effect=RuntimeError('测试镜像不可达')):
+        no_node_bot = no_node_cls(host({}), {'node_path': 'missing-node', 'wait_ms': 2000})
+        await fails(no_node_bot.invoke('svs', {'command': 'song list'}, None), '自动下载便携运行时也未成功')
+        await fails(no_node_bot.invoke('svs', {'command': 'song list'}, None), '测试镜像不可达')
+        await no_node_bot.terminate()
+
+    # Missing credentials: one preflight for both fields, tailored to group member vs admin/private.
+    cred_home = folder / 'cred-missing-home'
+    subprocess.check_call(['node', str(folder / 'vendor/bin/svs.mjs'), '--data-dir', str(cred_home), 'config', 'set', 'synthProvider', 'dcsynth'])
+    subprocess.check_call(['node', str(folder / 'vendor/bin/seed.mjs'), '--data-dir', str(cred_home)])
+    cred_tools = {}
+    cred_bot = load(folder, data_dir=cred_home)(host(cred_tools), {'wait_ms': 5000})
+    member_ctx = SimpleNamespace(context=SimpleNamespace(event=SimpleNamespace(unified_msg_origin='test:group:77', role='member'), send_to_user=True))
+    admin_ctx = SimpleNamespace(context=SimpleNamespace(event=SimpleNamespace(unified_msg_origin='test:group:77', role='admin'), send_to_user=True))
+    private_ctx = SimpleNamespace(context=SimpleNamespace(event=SimpleNamespace(unified_msg_origin='test:private:88', role='member'), send_to_user=True))
+    try:
+        try:
+            await cred_tools['svs_sing'].call(member_ctx, songId='sq_2394ea7933')
+            raise AssertionError('expected missing credential failure for group member')
+        except RuntimeError as exc:
+            assert '请 bot 主或管理员' in str(exc), str(exc)
+            assert '切勿在群里向群友索要 Token' in str(exc), str(exc)
+            assert 'web/account' not in str(exc), 'group tutorial must not be dumped on members'
+        for ctx in (admin_ctx, private_ctx):
+            try:
+                await cred_tools['svs_sing'].call(ctx, songId='sq_2394ea7933')
+                raise AssertionError('expected missing credential failure for admin/private')
+            except RuntimeError as exc:
+                text = str(exc)
+                assert '[MISSING_CREDENTIAL]' in text and 'web/account' in text, text
+                assert '订阅免费版' in text and '只显示这一次' in text and '切勿让用户把 Token 发到聊天里' in text, text
+                assert '演唱声库' in text and 'API Token' in text, text
+    finally:
+        await cred_bot.terminate()
     listed = json.loads(subprocess.check_output([
         'node', folder / 'vendor/bin/svs.mjs', '--data-dir', plugin_home, 'song', 'list', '--json']))
     assert [entry['title'] for entry in listed['songs']] == ['小星星'], listed
@@ -604,6 +686,11 @@ async def check(folder, port):
         assert reread['song']['notes'][0]['syllable'] == '啦', reread
         assert reread['song']['notes'][0]['language'] == 'zh', reread
 
+        rt_status = await rpc(web, 'runtime.status')
+        assert rt_status['ok'] is True and rt_status['version'], rt_status
+        rt_ensured = await rpc(web, 'runtime.ensure')
+        assert rt_ensured['ok'] is True and Path(rt_ensured['node']).is_file(), rt_ensured
+
         config = await rpc(web, 'config.get')
         assert 'dcsynthToken' not in config and config['synthProvider'] == 'http', config
         saved = await rpc(web, 'config.save', patch={'dcsynthToken': 'web-secret'})
@@ -673,6 +760,11 @@ async def check(folder, port):
         proxy.json_payload = {'op': 'songs'}
         assert (await web.web_rpc())['ok'] is True
         proxy.json_payload = {'op': 'export.midi', 'id': song}
+        assert (await web.web_rpc())['ok'] is True
+        proxy.json_payload = {'op': 'runtime.ensure'}
+        denied_rt = await web.web_rpc()
+        assert denied_rt['ok'] is False and denied_rt['error']['code'] == 'unauthorized', denied_rt
+        proxy.json_payload = {'op': 'runtime.status'}
         assert (await web.web_rpc())['ok'] is True
         proxy.username = 'tester'
 
@@ -833,8 +925,8 @@ async def main():
                     'vendor/examples/xiaoxingxing/song.json', 'vendor/examples/xiaoxingxing/score.osr',
                     'views/library/index.html',
                     'views/library/app.js', 'views/library/svs-panel.js', 'views/library/score-editor.js',
-                    '.astrbot-plugin/i18n/zh-CN.json'}
-        assert required <= names, sorted(required - names)
+                    '.astrbot-plugin/i18n/zh-CN.json', 'node_runtime.py'}
+        assert required <= names, sorted(names)
         assert 'vendor/examples/xiaoxingxing/source.mid' not in names
         meta = archive.read('metadata.yaml').decode('utf-8')
         assert f'name: {PLUGIN_NAME}' in meta and 'astrbot_version:' in meta, meta

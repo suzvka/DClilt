@@ -5,6 +5,7 @@ import json
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import urllib.parse
 import urllib.request
@@ -58,6 +59,10 @@ except ImportError:  # 4.29
 
 PLUGIN = 'astrbot_plugin_dclilt'
 ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+import node_runtime  # noqa: E402  (bundled alongside main.py in the plugin package)
+
 CLI = ROOT / 'vendor' / 'bin' / 'svs.mjs'
 API = ROOT / 'vendor' / 'bin' / 'svs-api.mjs'
 SEED = ROOT / 'vendor' / 'bin' / 'seed.mjs'
@@ -75,8 +80,12 @@ SYNTH_RPC_OPS = frozenset({'segment.render', 'segment.predict'})
 # (`canvas.save`, `score.save`) and `segment.render` / `segment.predict` still require login.
 UNLOCKED_RPC_OPS = frozenset({
     'capabilities', 'songs', 'song', 'export.midi', 'config.get', 'voicebanks', 'lexicon', 'usage', 'media.usage',
-    'canvases', 'canvas.get', 'segment.render', 'segment.predict',
+    'canvases', 'canvas.get', 'segment.render', 'segment.predict', 'runtime.status', 'runtime.ensure',
 })
+
+# Web RPC ops that change host runtime state and need a logged-in dashboard user
+# (or allow_writes); they skip self.lock because they hold their own download lock.
+ADMIN_RPC_OPS = frozenset({'runtime.ensure'})
 
 # `svs` commands that never write the library. They skip the lock so a model's
 # parallel reads really run in parallel; everything else is serialized because
@@ -277,6 +286,27 @@ def _session_of(agent):
     return str(umo) if umo else None
 
 
+def _chat_context(agent):
+    """(is_group, is_admin) of the calling chat event, used to tailor credential guidance."""
+    event = getattr(agent, 'event', None) if agent is not None else None
+    message = getattr(event, 'message_obj', None) if event is not None else None
+    group_id = getattr(message, 'group_id', None) if message is not None else None
+    umo = str(getattr(event, 'unified_msg_origin', '') or '').lower() if event is not None else ''
+    is_group = bool(group_id) or (':group' in umo or 'groupmessage' in umo)
+    role = str(getattr(event, 'role', '') or '').lower() if event is not None else ''
+    is_admin = role in ('admin', 'administrator', 'owner')
+    return is_group, is_admin
+
+
+def _error_excerpt(value, home=None):
+    """Trim stderr/job error text, keeping full guidance for credential errors."""
+    detail = str(value or '')
+    if home is not None:
+        detail = detail.replace(str(home), '<svs>')
+    limit = 2000 if ('[MISSING_CREDENTIAL]' in detail or '[INVALID_CREDENTIAL]' in detail) else 300
+    return detail[:limit]
+
+
 def _wake_session(agent):
     """Main runtime conversation to wake after a background job.
 
@@ -314,9 +344,11 @@ class SingingPlugin(Star):
     def __init__(self, context, config=None):
         super().__init__(context)
         cfg = config if isinstance(config, dict) else {}
-        node = str(cfg.get('node_path') or 'node').strip() or 'node'
-        self.node = node
+        self._configured_node = str(cfg.get('node_path') or 'node').strip() or 'node'
         self.home = StarTools.get_data_dir(PLUGIN).resolve()
+        self._node_lock = None
+        self._node_info = None
+        self.node = self._quick_node_path()
         self.wait = self._clamp(cfg.get('wait_ms'), 90_000, 1_000, 2_147_483_647)
         self.writes = cfg.get('allow_writes') is True
         self.lock = asyncio.Lock()
@@ -363,21 +395,113 @@ class SingingPlugin(Star):
             logger.info('SVS: plugin Web APIs are unavailable on this AstrBot; the library page is disabled')
         logger.info('SVS ready: %s tools, data %s, writes %s', len(tools), self.home, self.writes)
 
+    def _quick_node_path(self):
+        """Best-effort sync Node resolution (no network download) for early seeding."""
+        found = node_runtime.find_usable_node(self.home, configured=self._configured_node)
+        if found is not None:
+            self._node_info = found
+            return found['node']
+        return self._configured_node
+
     def _seed_examples(self):
         """Run the one-off seed script before tools run.
 
         `svs` also seeds on first use, but seeding once at plugin load keeps
         that write ahead of the parallel read-only tool calls that skip the lock.
         """
+        self._run_seed_sync(self.node)
+
+    def _run_seed_sync(self, node_path):
         if (self.home / 'library.json').exists():
             return
         try:
             subprocess.run(
-                [self.node, str(SEED), '--data-dir', str(self.home)],
+                [str(node_path), str(SEED), '--data-dir', str(self.home)],
                 capture_output=True, timeout=60, check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             logger.warning('SVS: example seeding skipped (%s)', type(exc).__name__)
+
+    async def ensure_node(self, refresh=False):
+        """Resolve a working Node >= 22.19, auto-downloading a private copy if needed.
+
+        Download time is spent here (outside the CLI's synthesis `wait_ms`), so a
+        slow first download never gets misreported as a synthesis timeout.
+        """
+        cached = self._node_info
+        if not refresh and cached is not None and Path(cached['node']).is_file():
+            return cached['node']
+        if self._node_lock is None:
+            self._node_lock = asyncio.Lock()
+        async with self._node_lock:
+            if not refresh and self._node_info is not None and Path(self._node_info['node']).is_file():
+                return self._node_info['node']
+            try:
+                info = await asyncio.to_thread(
+                    node_runtime.ensure_node,
+                    self.home,
+                    configured=self._configured_node,
+                    allow_download=True,
+                    timeout_seconds=240,
+                    log=lambda message: logger.info('SVS runtime: %s', message),
+                )
+            except Exception as exc:
+                detail = str(exc).replace(str(self.home), '<svs>')[:400]
+                raise RuntimeError(
+                    '找不到可用的 Node.js（需要 >= 22.19），自动下载便携运行时也未成功：' + detail
+                    + '。请勿让用户反复重试唱歌。请告诉管理员任选其一：在「DClilt 曲库 → 合成服务设置」点'
+                      '「检测/修复运行环境」重试自动下载；或在 AstrBot 运行环境（容器内）安装 Node.js >= 22.19，'
+                      '并在插件配置 node_path 填绝对路径后重载插件。'
+                ) from exc
+            self._node_info = info
+            self.node = info['node']
+            if not (self.home / 'library.json').exists():
+                await asyncio.to_thread(self._run_seed_sync, info['node'])
+            return info['node']
+
+    async def _runtime_status(self, refresh=False):
+        if not refresh:
+            info = await asyncio.to_thread(
+                node_runtime.find_usable_node, self.home, configured=self._configured_node,
+            )
+            if info is not None:
+                self._node_info = info
+                self.node = info['node']
+                return info
+            return {
+                'ok': False, 'node': '', 'version': '', 'source': 'missing', 'minVersion': '22.19',
+                'message': '未找到 Node.js >= 22.19，可点击「检测/修复运行环境」自动下载便携运行时',
+            }
+        try:
+            node_path = await self.ensure_node(refresh=True)
+        except RuntimeError as exc:
+            return {
+                'ok': False, 'node': '', 'version': '', 'source': 'missing', 'minVersion': '22.19',
+                'message': str(exc),
+            }
+        info = self._node_info or {}
+        return {
+            'ok': True, 'node': node_path, 'version': info.get('version', ''),
+            'source': info.get('source', 'managed'), 'minVersion': '22.19',
+            'message': info.get('message', 'Node.js 运行时可用'),
+        }
+
+    def _tailor_failure(self, message, agent):
+        """Adapt missing/rejected credential failures to group vs private/admin context."""
+        text = str(message or '')
+        missing = '[MISSING_CREDENTIAL]' in text
+        invalid = '[INVALID_CREDENTIAL]' in text
+        if not (missing or invalid):
+            return text
+        is_group, is_admin = _chat_context(agent)
+        if is_group and not is_admin:
+            reason = '还没配置好声音服务 Token 或声库' if missing else '的声音服务 Token 已失效或被拒绝'
+            return (
+                f'唱歌服务{reason}。请停止重试，也切勿在群里向群友索要 Token。'
+                '请简短回复用户：唱歌功能的声音服务凭证尚未就绪，请 bot 主或管理员登录 AstrBot WebUI 的'
+                '「DClilt 曲库 → 合成服务设置」配置/更新 API Key 并确认声库（普通群友无需注册）。'
+            )
+        return text
 
     @staticmethod
     def _clamp(value, fallback, low, high):
@@ -390,7 +514,8 @@ class SingingPlugin(Star):
     async def run(self, name, args, session=None):
         if self.closed:
             raise RuntimeError('插件已关闭')
-        cmd = [self.node, str(CLI), '--data-dir', str(self.home), 'tool', name]
+        node_path = await self.ensure_node()
+        cmd = [node_path, str(CLI), '--data-dir', str(self.home), 'tool', name]
         if session:
             cmd += ['--session', str(session)]
         if name in ('svs_sing', 'svs_melody'):
@@ -406,7 +531,7 @@ class SingingPlugin(Star):
             payload = json.dumps(args, ensure_ascii=False).encode('utf-8')
             out, err = await asyncio.wait_for(proc.communicate(payload), self.wait / 1000 + 5)
             if proc.returncode and not out:
-                detail = err.decode('utf-8', 'replace').replace(str(self.home), '<svs>')[:300]
+                detail = _error_excerpt(err.decode('utf-8', 'replace'), self.home)
                 raise RuntimeError(detail or f'exit code {proc.returncode}')
             try:
                 return json.loads(out)
@@ -426,8 +551,12 @@ class SingingPlugin(Star):
         """Run one JSON op through the Node bridge; raise BridgeError on failure."""
         if self.closed:
             raise BridgeError('插件已关闭。', 'closed')
+        try:
+            node_path = await self.ensure_node()
+        except RuntimeError as exc:
+            raise BridgeError(str(exc), 'node-missing') from exc
         payload = json.dumps({'op': op, **fields}, ensure_ascii=False).encode('utf-8')
-        command = [self.node, str(API), '--data-dir', str(self.home)]
+        command = [node_path, str(API), '--data-dir', str(self.home)]
         try:
             proc = await asyncio.create_subprocess_exec(
                 *command,
@@ -465,6 +594,10 @@ class SingingPlugin(Star):
         return body.get('value')
 
     async def _rpc(self, op, payload):
+        if op == 'runtime.status':
+            return await self._runtime_status(refresh=False)
+        if op == 'runtime.ensure':
+            return await self._runtime_status(refresh=True)
         if op == 'capabilities':
             value = dict(await self._api('capabilities') or {})
             value['songEditor'] = {
@@ -532,9 +665,11 @@ class SingingPlugin(Star):
             op = payload.get('op')
             if not isinstance(op, str) or op == '':
                 raise BridgeError('缺少 op。', 'invalid')
-            if (op in WRITE_OPS or op in SYNTH_RPC_OPS) and not self._can_write():
+            if (op in WRITE_OPS or op in SYNTH_RPC_OPS or op in ADMIN_RPC_OPS) and not self._can_write():
                 if op in SYNTH_RPC_OPS:
                     raise BridgeError('需要登录 AstrBot WebUI（或开启 allow_writes）后才能发起合成试听。', 'unauthorized')
+                if op in ADMIN_RPC_OPS:
+                    raise BridgeError('需要登录 AstrBot WebUI（或开启 allow_writes）后才能修复运行环境。', 'unauthorized')
                 raise BridgeError('需要登录 AstrBot WebUI（或开启 allow_writes）后才能修改曲库。', 'unauthorized')
             if op in UNLOCKED_RPC_OPS:
                 value = await self._rpc(op, payload)
@@ -828,7 +963,8 @@ class SingingPlugin(Star):
         """Start one async-streaming `svs_sing` Node process and read its submit line."""
         if self.closed:
             raise RuntimeError('插件已关闭')
-        cmd = [self.node, str(CLI), '--data-dir', str(self.home), 'tool', 'svs_sing', '--async', '--wait', str(self.wait)]
+        node_path = await self.ensure_node()
+        cmd = [node_path, str(CLI), '--data-dir', str(self.home), 'tool', 'svs_sing', '--async', '--wait', str(self.wait)]
         if session:
             cmd += ['--session', str(session)]
         proc = await asyncio.create_subprocess_exec(
@@ -850,7 +986,7 @@ class SingingPlugin(Star):
             if not line:
                 err = await proc.stderr.read()
                 await proc.wait()
-                detail = err.decode('utf-8', 'replace').replace(str(self.home), '<svs>')[:300]
+                detail = _error_excerpt(err.decode('utf-8', 'replace'), self.home)
                 raise RuntimeError(detail or f'exit code {proc.returncode}')
             try:
                 first = json.loads(line)
@@ -955,7 +1091,8 @@ class SingingPlugin(Star):
         lines = args.get('syllableLines')
         if status == 'failed':
             await self._reap(proc)
-            raise RuntimeError('合成失败：' + str(first.get('error') or '未知错误')[:300])
+            detail = self._tailor_failure(_error_excerpt(first.get('error') or '未知错误', self.home), agent)
+            raise RuntimeError(detail if detail.startswith(('[MISSING_CREDENTIAL]', '[INVALID_CREDENTIAL]', '唱歌服务')) else '合成失败：' + detail)
         if status == 'ready' and job_id:
             await self._reap(proc)
             self._remember_job(job_id, {
@@ -1112,8 +1249,14 @@ class SingingPlugin(Star):
         except asyncio.TimeoutError as exc:
             raise RuntimeError('合成等待超时。') from exc
         except FileNotFoundError as exc:
-            raise RuntimeError('找不到 Node.js，请检查插件配置 node_path。') from exc
-        except RuntimeError:
+            raise RuntimeError(
+                'Node.js 执行文件启动失败（可能架构或平台不匹配）。请勿让用户反复重试；'
+                '请管理员在「DClilt 曲库 → 合成服务设置」点「检测/修复运行环境」修复，或在插件配置 node_path 指定可用的 Node 22 绝对路径。'
+            ) from exc
+        except RuntimeError as exc:
+            tailored = self._tailor_failure(str(exc), agent)
+            if tailored != str(exc):
+                raise RuntimeError(tailored) from exc
             raise
         except Exception as exc:
             logger.exception('SVS: %s failed', name)

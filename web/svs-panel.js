@@ -17,7 +17,8 @@
  *   const panel = document.createElement('svs-panel')
  *   panel.transport = { capabilities, listSongs, getSong, analyze, preview,
  *                       createSong, updateSong, deleteSong, exportSong, getConfig,
- *                       saveConfig, listVoicebanks, providerUsage, mediaUsage, clearMediaCache }
+ *                       saveConfig, listVoicebanks, providerUsage, mediaUsage, clearMediaCache,
+ *                       runtimeStatus, ensureRuntime }  (last two are optional)
  *
  * Shadow DOM keeps the styles local; the host themes it by setting the
  * `--svs-*` custom properties documented in the `:host` rule below.
@@ -391,6 +392,10 @@ function fmtBytes(bytes) {
     unit++
   }
   return `${value >= 100 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`
+}
+
+function runtimeSourceLabel(source) {
+  return { config: '插件配置路径', env: '环境变量', managed: '私有运行时', system: '系统 PATH' }[source] || '已安装'
 }
 
 /** Quota quantities keep two decimals and group thousands, like `svs usage`. */
@@ -832,6 +837,9 @@ export class SvsPanel extends HTMLElement {
       quotaRequest: 0,
       mediaUsage: null,
       mediaError: '',
+      runtimeInfo: null,
+      runtimeError: '',
+      runtimeChecking: false,
       loading: true,
     }
   }
@@ -1131,6 +1139,7 @@ export class SvsPanel extends HTMLElement {
     this._focusPage()
     if (page === 'settings') {
       void this._refreshMediaUsage()
+      void this._refreshRuntimeStatus()
       void this._refreshProviderUsage()
     }
   }
@@ -1925,6 +1934,7 @@ export class SvsPanel extends HTMLElement {
       ...providerCards,
       h('div', { class: 'pref-row' }, addProvider),
       voicebankCard,
+      this._renderRuntimeCard(locked),
       this._renderMediaCacheCard(edit, locked, updateStatus, field),
       advanced,
       h('div', { class: 'pref-row' }, pending, save))
@@ -2163,6 +2173,77 @@ export class SvsPanel extends HTMLElement {
     const failed = typeof usage.failed === 'number' && Number.isFinite(usage.failed) ? Math.round(usage.failed) : 0
     return h('span', { class: 'hint' },
       `本窗口：${calls} 次调用（成功 ${ok} / 失败 ${failed}）· 音频 ${fmtQuotaSeconds(usage.audioSeconds)} · GPU ${fmtQuotaSeconds(usage.gpuSeconds)}`)
+  }
+
+  _renderRuntimeCard(locked) {
+    const transport = this._transportUsed
+    if (typeof transport?.runtimeStatus !== 'function') return null
+    const state = this._state
+    const info = state.runtimeInfo
+    const canEnsure = typeof transport?.ensureRuntime === 'function'
+    const summary = state.runtimeError !== ''
+      ? `检测失败：${state.runtimeError}`
+      : info === null ? '正在检测 Node 运行环境…'
+        : info.ok === true ? `可用 · ${info.version || 'Node.js'}（${runtimeSourceLabel(info.source)}）`
+          : `未就绪 · ${info.message || '未找到 Node.js'}`
+    const busy = state.runtimeChecking === true
+    const detail = info !== null && info.ok !== true && typeof info.message === 'string'
+      ? info.message
+      : info !== null && info.node ? String(info.node) : ''
+    return h('section', { class: 'pref-card pref-stack' },
+      h('div', { class: 'pref-row' },
+        h('strong', null, '运行环境（Node.js）'),
+        h('span', { class: info !== null && info.ok === true && state.runtimeError === '' ? 'pref-status' : 'pref-status pref-status-warn' }, busy ? '正在检测/自动补装…' : summary),
+        h('button', {
+          type: 'button', disabled: locked || busy || (!canEnsure && info !== null),
+          onclick: () => { void this._ensureRuntime() },
+        }, busy ? '处理中…' : info !== null && info.ok === true ? '重新检测' : '检测/修复运行环境'),
+      ),
+      h('span', { class: 'hint' }, canEnsure
+        ? '缺少 Node 22.19+ 时会自动下载便携运行时到插件数据目录（升级插件不丢失，优先走国内镜像并做 SHA256 校验），下载期间请稍候。'
+        : '查看当前宿主使用的 Node.js 运行环境。'),
+      detail !== '' ? h('span', { class: 'hint', style: 'word-break:break-all' }, detail) : null,
+    )
+  }
+
+  async _refreshRuntimeStatus() {
+    const transport = this._transportUsed
+    if (typeof transport?.runtimeStatus !== 'function') return
+    const state = this._state
+    try {
+      const info = await transport.runtimeStatus()
+      if (state !== this._state) return
+      state.runtimeInfo = info
+      state.runtimeError = ''
+    } catch (error) {
+      if (state !== this._state) return
+      state.runtimeError = messageOf(error)
+    }
+    if (this.isConnected && this._page === 'settings') this._render()
+  }
+
+  async _ensureRuntime() {
+    const transport = this._transportUsed
+    const state = this._state
+    if (state.runtimeChecking) return
+    state.runtimeChecking = true
+    state.runtimeError = ''
+    this._render()
+    try {
+      const fn = typeof transport?.ensureRuntime === 'function' ? transport.ensureRuntime.bind(transport) : transport.runtimeStatus.bind(transport)
+      const info = await fn()
+      if (state !== this._state) return
+      state.runtimeInfo = info
+      state.runtimeError = ''
+    } catch (error) {
+      if (state !== this._state) return
+      state.runtimeError = messageOf(error)
+    } finally {
+      if (state === this._state) {
+        state.runtimeChecking = false
+        if (this.isConnected && this._page === 'settings') this._render()
+      }
+    }
   }
 
   _renderMediaCacheCard(edit, locked, updateStatus, field) {

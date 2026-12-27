@@ -27,10 +27,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from astrbot_plugin import PLUGIN, build_zip  # noqa: E402  (tools/ is on sys.path)
 
+sys.path.insert(0, str(PLUGIN))
+import node_runtime  # noqa: E402  (adapters/astrbot is on sys.path)
+
 PLUGIN_NAME = 'astrbot_plugin_dclilt'
-MIN_NODE = (22, 19)
+MIN_NODE = node_runtime.MIN_NODE
 REQUIRED = [
-    'main.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'INSTALL.md',
+    'main.py', 'node_runtime.py', 'metadata.yaml', '_conf_schema.json', 'README.md', 'INSTALL.md',
     'catalog.json',
     'skills/compose/SKILL.md', 'vendor/skills/compose/SKILL.md',
     'vendor/bin/svs.mjs', 'vendor/bin/svs-api.mjs', 'vendor/core/index.js',
@@ -124,28 +127,23 @@ def run(argv, timeout):
     return done.returncode, done.stdout.decode('utf-8', 'replace'), done.stderr.decode('utf-8', 'replace')
 
 
-def find_node(explicit, cfg):
-    """Resolve a Node.js >= 22.19 executable and its version string."""
-    for name in (explicit, cfg.get('node_path'), os.environ.get('NODE_BIN'), 'node'):
-        if not name:
-            continue
-        try:
-            code, stdout, _ = run([str(name), '--version'], 15)
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        version = stdout.strip()
-        match = re.search(r'v?(\d+)\.(\d+)', version)
-        if code != 0 or not match:
-            continue
-        if (int(match.group(1)), int(match.group(2))) < MIN_NODE:
+def find_node(explicit, cfg, data_dir=None, ensure=True):
+    """Resolve a Node.js >= 22.19 executable; auto-bootstrap a private copy when missing."""
+    if explicit:
+        version = node_runtime.probe_node(explicit)
+        if version is None:
             raise SystemExit(
-                f'Node.js 版本过低: {name} -> {version}；需要 >= v{MIN_NODE[0]}.{MIN_NODE[1]}。'
+                f'--node 指定的可执行文件不存在、无法运行或版本低于 v{MIN_NODE[0]}.{MIN_NODE[1]}: {explicit}'
             )
-        return str(name), version
-    raise SystemExit(
-        f'找不到可用的 Node.js（>= v{MIN_NODE[0]}.{MIN_NODE[1]}）。'
-        '请先安装 Node.js，或传入 --node <可执行文件路径>。'
-    )
+        return str(explicit), version
+    try:
+        info = node_runtime.ensure_node(
+            data_dir, configured=cfg.get('node_path'), allow_download=ensure,
+            log=lambda message: print(f'[dclilt] {message}', file=sys.stderr, flush=True),
+        )
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
+    return info['node'], info['version']
 
 
 def verify(plugin_dir, node):
@@ -210,9 +208,9 @@ def next_steps(plugin_dir, data_dir, node='node'):
         token = f'{exe} {cli} --data-dir {data} config set dcsynthToken --stdin < token.txt'
     return [
         '在 AstrBot WebUI → 插件 页重载 astrbot_plugin_dclilt（或重启 AstrBot）；日志出现 `SVS ready:` 表示已加载。',
-        '确认 AstrBot 运行环境有 Node.js >= 22.19（Docker 容器内执行 docker exec <容器> node --version）；'
-        '没有就先安装并在插件配置里设置 node_path。',
-        '打开 WebUI → DClilt 曲库 → 合成服务设置，填写声库与 Token；或执行：',
+        'Node.js 运行时已自动解析/补装（插件运行时会优先复用 <data-dir>/runtime/ 下的私有 Node；'
+        '若 AstrBot 在 Docker 容器内且与脚本机器平台不同，容器内首次调用时会自动补齐对应平台的私有 Node）。',
+        '打开 WebUI → DClilt 曲库 → 合成服务设置，粘贴 API Token 并点选声库（Token 在 https://dcsynth.coze.site/web/account 登录、订阅免费版后点「创建 API Key」获取，只显示一次；不要发到群聊）；或执行：',
         f'{exe} {cli} --data-dir {data} config set dcsynthSinger <声库>',
         token,
         '默认只读；需要在聊天里学歌或改曲库时，在 AstrBot 插件配置里打开 allow_writes 并重载。',
@@ -244,7 +242,8 @@ def emit(result, as_json):
 def main():
     parser = argparse.ArgumentParser(description='把 AstrBot SVS 插件安装到本地 AstrBot 并自检。')
     parser.add_argument('--astrbot-root', help='AstrBot 根目录（该目录下应有 data/plugins）')
-    parser.add_argument('--node', help='Node.js 22.19+ 可执行文件路径')
+    parser.add_argument('--node', help='Node.js 22.19+ 可执行文件路径（不填则自动检测并在缺失时自动补装）')
+    parser.add_argument('--no-ensure-node', action='store_true', help='缺少 Node 时不自动下载便携运行时，直接报错退出')
     parser.add_argument('--json', action='store_true', help='输出机器可读 JSON')
     parser.add_argument('--dry-run', action='store_true', help='只打包并自检，不写入 AstrBot')
     args = parser.parse_args()
@@ -259,7 +258,9 @@ def main():
         raise SystemExit(root_error)
 
     cfg = plugin_config(root)
-    node, node_version = find_node(args.node, cfg)
+    data_dir = song_data_dir(root) if root else None
+    runtime_home = data_dir if data_dir is not None else Path.home() / '.dclilt'
+    node, node_version = find_node(args.node, cfg, data_dir=runtime_home, ensure=not args.no_ensure_node)
 
     with tempfile.TemporaryDirectory(prefix='dclilt-install-') as tmp:
         plugin_zip, count = build_zip(Path(tmp) / f'{PLUGIN_NAME}.zip', node=node)
@@ -268,7 +269,6 @@ def main():
             with zipfile.ZipFile(plugin_zip) as archive:
                 archive.extractall(check_dir)
             tools = verify(check_dir, node)
-            data_dir = song_data_dir(root) if root else None
             result = {
                 'ok': True, 'dryRun': True, 'astrbotRoot': str(root) if root else None,
                 'pluginDir': None, 'backup': None, 'dataDir': str(data_dir) if data_dir else None,
@@ -284,7 +284,6 @@ def main():
             raise SystemExit(root_error)
         target, backup = install(plugin_zip, root)
         tools = verify(target, node)
-        data_dir = song_data_dir(root)
         result = {
             'ok': True, 'dryRun': False, 'astrbotRoot': str(root),
             'pluginDir': str(target), 'backup': str(backup) if backup else None,

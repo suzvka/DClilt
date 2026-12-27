@@ -709,8 +709,31 @@ try {
     assert.equal(bare.shadow.textContent.includes('正在读取占用'), false, 'no cache usage summary without mediaUsage')
     assert.equal([...bare.shadow.querySelectorAll('button')].some((node) => node.textContent === '清理缓存'), false,
       'clear button is hidden without clearMediaCache')
+    assert.equal(bare.shadow.textContent.includes('运行环境（Node.js）'), false,
+      'runtime card is hidden without runtimeStatus')
   } finally {
     bare.element.remove()
+  }
+  let ensuredCount = 0
+  const runtimeMount = await mountSettings({
+    ...minimalMethods,
+    async runtimeStatus() {
+      return { ok: false, node: '', version: '', source: 'missing', message: '未找到 Node.js >= 22.19' }
+    },
+    async ensureRuntime() {
+      ensuredCount += 1
+      return { ok: true, node: '/data/runtime/node-v22.19.0-linux-x64/node', version: 'v22.19.0', source: 'managed', message: '已自动安装私有 Node.js v22.19.0' }
+    },
+  })
+  try {
+    await waitFor(() => [...runtimeMount.shadow.querySelectorAll('button')].find((n) => n.textContent === '检测/修复运行环境'),
+      'runtime repair button renders with runtimeStatus + ensureRuntime')
+    click([...runtimeMount.shadow.querySelectorAll('button')].find((n) => n.textContent === '检测/修复运行环境'))
+    await waitFor(() => runtimeMount.shadow.textContent.includes('可用 · v22.19.0（私有运行时）'),
+      'runtime status updates after ensureRuntime resolves')
+    assert.equal(ensuredCount, 1, 'ensureRuntime invoked once')
+  } finally {
+    runtimeMount.element.remove()
   }
   const readOnlyCache = await mountSettings({ ...minimalMethods, mediaUsage: transport.mediaUsage })
   try {

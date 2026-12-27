@@ -19,7 +19,7 @@ DClilt 是一款为 AI Bot 框架打造的通用唱歌插件。你可以在聊�
 dsh plugin --profile web add dsh-dclilt
 ```
 
-AstrBot 用户与其他安装方式见[安装指南](INSTALL.md)。装好后到「合成服务设置」填入你的 DCsynth 声库名和 Token。请在设置页填写 Token，不要发到群聊里。
+AstrBot 用户与其他安装方式见[安装指南](INSTALL.md)（缺少 Node 22 时安装脚本与插件运行时会自动补装便携运行时）。装好后到「合成服务设置」粘贴 API Token 并点选声库：Token 在 <https://dcsynth.coze.site/web/account> 登录、点「订阅免费版」后点「创建 API Key」获取（只显示一次）。请在设置页填写 Token，不要发到群聊里。
 
 ## 从一句话开始写歌
 

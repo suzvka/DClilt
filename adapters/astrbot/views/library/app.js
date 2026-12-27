@@ -116,6 +116,8 @@ const transport = {
   providerUsage: (providerId) => rpc('usage', providerId ? { providerId } : {}),
   mediaUsage: () => rpc('media.usage'),
   clearMediaCache: () => rpc('media.clear'),
+  runtimeStatus: () => rpc('runtime.status'),
+  ensureRuntime: () => rpc('runtime.ensure'),
 }
 
 const darkQuery = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null

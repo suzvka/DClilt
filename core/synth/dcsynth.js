@@ -4,6 +4,52 @@ import { assertSequential } from '../compile.js'
 import { decodeWav, encodeWav } from '../wav.js'
 import { activeConnection, connectionOf, DEFAULT_DCSYNTH_BASE_URL } from '../providers.js'
 import { HANZI, isZhLanguage, normalizeLanguage } from '../languages.js'
+import { ERROR_CODES, svsError } from '../errors.js'
+
+/** Account console URL where a signed-in user subscribes free and issues an API Key. */
+function consoleAccountUrl(connection) {
+  const base = String(connection?.baseUrl || '').replace(/\/+$/, '') || 'https://dcsynth.coze.site'
+  try { return new URL('/web/account', base).href } catch { return 'https://dcsynth.coze.site/web/account' }
+}
+
+/**
+ * One preflight error listing every missing connection field at once, with
+ * steps both a person and a model can act on. Never asks for Token in chat.
+ */
+function missingCredentialError(connection, missing) {
+  const labels = { baseUrl: 'API 基础地址', token: 'API Token', singer: '演唱声库' }
+  const accountUrl = consoleAccountUrl(connection)
+  const lines = [
+    `[MISSING_CREDENTIAL] 唱歌服务还缺少配置：${missing.map((key) => labels[key] || key).join('、')}。请勿重试合成，也切勿让用户把 Token 发到聊天里（不要在聊天里收集 Token）。`,
+    '请引导用户本人按下面步骤完成：',
+  ]
+  if (missing.includes('token')) {
+    lines.push(
+      `- 打开 ${accountUrl} 登录/注册（登录后自动跳回该页）；若尚未订阅套餐，先点「订阅免费版」（免费额度每日 10,000 credits，每日 04:00 刷新）。`,
+      '- 点击「创建 API Key」，立即复制 dcs_sk_ 开头的密钥（完整密钥只显示这一次，关闭后无法找回）。',
+    )
+  }
+  lines.push('- 到本插件设置页的「合成服务设置」，把密钥粘贴进「API Token」保存。')
+  if (missing.includes('singer')) {
+    lines.push('- 在「合成服务设置」的声库列表里点选一个声库保存即可（不用手抄声库名）。')
+  }
+  if (missing.includes('baseUrl')) {
+    lines.push('- 在「合成服务设置」填写 API 基础地址（官方地址：https://dcsynth.coze.site）。')
+  }
+  return svsError(ERROR_CODES.MISSING_CREDENTIAL, lines.join('\n'), { missing: missing.slice() })
+}
+
+function invalidCredentialError(connection, status, detail) {
+  const suffix = detail ? `（返回：${String(detail).replace(/\s+/g, ' ').slice(0, 200)}）` : ''
+  return svsError(
+    ERROR_CODES.INVALID_CREDENTIAL,
+    `[INVALID_CREDENTIAL] 声音服务 API Token 无效、已过期或已被吊销（HTTP ${status}）${suffix}。`
+      + '请勿用原 Token 反复重试，也切勿让用户把新 Token 发到聊天里。'
+      + `请引导管理员打开 ${consoleAccountUrl(connection)} 登录后点「重新生成」签发新密钥并立即复制（只显示一次），`
+      + '再到本插件「合成服务设置」更新 API Token。',
+    { status },
+  )
+}
 
 export { encodeWav } from '../wav.js'
 
@@ -44,7 +90,6 @@ function prepareRequest(readConfig, request) {
   const config = readConfig()
   const connection = activeConnection(config)
   const singer = connection.singer || request.voice || ''
-  if (!singer) throw new Error('未选择声库。请先在「合成服务设置」选择声库。')
   // Request language may be empty (legacy: zh rules, field left out of the
   // payload); a note may override it for mixed-language songs.
   const language = normalizeLanguage(request.language)
@@ -67,7 +112,14 @@ function prepareRequest(readConfig, request) {
   }
 
   const base = String(connection.baseUrl || '').replace(/\/+$/, '')
-  if (base === '') throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API 基础地址。`)
+  const token = connection.token || process.env[config.synthKeyEnv || 'DCSYNTH_API_TOKEN'] || ''
+  // Report every missing credential at once instead of making the user fix
+  // voicebank and token in separate failed attempts.
+  const missing = []
+  if (base === '') missing.push('baseUrl')
+  if (!token) missing.push('token')
+  if (!singer) missing.push('singer')
+  if (missing.length) throw missingCredentialError(connection, missing)
   let root
   try { root = new URL(base) } catch { throw new Error(`${connection.name} API 地址不是有效 URL。`) }
   if (root.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(root.hostname)) throw new Error(`${connection.name} API 必须使用 HTTPS（本机回环地址除外）。`)
@@ -76,8 +128,6 @@ function prepareRequest(readConfig, request) {
   // discriminated by `body.op`; only synthesis appends `/synth`.
   const taskEndpoint = new URL(`${base}/v1/${encodeURIComponent(engine)}`)
   const endpoint = new URL(`${taskEndpoint.href}/synth`)
-  const token = connection.token || process.env[config.synthKeyEnv || 'DCSYNTH_API_TOKEN'] || ''
-  if (!token) throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API Token。`)
   return { config, connection, singer, language, taskEndpoint, endpoint, token }
 }
 
@@ -254,6 +304,7 @@ export function createDcsynthSynth(readConfig) {
       }
       if (!response.ok) {
         const detail = (await response.text().catch(() => '')).slice(0, 600)
+        if (response.status === 401 || response.status === 403) throw invalidCredentialError(connection, response.status, detail)
         const error = new Error(`DCsynth 返回 HTTP ${response.status}${detail ? `：${detail}` : ''}`)
         // A rate limit or a bad gateway passes; a rejected request does not.
         if (response.status === 429 || response.status >= 500) {
@@ -264,10 +315,11 @@ export function createDcsynthSynth(readConfig) {
       const result = await readResult(response)
       if (result?.type === 'error') {
         const problem = result.problem ?? result
-        const error = new Error(`DCsynth 合成失败${problem.code ? ` (${problem.code})` : ''}：${problem.message ?? problem.detail ?? '未知错误'}`)
         // Streaming answers keep HTTP 200 and put the failure in the terminal
         // NDJSON event: honour problem.status as if it were the HTTP status.
         const status = Number(problem.status)
+        if (status === 401 || status === 403) throw invalidCredentialError(connection, status, problem.message ?? problem.detail)
+        const error = new Error(`DCsynth 合成失败${problem.code ? ` (${problem.code})` : ''}：${problem.message ?? problem.detail ?? '未知错误'}`)
         if (Number.isFinite(status) && status >= 500) throw retryable(error)
         throw error
       }
@@ -487,7 +539,7 @@ async function postMelodyRequest(readConfig, endpointPath, payload, signal, erro
   try { root = new URL(base) } catch { throw new Error(`${connection.name} API 地址不是有效 URL。`) }
   if (root.protocol !== 'https:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(root.hostname)) throw new Error(`${connection.name} API 必须使用 HTTPS（本机回环地址除外）。`)
   const token = connection.token || process.env[config.synthKeyEnv || 'DCSYNTH_API_TOKEN'] || ''
-  if (!token) throw new Error(`请先在「合成服务设置」填写服务商「${connection.name}」的 API Token。`)
+  if (!token) throw missingCredentialError(connection, ['token'])
 
   const endpoint = `${base}${endpointPath}`
   const timeout = AbortSignal.timeout(config.timeoutMs ?? 120_000)
@@ -515,6 +567,7 @@ async function postMelodyRequest(readConfig, endpointPath, payload, signal, erro
       const body = JSON.parse(raw)
       detail = [body.code, body.detail ?? body.title ?? body.message].filter(Boolean).join(' ') || raw
     } catch { /* non-JSON body: keep the raw excerpt */ }
+    if (response.status === 401 || response.status === 403) throw invalidCredentialError(connection, response.status, detail)
     const error = new Error(`DCsynth ${errorLabel}返回 HTTP ${response.status}${detail ? `：${detail}` : ''}`)
     if (response.status === 429 || response.status >= 500) {
       throw retryable(error, retryAfterMs(response.headers.get('retry-after')))
@@ -524,8 +577,9 @@ async function postMelodyRequest(readConfig, endpointPath, payload, signal, erro
   const result = await readResult(response)
   if (result?.type === 'error') {
     const problem = result.problem ?? result
-    const error = new Error(`DCsynth ${errorLabel}失败${problem.code ? ` (${problem.code})` : ''}：${problem.message ?? problem.detail ?? '未知错误'}${oovAdvice(problem)}`)
     const status = Number(problem.status)
+    if (status === 401 || status === 403) throw invalidCredentialError(connection, status, problem.message ?? problem.detail)
+    const error = new Error(`DCsynth ${errorLabel}失败${problem.code ? ` (${problem.code})` : ''}：${problem.message ?? problem.detail ?? '未知错误'}${oovAdvice(problem)}`)
     if (Number.isFinite(status) && status >= 500) throw retryable(error)
     throw error
   }
