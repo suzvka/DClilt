@@ -10,6 +10,7 @@
  */
 
 import { midiImporter } from './import/midi-importer.js'
+import { dspxImporter } from './import/dspx-importer.js'
 import { createJobs } from './jobs.js'
 import { configure, readConfig } from './library.js'
 import { runStartupMigrations } from './migrations.js'
@@ -71,6 +72,7 @@ export function createSvs({ dataDir, mediaUrl, effect, jobs, retryQuarantine = t
   }
 
   own(() => service.registerImporter(midiImporter))
+  own(() => service.registerImporter(dspxImporter))
   own(() => service.registerSynth(createHttpSynth(readConfig)))
   own(() => service.registerSynth(createDcsynthSynth(readConfig)))
   if (readConfig().enableMockSynth) own(() => service.registerSynth(createMockSynth()))

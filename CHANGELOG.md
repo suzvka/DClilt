@@ -1,3 +1,20 @@
+## [0.3.4] - 2026-12-27
+
+### 新增
+
+- DSPX 工程导入导出：学歌导入支持 `.dspx`（按 `singing` 片段列候选、自动处理裁剪/变速/拖音/语言）；乐谱工作台新增「导入 .dspx」（多候选选择）与「导出 .dspx」（纯 JSON 未压缩，DiffScope 可直接打开）。
+- 纯 JS `fzstd` 解压 zstd 压缩的 `.dspx`（浏览器与 Node 通用，含解压体积上限保护）；导出默认未压缩，需要 zstd 压缩时可注入压缩器。
+- `import analyze` 支持 http(s) 下载直链（30s 超时、流式体积上限、跳转后按 `fname` 等提取文件名），群文件/聊天文件直链可直接传入学习。
+
+### 变更
+
+- 文件学习不再按扩展名前置过滤：AstrBot 聊天附件移除 MIDI 后缀白名单，agent 可主动给任意格式文件路径或直链；统一交已注册解析器按内容识别，无法解析时报错并列出支持的格式（保留 `maxMidiBytes` 大小保护）。
+- `@yungui/omni-score` 依赖升级至 `^0.2.6`（使用其开放的 `ScoreFormatAdapter` 契约与 `replaceDoc`）；AstrBot 离线 vendor 包纳入 `fzstd`。
+
+### 修复
+
+- 修复拖音组内手动改时值被提交钩子 `closeMelismaGaps` 静默改回、以及 omni-score 原生 `lyric: ''` 拖音尾在导出 `.dspx` 时被过滤丢失的问题；拖音在 `StudioDoc` 内统一用 `groupId` 语义表达，导出按各音符实际起止时间写 `'-'` 续音。
+
 ## [0.3.3] - 2026-12-27
 
 ### 变更

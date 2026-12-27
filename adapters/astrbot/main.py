@@ -148,8 +148,6 @@ def _parse_audio_command(command):
     return {'jobId': positionals[0] if positionals else '', 'mode': mode}
 
 
-# A score the chat flow can learn: same extensions the importer claims.
-SCORE_SUFFIXES = {'.mid', '.midi', '.kar'}
 # Mirrors the library's default maxMidiBytes; the bridge enforces the real one.
 SCORE_LIMIT = 4 * 1024 * 1024
 
@@ -199,15 +197,8 @@ def _web_username():
 
 
 def _score_files(chain):
-    """The File segments of a message chain that look like score files."""
-    out = []
-    for seg in chain:
-        if not isinstance(seg, File) and seg.__class__.__name__ != 'File':
-            continue
-        suffix = Path(str(getattr(seg, 'name', '') or '')).suffix.lower()
-        if suffix in SCORE_SUFFIXES:
-            out.append(seg)
-    return out
+    """Every File segment in the chain; format detection belongs to importers, not suffixes."""
+    return [seg for seg in chain if isinstance(seg, File) or seg.__class__.__name__ == 'File']
 
 
 def _read_capped(path):
@@ -659,11 +650,11 @@ class SingingPlugin(Star):
                 self.seen.clear()
         blocks = []
         for seg in files:
-            name = Path(str(getattr(seg, 'name', '') or 'upload.mid')).name or 'upload.mid'
+            name = Path(str(getattr(seg, 'name', '') or 'upload')).name or 'upload'
             if not self.writes:
                 if not self._local_score_path(seg) and not _http_url(getattr(seg, 'url', '')):
                     seg.url = ''
-                blocks.append(f'[SVS] 收到曲谱 {name}，但曲库当前只读（未开启 allow_writes），无法学习新曲。')
+                blocks.append(f'[SVS] 收到文件 {name}，但曲库当前只读（未开启 allow_writes），无法学习新曲。')
                 continue
             try:
                 data = await self._score_bytes(seg)
@@ -672,14 +663,14 @@ class SingingPlugin(Star):
             except ValueError as exc:
                 if not self._local_score_path(seg):
                     seg.url = ''
-                blocks.append(f'[SVS] 收到曲谱 {name}，但{exc}。')
+                blocks.append(f'[SVS] 收到文件 {name}，但{exc}。')
                 continue
             if data is None:
                 # AstrBot pre-downloads every File before the LLM call; leaving a
                 # dead URL on the segment would fail the whole turn.
                 if not self._local_score_path(seg):
                     seg.url = ''
-                blocks.append(f'[SVS] 收到曲谱 {name}，但读不到文件内容；可以在「SVS 曲库」页面手动上传。')
+                blocks.append(f'[SVS] 收到文件 {name}，但读不到文件内容；可以在「SVS 曲库」页面手动上传。')
                 continue
             blocks.append(await self._score_block(name, data))
         return '\n'.join(blocks) if blocks else None
@@ -791,14 +782,14 @@ class SingingPlugin(Star):
         """Analyze one upload and describe it as a model-facing hint block."""
         folder = self.home / 'uploads'
         folder.mkdir(parents=True, exist_ok=True)
-        target = folder / f'{uuid.uuid4().hex}{Path(name).suffix or ".mid"}'
+        target = folder / f'{uuid.uuid4().hex}{Path(name).suffix or ".bin"}'
         try:
             target.write_bytes(data)
             try:
                 async with self.lock:
                     value = await self._api('analyze', file=str(target), name=name)
             except BridgeError as exc:
-                return f'[SVS] 收到曲谱 {name}，但解析失败：{exc}'
+                return f'[SVS] 收到文件 {name}，但无法解析为可学习的曲谱：{exc}'
         finally:
             try:
                 target.unlink()

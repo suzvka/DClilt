@@ -28,6 +28,7 @@ VENDORED_PACKAGES = (
     ('midi-file', lambda rel: rel in ('package.json', 'index.js') or (
         rel.startswith('lib/') and rel.endswith('.js')
     )),
+    ('fzstd', lambda rel: rel in ('package.json', 'esm/index.mjs')),
 )
 
 

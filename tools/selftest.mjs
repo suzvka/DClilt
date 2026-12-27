@@ -408,6 +408,329 @@ try {
     assert.equal(midiFileName('  '), 'song.mid')
   })
 
+  console.log('\ndspx adapter & importer')
+  const { zstdCompressSync } = await import('node:zlib')
+  const { dspxAdapter, parseDspx, writeDspx, dspxToDoc, dspxFileName, DSPX_TPQN } = await import('../core/dspx/index.js')
+  const { dspxImporter } = await import('../core/import/dspx-importer.js')
+  const { assertImportableDoc } = await import('@yungui/omni-score')
+
+  const dspxNote = (pos, length, keyNum, lyric, extra = {}) => ({
+    centShift: 0,
+    keyNum,
+    length,
+    lyric,
+    pos,
+    language: '',
+    phonemes: { edited: [], original: [] },
+    pronunciation: { edited: '', original: '' },
+    vibrato: { amp: 0, end: 0, freq: 0, offset: 0, phase: 0, points: { amp: [], freq: [] }, start: 0 },
+    workspace: {},
+    ...extra,
+  })
+  const dspxFixture = () => ({
+    version: '1.0.0',
+    $schema: 'https://dspx.diffscope.org/schema/1.0.0/dspx.schema.json',
+    content: {
+      global: { author: 'tester', centShift: 0, editorId: 'org.diffscope.diffscope', editorName: 'DiffScope', name: '混合工程' },
+      master: { control: { gain: 0, mute: false, pan: 0 } },
+      timeline: {
+        tempos: [{ pos: 0, value: 120 }, { pos: 4800, value: 60 }],
+        timeSignatures: [{ index: 0, numerator: 4, denominator: 4 }, { index: 2, numerator: 3, denominator: 4 }],
+        labels: [],
+      },
+      tracks: [
+        {
+          name: '主旋律',
+          control: { gain: 0, mute: false, pan: 0, solo: false },
+          workspace: {},
+          clips: [
+            {
+              type: 'singing',
+              name: '片段A',
+              control: { gain: 0, mute: false, pan: 0 },
+              // Visible project window = [960, 4320), all inside the constant 120 BPM region.
+              time: { pos: 960, clipStart: 480, clipLen: 3360, length: 10000 },
+              params: {},
+              sources: null,
+              workspace: { diffscope: { defaultLanguage: 'zh' } },
+              notes: [
+                dspxNote(0, 240, 62, '裁'), // content [0,240) -> project [480,720), before visible window
+                dspxNote(240, 480, 60, '你'), // project [720,1200) -> visible [960,1200), len 240
+                dspxNote(720, 480, 62, '-'), // project [1200,1680)
+                dspxNote(750, 200, 64, '叠'), // overlaps previous note -> dropped
+                dspxNote(1200, 480, 64, ''), // empty lyric -> rest gap
+                dspxNote(1680, 480, 64, '停', { pronunciation: { edited: 'SP', original: '' } }), // SP -> rest gap
+                dspxNote(2160, 480, 67, '+'), // multi-syllable continuation -> '你'
+                dspxNote(2640, 480, 65, 'Hello', { language: 'eng' }), // note-level language override
+                dspxNote(5280, 480, 72, '尾裁'), // outside right edge
+              ],
+            },
+            {
+              type: 'singing',
+              name: '变速片段',
+              control: { gain: 0, mute: false, pan: 0 },
+              time: { pos: 4800, clipStart: 0, clipLen: 1920, length: 1920 },
+              params: {},
+              sources: { category: 'diffsinger', singers: [{ type: 'single', id: 'voice-a', extra: {}, workspace: {} }], mix: [] },
+              workspace: { diffscope: { defaultLanguage: 'eng' } },
+              notes: [dspxNote(0, 480, 67, '猫'), dspxNote(480, 480, 69, '喵')],
+            },
+          ],
+        },
+        {
+          name: '伴奏',
+          control: { gain: 0, mute: false, pan: 0, solo: false },
+          workspace: {},
+          clips: [
+            { type: 'audio', name: '音频', path: 'a.wav' },
+            {
+              type: 'singing',
+              name: '无限内容',
+              control: { gain: 0, mute: false, pan: 0 },
+              time: { pos: 10000, clipStart: 0, clipLen: 960, length: 0 },
+              params: {},
+              sources: null,
+              workspace: {},
+              notes: [dspxNote(0, 480, 60, '前'), dspxNote(1440, 480, 64, '超界')], // second note beyond clipLen 960
+            },
+            {
+              type: 'singing',
+              name: '零可见长度',
+              control: { gain: 0, mute: false, pan: 0 },
+              time: { pos: 12000, clipStart: 0, clipLen: 0, length: 4800 },
+              params: {},
+              sources: null,
+              workspace: {},
+              notes: [dspxNote(0, 480, 60, '空')],
+            },
+          ],
+        },
+      ],
+    },
+  })
+
+  const dspxPlain = new TextEncoder().encode(JSON.stringify(dspxFixture()))
+  const dspxZstd = new Uint8Array(zstdCompressSync(dspxPlain))
+
+  await check('sniffs DSPX 1.0.0 in both plain JSON and zstd, ignoring .osr and MIDI', () => {
+    assert.equal(dspxAdapter.sniff(dspxPlain), true)
+    assert.equal(dspxAdapter.sniff(dspxZstd), true)
+    assert.equal(dspxAdapter.sniff(new TextEncoder().encode(JSON.stringify({ version: 2, tracks: [] }))), false)
+    assert.equal(dspxAdapter.sniff(midi), false)
+  })
+
+  let dspxParsed
+  await check('splits candidates per singing clip, applies trim, overlap and rest rules', () => {
+    dspxParsed = parseDspx(dspxZstd)
+    assert.equal(dspxParsed.compressed, true)
+    assert.deepEqual(dspxParsed.candidates.map((c) => c.id), ['t0c0', 't0c1', 't1c1'])
+    assert.equal(dspxParsed.candidates[0].lyricCount, 3)
+    const e0 = dspxParsed.entries[0]
+    assert.deepEqual(e0.notes.map((n) => [n.start, n.length, n.midi, n.lyric]), [
+      [0, 240, 60, '你'],
+      [240, 480, 62, '-'],
+      [1680, 480, 67, '你'], // '+' inherited previous normal lyric; 2-beat rest gap before it
+      [2160, 480, 65, 'Hello'],
+    ])
+    assert.equal(e0.notes[1].groupId, e0.notes[0].groupId)
+    assert.notEqual(e0.notes[2].groupId, e0.notes[0].groupId)
+    assert.equal(e0.notes[3].language, 'en')
+    assert.ok(e0.notes[0].language === undefined)
+    assert.ok(e0.warnings.some((w) => w.includes('重叠') && w.includes('1 个')))
+    assert.ok(e0.warnings.some((w) => w.includes('+')))
+  })
+
+  await check('maps tempo changes by real seconds, measure-index time signatures and length=0 content', () => {
+    const e1 = dspxParsed.entries[1]
+    // At 60 BPM (project tick 4800+) each 480-tick quarter lasts 1s -> 960 ticks at 120 BPM.
+    assert.deepEqual(e1.notes.map((n) => [n.start, n.length]), [[0, 960], [960, 960]])
+    assert.equal(e1.language, 'en')
+    assert.deepEqual(e1.meter, [3, 4])
+    const e2 = dspxParsed.entries[2]
+    assert.equal(e2.id, 't1c1')
+    assert.deepEqual(e2.notes.map((n) => n.lyric), ['前'])
+    assert.equal(dspxParsed.meter[0], 4)
+    assert.ok(dspxParsed.warnings.some((w) => w.includes('变速')))
+    assert.ok(dspxParsed.warnings.some((w) => w.includes('非 singing')))
+  })
+
+  await check('dspxToDoc builds an importable StudioDoc with track and note language', () => {
+    const doc = dspxToDoc(dspxParsed, { candidateIds: ['t0c0'] })
+    assert.equal(doc.version, 2)
+    assert.equal(doc.ticksPerBeat, 480)
+    assert.equal(doc.tracks[0].language, 'zh')
+    assert.deepEqual(doc.meter, [4, 4])
+    assertImportableDoc(doc)
+    // Melisma tail becomes omni-score canonical non-carrier (`lyric: ''`, shared groupId).
+    assert.equal(doc.tracks[0].notes[0].lyric, '你')
+    assert.equal(doc.tracks[0].notes[1].lyric, '')
+    assert.equal(doc.tracks[0].notes[1].groupId, doc.tracks[0].notes[0].groupId)
+    assert.throws(() => dspxToDoc(dspxParsed, { candidateIds: ['nope'] }), /不存在/)
+    // Merging multiple candidates keeps ids/groups unique and concatenates sequentially.
+    const merged = dspxToDoc(dspxParsed, { candidateIds: ['t0c0', 't1c1'] })
+    const ids = merged.tracks[0].notes.map((n) => n.id)
+    assert.equal(new Set(ids).size, ids.length)
+  })
+
+  await check('writeDspx round-trips plain JSON and injected zstd compression', () => {
+    const doc = dspxToDoc(dspxParsed, { candidateIds: ['t0c0'] })
+    const plainBytes = writeDspx(doc, { compress: false, singerId: 'voice-x' })
+    const zstdBytes = writeDspx(doc, { compress: true, zstdCompress: (u8) => new Uint8Array(zstdCompressSync(u8)), singerId: 'voice-x' })
+    assert.equal(dspxAdapter.sniff(zstdBytes), true)
+    assert.throws(() => writeDspx(doc, { compress: true }), /压缩器/)
+    const backPlain = parseDspx(plainBytes)
+    const backZstd = parseDspx(zstdBytes)
+    for (const back of [backPlain, backZstd]) {
+      assert.deepEqual(
+        back.entries[0].notes.map((n) => [n.start, n.length, n.midi, n.lyric]),
+        doc.tracks[0].notes.map((n) => [n.start, n.length, n.midi, n.lyric === '' ? '-' : n.lyric]),
+      )
+    }
+    assert.equal(dspxFileName('晚风 / 星辰'), '晚风 星辰.dspx')
+  })
+
+  await check('manual note length edits survive commit and DSPX export for melisma groups', async () => {
+    const { resizeNote } = await import('@yungui/omni-score')
+    const { transformCommitDoc, prepareEditorDoc } = await import('../web/editor-src/doc-model.js')
+    const initial = prepareEditorDoc(dspxToDoc(dspxParsed, { candidateIds: ['t0c0'] }), { title: 't', language: 'zh' })
+    // Carrier n1 originally [0, 240), tail n2 [240, 720) with lyric: '' in same group.
+    const shortened = transformCommitDoc(initial, resizeNote(initial, initial.tracks[0].notes[0].id, 120))
+    assert.equal(shortened.tracks[0].notes[0].length, 120, 'shortening carrier to open a gap must not be reverted')
+    const lengthened = transformCommitDoc(shortened, resizeNote(shortened, shortened.tracks[0].notes[0].id, 400))
+    assert.equal(lengthened.tracks[0].notes[0].length, 400, 'lengthening carrier past tail onset must not be clipped')
+    const tailResized = transformCommitDoc(lengthened, resizeNote(lengthened, lengthened.tracks[0].notes[1].id, 900))
+    assert.equal(tailResized.tracks[0].notes[1].length, 900 - tailResized.tracks[0].notes[1].start)
+
+    const json = JSON.parse(new TextDecoder().decode(writeDspx(tailResized)))
+    const outNotes = json.content.tracks[0].clips[0].notes
+    assert.equal(outNotes.length, 4, 'canonical lyric:"" melisma tail is exported, not dropped')
+    assert.deepEqual(outNotes.map((n) => [n.pos, n.length, n.lyric]), [
+      [0, 400, '你'],
+      [240, 660, '-'],
+      [1680, 480, '你'],
+      [2160, 480, 'Hello'],
+    ], 'exported slurs keep each member\'s manually edited pos and length')
+  })
+
+  await check('import analyze accepts any file extension and reports format errors from parsers', async () => {
+    const { runCli } = await import('../core/cli.js')
+    const cliService = new SvsService()
+    cliService.registerImporter(dspxImporter)
+    const oddPath = join(tempHome, 'chat-upload.unknown-ext')
+    writeFileSync(oddPath, dspxPlain)
+    const analyzed = JSON.parse((await runCli(`import analyze "${oddPath}" --json`, undefined, { service: cliService })).output)
+    assert.equal(analyzed.importer, 'dspx')
+    assert.equal(analyzed.candidates.length, 3)
+
+    const garbagePath = join(tempHome, 'notes.txt')
+    writeFileSync(garbagePath, 'plain text, definitely not a score')
+    await assert.rejects(runCli(`import analyze "${garbagePath}"`, undefined, { service: cliService }), /no registered importer/)
+    const emptyMid = join(tempHome, 'empty.mid')
+    writeFileSync(emptyMid, '')
+    await assert.rejects(runCli(`import analyze "${emptyMid}"`, undefined, { service: cliService }), /no registered importer/)
+  })
+
+  await check('import analyze downloads http(s) URLs with size cap, redirects and fname filename', async () => {
+    const { runCli } = await import('../core/cli.js')
+    const { createServer } = await import('node:http')
+    const { readConfig } = await import('../core/library.js')
+    const cliService = new SvsService()
+    cliService.registerImporter(dspxImporter)
+    const limit = readConfig().maxMidiBytes
+    const server = createServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1')
+      if (u.pathname === '/redirect') {
+        res.writeHead(302, { location: `/download/ftn?fname=${encodeURIComponent('群文件 试作曲.mid')}` })
+        res.end()
+        return
+      }
+      if (u.pathname === '/download/ftn') {
+        // ftn URLs end in an opaque hash segment with empty fname; here fname carries the name.
+        res.writeHead(200, { 'content-type': 'application/octet-stream' })
+        res.end(Buffer.from(dspxPlain))
+        return
+      }
+      if (u.pathname === '/opaque/') {
+        res.writeHead(200, { 'content-length': String(dspxPlain.byteLength) })
+        res.end(Buffer.from(dspxPlain))
+        return
+      }
+      if (u.pathname === '/stream-too-big') {
+        // No content-length: must be stopped by the streaming cap.
+        res.writeHead(200, { 'transfer-encoding': 'chunked' })
+        res.write(Buffer.alloc(limit + 1))
+        res.end()
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const base = `http://127.0.0.1:${server.address().port}`
+    try {
+      const direct = JSON.parse((await runCli(`import analyze "${base}/redirect" --json`, undefined, { service: cliService })).output)
+      assert.equal(direct.importer, 'dspx')
+      assert.equal(direct.name, '群文件 试作曲.mid', 'name comes from fname query parameter, not the hash path')
+
+      const opaque = JSON.parse((await runCli(`import analyze "${base}/opaque/" --json`, undefined, { service: cliService })).output)
+      assert.equal(opaque.importer, 'dspx')
+
+      await assert.rejects(runCli(`import analyze "${base}/missing"`, undefined, { service: cliService }), /HTTP 404/)
+      await assert.rejects(runCli(`import analyze "${base}/stream-too-big"`, undefined, { service: cliService }), /at most .* bytes/)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  await check('dspxImporter integrates into SvsService without turning rests into 呐', async () => {
+    const svsService = new SvsService()
+    svsService.registerImporter(dspxImporter)
+    const { importer, imported } = svsService.import(dspxZstd, { name: '混合工程.dspx' })
+    assert.equal(importer.id, 'dspx')
+    assert.deepEqual(imported.candidates.map((c) => c.id), ['t0c0', 't0c1', 't1c1'])
+    const built = score.buildSong({
+      id: 'sq_dspx_test',
+      title: 'DSPX测试',
+      source: { name: '混合工程.dspx', importer: 'dspx' },
+      imported,
+      candidateId: 't0c0',
+      language: 'zh',
+    })
+    const lyrics = built.song.notes.map((n) => n.syllable)
+    assert.deepEqual(lyrics, ['你', '-', '你', 'Hello'])
+    assert.equal(built.song.notes[0].dur, 0.5)
+    assert.equal(built.song.notes[3].language, 'en')
+    assert.ok(!lyrics.includes('呐'), 'rest gap must not become placeholder lyric 呐')
+  })
+
+  await check('analyze + learn learn a DSPX clip through createSvs', async () => {
+    const { createSvs } = await import('../core/index.js')
+    const ingest = await import('../core/ingest.js')
+    const prevHome = library.svsHome()
+    const embedded = createSvs({ dataDir: join(tempHome, 'svs-dspx-learn') })
+    try {
+      assert.deepEqual(embedded.service.capabilities().importers.map((i) => i.id).slice(0, 2), ['midi', 'dspx'])
+      const analyzed = ingest.analyze(embedded.service, dspxZstd, '混合工程.dspx')
+      assert.equal(analyzed.importer, 'dspx')
+      const learned = ingest.learn(embedded.service, {
+        sha256: analyzed.sha256,
+        candidateId: 't0c0',
+        name: '混合工程.dspx',
+        importer: 'dspx',
+        title: 'DSPX学歌',
+      })
+      assert.equal(learned.song.format, 'dspx')
+      assert.equal(learned.song.language, 'zh')
+      const stored = library.getSong(learned.song.id)
+      const storedNotes = vocalNotesOf(stored.score)
+      assert.deepEqual(storedNotes.map((n) => n.lyric), ['你', '-', '你', 'Hello'])
+      assert.equal(storedNotes[3].language, 'en')
+    } finally {
+      embedded.dispose()
+      library.configure({ dataDir: prevHome })
+    }
+  })
+
   console.log('\nline model')
   await check('buildLines splits at explicit breaks', () => {
     const built = score.buildLines(song.notes, [4, 8])
@@ -2902,7 +3225,9 @@ try {
         ],
       }],
     }, { title: 'gapped', language: 'zh' })
-    assert.equal(gapped.tracks[0].notes[0].length, 601, 'a gap inside a melisma group is closed so the tail stays in its group')
+    assert.equal(gapped.tracks[0].notes[0].length, 600, 'manual note length is not rewritten to close group gaps')
+    assert.equal(gapped.tracks[0].notes[1].length, 500, 'tail note length is kept verbatim')
+    assert.equal(gapped.tracks[0].notes[1].groupId, gapped.tracks[0].notes[0].groupId, 'group membership is preserved without changing length')
     assert.equal(gapped.tracks[0].notes[2].start, 1500, 'gaps between groups are untouched')
   })
 

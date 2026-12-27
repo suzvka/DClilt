@@ -63,33 +63,6 @@ function assignGroupIds(notes) {
   return notes
 }
 
-/**
- * A melisma group is one sustained syllable: omni-score inserts a gap rest for
- * any positive hole between two notes and that rest ends the open group, so a
- * tail after the hole would land in its own unit without a lyric. MIDI imports
- * leave such holes (sub-tick rounding like 54935+602 → 55538, or a short
- * performance pause inside a held syllable); make each group's notes touch by
- * extending the earlier member to the next member's onset.
- */
-function closeMelismaGaps(notes) {
-  for (let index = 1; index < notes.length; index++) {
-    const previous = notes[index - 1]
-    const note = notes[index]
-    if (note.groupId !== previous.groupId) continue
-    const end = previous.start + previous.length
-    if (note.start > end) {
-      previous.length = note.start - previous.start
-    } else if (note.start < end && note.start > previous.start) {
-      previous.length = Math.max(1, note.start - previous.start)
-    }
-  }
-  return notes
-}
-
-function normalizeEditorNotes(notes) {
-  return closeMelismaGaps(assignGroupIds(notes))
-}
-
 function editorNote(note) {
   return {
     ...note,
@@ -108,7 +81,7 @@ export function prepareEditorDoc(rawScore, { title, language } = {}) {
   const chosen = pickPrimaryTrack(sourceTracks)
   const lang = cleanLanguage(language) || cleanLanguage(chosen?.language) || 'zh'
   const rawNotes = chosen && Array.isArray(chosen.notes) ? chosen.notes : []
-  const notes = normalizeEditorNotes(sortByStart(rawNotes.map(editorNote)))
+  const notes = assignGroupIds(sortByStart(rawNotes.map(editorNote)))
   const track = {
     id: PRIMARY_TRACK_ID,
     kind: 'vocal',
@@ -131,13 +104,14 @@ export function prepareEditorDoc(rawScore, { title, language } = {}) {
 
 /**
  * `useScoreEditor` commit hook: keep the note fields omni-score produced
- * (lyric, pinyin override, explicit syllable spec, automation layers) and only
- * re-normalize group ids / melisma gaps on cloned notes.
+ * (start/length, lyric, pinyin override, explicit syllable spec, automation
+ * layers) and only sort and normalize group ids on cloned notes. Manual note
+ * durations are never rewritten here.
  */
 export function transformCommitDoc(prev, next) {
   const nextTrack = pickPrimaryTrack(next?.tracks)
   if (nextTrack === null) return next
-  const notes = normalizeEditorNotes(sortByStart(nextTrack.notes.map((note) => ({ ...note }))))
+  const notes = assignGroupIds(sortByStart(nextTrack.notes.map((note) => ({ ...note }))))
   return {
     ...next,
     tracks: [{ ...nextTrack, id: PRIMARY_TRACK_ID, notes }],

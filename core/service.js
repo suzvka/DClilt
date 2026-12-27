@@ -65,8 +65,8 @@ export class SvsService {
     for (const importer of this.importers.list()) {
       if (importer.sniff(bytes)) return importer
     }
-    const known = this.importers.list().map((importer) => `${importer.id} (${importer.extensions.join(', ')})`).join(', ') || 'none'
-    throw new Error(`no registered importer understands this file (registered: ${known})`)
+    const known = this.importers.list().map((importer) => `${importer.label} [${importer.id}: ${importer.extensions.join(', ')}]`).join(', ') || 'none'
+    throw new Error(`no registered importer can parse this file as a score (unrecognized or corrupt format; supported formats: ${known})`)
   }
 
   /* ----------------------------------------------------------- edit seam */

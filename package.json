@@ -1,6 +1,6 @@
 {
   "name": "dsh-dclilt",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "SVS singing for chat agents: learn a MIDI score into a local song library, then let an agent inspect, edit and sing it. DeepSeek Harness is one adapter; the core is host-neutral.",
   "keywords": [
     "svs",
@@ -77,7 +77,8 @@
     "build:astrbot": "python tools/package-astrbot.py"
   },
   "dependencies": {
-    "@yungui/omni-score": "^0.2.5"
+    "@yungui/omni-score": "^0.2.6",
+    "fzstd": "^0.1.1"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": "*"

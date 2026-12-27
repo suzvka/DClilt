@@ -245,6 +245,26 @@ async def check(folder, port):
 
     midi = folder / 'fixture.mid'
     midi.write_bytes(bytes.fromhex('4d546864000000060000000101e04d54726b0000001600903c608360803c0000903e608360803e0000ff2f00'))
+    dspx_fixture = folder / 'fixture.dspx'
+    dspx_fixture.write_text(json.dumps({
+        'version': '1.0.0',
+        'content': {
+            'timeline': {'tempos': [{'pos': 0, 'value': 120}], 'timeSignatures': [{'index': 0, 'numerator': 4, 'denominator': 4}]},
+            'tracks': [{
+                'name': 'Vocal',
+                'clips': [{
+                    'type': 'singing', 'name': '主旋律',
+                    'time': {'pos': 0, 'clipStart': 0, 'clipLen': 960, 'length': 960},
+                    'notes': [
+                        {'pos': 0, 'length': 480, 'keyNum': 60, 'lyric': '你'},
+                        {'pos': 480, 'length': 480, 'keyNum': 62, 'lyric': '-'},
+                    ],
+                }],
+            }],
+        },
+    }), encoding='utf-8')
+    not_score = folder / 'notes.txt'
+    not_score.write_text('this is a text note, not a musical score', encoding='utf-8')
     fixture = cli('import', 'analyze', str(midi), '--json')
     candidate = fixture['candidates'][0]['id']
     song = cli('import', 'learn', fixture['sha256'], candidate, '--json')['song']['id']
@@ -697,11 +717,28 @@ async def check(folder, port):
         learned = cli('import', 'learn', handle, candidate, '--title', '聊天学歌', '--transpose', '1', '--json')
         assert learned['song']['title'] == '聊天学歌', learned
 
-        # A message without a score file is left alone.
+        # A message without any file is left alone.
         plain = SimpleNamespace(extra_user_content_parts=[])
         await hint.score_upload(SimpleNamespace(message_obj=SimpleNamespace(
             message_id='msg-2', message=[])), plain)
         assert plain.extra_user_content_parts == []
+
+        # No suffix pre-filter: a .dspx (or arbitrary suffix) is parsed by content.
+        dspx_req = SimpleNamespace(extra_user_content_parts=[])
+        await hint.score_upload(SimpleNamespace(message_obj=SimpleNamespace(
+            message_id='msg-dspx', message=[File(name='blob.unknown', file=str(dspx_fixture))])), dspx_req)
+        assert len(dspx_req.extra_user_content_parts) == 1
+        assert 'import learn' in dspx_req.extra_user_content_parts[0].text, dspx_req.extra_user_content_parts[0].text
+        assert 't0c0' in dspx_req.extra_user_content_parts[0].text
+
+        # Unparseable files report a format error instead of being silently skipped.
+        txt_req = SimpleNamespace(extra_user_content_parts=[])
+        await hint.score_upload(SimpleNamespace(message_obj=SimpleNamespace(
+            message_id='msg-txt', message=[File(name='notes.txt', file=str(not_score))])), txt_req)
+        assert len(txt_req.extra_user_content_parts) == 1
+        txt_hint = txt_req.extra_user_content_parts[0].text
+        assert '无法解析为可学习的曲谱' in txt_hint and 'no registered importer' in txt_hint, txt_hint
+        assert 'import learn' not in txt_hint, txt_hint
 
         # A file arriving while a turn is running is steered into that turn and
         # never reaches on_llm_request; the hint goes into the message text.
@@ -792,6 +829,7 @@ async def main():
                     'catalog.json', 'skills/compose/SKILL.md', 'vendor/skills/compose/SKILL.md',
                     'vendor/bin/svs.mjs', 'vendor/bin/svs-api.mjs', 'vendor/bin/seed.mjs',
                     'vendor/core/index.js', 'vendor/core/examples.js',
+                    'vendor/node_modules/fzstd/esm/index.mjs',
                     'vendor/examples/xiaoxingxing/song.json', 'vendor/examples/xiaoxingxing/score.osr',
                     'views/library/index.html',
                     'views/library/app.js', 'views/library/svs-panel.js', 'views/library/score-editor.js',

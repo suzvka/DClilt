@@ -37,6 +37,8 @@ REQUIRED = [
     'vendor/node_modules/@yungui/omni-score/package.json',
     'vendor/node_modules/@yungui/omni-score/dist/index.mjs',
     'vendor/node_modules/midi-file/package.json',
+    'vendor/node_modules/fzstd/package.json',
+    'vendor/node_modules/fzstd/esm/index.mjs',
     'views/library/index.html', 'views/library/app.js', 'views/library/svs-panel.js',
     '.astrbot-plugin/i18n/zh-CN.json',
 ]

@@ -9,6 +9,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { PianoOverview, PianoRoll, getStudioPlayer, useScoreEditor } from '@yungui/omni-score/react'
 import { applySyllableUnits, readMidi } from '@yungui/omni-score'
+import { dspxAdapter, dspxFileName } from '../../core/dspx/index.js'
 import { transformCommitDoc, pendingDurationPredictions } from './doc-model.js'
 import { parsePhonemeTokens } from './lexicon.js'
 
@@ -77,6 +78,8 @@ export function EditorSession({
 }) {
   const rollRef = useRef(null)
   const midiInputRef = useRef(null)
+  const dspxInputRef = useRef(null)
+  const [dspxPick, setDspxPick] = useState(null)
   const studio = useScoreEditor({
     backend,
     initialDoc,
@@ -274,6 +277,54 @@ export function EditorSession({
     }
   }
 
+  const applyDspxCandidate = (parsed, candidateId) => {
+    try {
+      const next = dspxAdapter.toDoc(parsed, { candidateIds: [candidateId] })
+      studio.replaceDoc(next, { warnings: parsed.warnings })
+      setDspxPick(null)
+    } catch (error) {
+      studio.setError(`DSPX 导入失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  const pickDspx = async (file) => {
+    if (!file || !writable) return
+    try {
+      const parsed = await dspxAdapter.parse(new Uint8Array(await file.arrayBuffer()))
+      if (parsed.candidates.length === 0) {
+        studio.setError(parsed.warnings.join('；') || '文件里没有可导入的人声片段')
+        return
+      }
+      if (parsed.candidates.length === 1) {
+        applyDspxCandidate(parsed, parsed.candidates[0].id)
+        return
+      }
+      setDspxPick({ parsed, selectedId: parsed.candidates[0].id })
+    } catch (error) {
+      studio.setError(`DSPX 解析失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  const exportDspx = async () => {
+    try {
+      const bytes = await dspxAdapter.fromDoc(studio.doc, { trackId: studio.activeVocal?.id })
+      const blob = new Blob([bytes], { type: dspxAdapter.mimeType || 'application/octet-stream' })
+      const url = URL.createObjectURL(blob)
+      try {
+        const a = document.createElement('a')
+        a.href = url
+        a.download = dspxFileName(studio.doc?.name || studio.activeVocal?.name || 'song')
+        document.body.appendChild(a)
+        a.click()
+        a.remove()
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 1000)
+      }
+    } catch (error) {
+      studio.setError(`DSPX 导出失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   const errors = [studio.error, studio.configError ?? ''].filter(Boolean)
 
   return (
@@ -390,6 +441,19 @@ export function EditorSession({
         />
         <button type="button" className="pe-btn" onClick={() => midiInputRef.current?.click()} disabled={!writable} title="把单轨 MIDI 导入主唱轨（替换当前乐谱内容）">导入 .mid</button>
         <button type="button" className="pe-btn" onClick={studio.exportMidi} title="导出当前主唱轨 MIDI">导出 .mid</button>
+        <input
+          ref={dspxInputRef}
+          type="file"
+          accept=".dspx"
+          hidden
+          onChange={(event) => {
+            const file = event.target.files?.[0]
+            event.target.value = ''
+            void pickDspx(file)
+          }}
+        />
+        <button type="button" className="pe-btn" onClick={() => dspxInputRef.current?.click()} disabled={!writable} title="从 DiffScope .dspx 工程导入一条人声片段（替换当前乐谱内容）">导入 .dspx</button>
+        <button type="button" className="pe-btn" onClick={() => void exportDspx()} title="导出当前主唱轨为 DiffScope .dspx 工程（未压缩 JSON，可直接用 DiffScope 打开）">导出 .dspx</button>
         <button type="button" className="pe-btn" onClick={onDownloadOsr} title="下载当前乐谱的 .osr 文件">下载 .osr</button>
       </div>
 
@@ -464,8 +528,47 @@ export function EditorSession({
             <button type="button" onClick={() => studio.setError('')} aria-label="关闭错误提示">×</button>
           </div>
         ) : null}
-        {!writable ? <div className="pe-readonly">只读模式：未登录或当前宿主不允许编辑、保存与试听合成；仍可导出 MIDI 与 .osr</div> : null}
+        {!writable ? <div className="pe-readonly">只读模式：未登录或当前宿主不允许编辑、保存与试听合成；仍可导出 MIDI、DSPX 与 .osr</div> : null}
       </section>
+
+      {dspxPick ? (
+        <div
+          className="pe-dspx-modal-backdrop"
+          data-keep-selection
+          onMouseDown={(event) => { event.stopPropagation(); if (event.target === event.currentTarget) setDspxPick(null) }}
+          onClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => { event.stopPropagation(); if (event.key === 'Escape') setDspxPick(null) }}
+          role="dialog"
+          aria-label="选择要导入的 DSPX 人声片段"
+        >
+          <div className="pe-dspx-modal">
+            <div className="pe-dspx-modal-title">选择要导入的人声片段（{dspxPick.parsed.candidates.length} 个候选）</div>
+            <div className="pe-dspx-modal-hint">DClilt 每次只编辑一条主唱轨，导入会替换当前乐谱内容（可先导出 .osr 备份）。</div>
+            <div className="pe-dspx-candidates">
+              {dspxPick.parsed.candidates.map((candidate) => (
+                <label key={candidate.id} className={`pe-dspx-candidate${dspxPick.selectedId === candidate.id ? ' pe-active' : ''}`}>
+                  <input
+                    type="radio"
+                    name="dclilt-dspx-candidate"
+                    checked={dspxPick.selectedId === candidate.id}
+                    onChange={() => setDspxPick((prev) => (prev ? { ...prev, selectedId: candidate.id } : prev))}
+                  />
+                  <span>
+                    <strong>{candidate.label}</strong>
+                    <span className="pe-dspx-candidate-meta">
+                      {candidate.noteCount} 音符{ candidate.language ? ` · ${candidate.language}` : '' }{ candidate.detail ? ` · ${candidate.detail}` : '' }
+                    </span>
+                  </span>
+                </label>
+              ))}
+            </div>
+            <div className="pe-dspx-modal-actions">
+              <button type="button" className="pe-btn" onClick={() => setDspxPick(null)}>取消</button>
+              <button type="button" className="pe-btn pe-active" onClick={() => applyDspxCandidate(dspxPick.parsed, dspxPick.selectedId)}>导入所选片段</button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   )
 }

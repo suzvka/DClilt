@@ -203,7 +203,7 @@ export async function runArgv(tokens, input, { service, jobs, mediaUrl } = {}) {
 
   if (group === 'import') {
     switch (verb) {
-      case 'analyze': return { output: importAnalyze(rest[0], flags, service) }
+      case 'analyze': return { output: await importAnalyze(rest[0], flags, service) }
       case 'learn': return { output: importLearn(rest, flags, service) }
       default: throw new Error(`unknown "import" command${verb === undefined ? '' : ` ${JSON.stringify(verb)}`}; try "svs help"`)
     }
@@ -1109,19 +1109,19 @@ function restsAfter(notes, phrase, bpm) {
  * List the singable lines of an upload, with the facts measured for each.
  *
  * The bytes come from the source cache (the sha256 of an upload that was
- * analyzed before) or from a file path for a real shell. Which line is the
- * melody stays a human judgement: this only reports measurements, so a model
- * presents the list and asks before learning anything.
+ * analyzed before), a local file path, or an http(s) download URL. Which line
+ * is the melody stays a human judgement: this only reports measurements, so a
+ * model presents the list and asks before learning anything.
  *
- * @param {string | undefined} spec File path, or the sha256 of a cached upload.
+ * @param {string | undefined} spec Local file path, http(s) URL, or sha256 of a cached upload.
  * @param {Map<string, any>} flags
  * @param {import('./service.js').SvsService | undefined} service
- * @returns {string}
+ * @returns {Promise<string>}
  */
-function importAnalyze(spec, flags, service) {
+async function importAnalyze(spec, flags, service) {
   if (service === undefined) throw new Error('import analyze needs the service')
-  if (typeof spec !== 'string' || spec === '') throw new Error('usage: import analyze <file|sha256>')
-  const { bytes, name } = readScoreBytes(spec)
+  if (typeof spec !== 'string' || spec === '') throw new Error('usage: import analyze <file|url|sha256>')
+  const { bytes, name } = await readScoreBytes(spec)
   const info = analyze(service, bytes, name)
   if (jsonWanted(flags)) return json(info)
   const rows = info.candidates.map((candidate) => ({
@@ -1209,28 +1209,113 @@ function importLearn(args, flags, service) {
   ].join('\n')
 }
 
+const SCORE_DOWNLOAD_TIMEOUT_MS = 30_000
+
 /**
- * Read score bytes for the import verbs: a cached upload by sha256, else a file.
+ * Download an http(s) URL with a hard size cap and a usable file name.
+ *
+ * @param {string} rawUrl
+ * @param {number} limit Maximum byte count (maxMidiBytes).
+ * @returns {Promise<{ bytes: Uint8Array, name: string }>}
+ */
+async function fetchScoreBytes(rawUrl, limit) {
+  let url
+  try {
+    url = new URL(rawUrl)
+  } catch {
+    throw new Error(`invalid URL ${JSON.stringify(rawUrl)}`)
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error(`only http(s) URLs can be downloaded, not ${JSON.stringify(url.protocol)}`)
+  }
+  let response
+  try {
+    response = await fetch(url, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(SCORE_DOWNLOAD_TIMEOUT_MS),
+      headers: { accept: '*/*', 'user-agent': 'dclilt-svs' },
+    })
+  } catch (error) {
+    throw new Error(`could not download ${JSON.stringify(rawUrl)}: ${error?.message ?? 'network error'}`)
+  }
+  if (!response.ok) throw new Error(`could not download ${JSON.stringify(rawUrl)}: HTTP ${response.status}`)
+
+  const declared = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > limit) {
+    throw new Error(`a score file is at most ${limit} bytes, but this download declares ${declared}`)
+  }
+
+  const chunks = []
+  let total = 0
+  if (response.body !== null) {
+    const reader = response.body.getReader()
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        total += value.byteLength
+        if (total > limit) {
+          await reader.cancel().catch(() => {})
+          throw new Error(`a score file is at most ${limit} bytes, download exceeded the limit`)
+        }
+        chunks.push(value)
+      }
+    } finally {
+      reader.releaseLock()
+    }
+  }
+  if (total === 0) throw new Error(`downloaded file from ${JSON.stringify(rawUrl)} is empty`)
+  const bytes = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+
+  const finalUrl = response.url ? new URL(response.url) : url
+  const disposition = response.headers.get('content-disposition') ?? ''
+  const starMatch = /filename\*=UTF-8''([^;]+)/i.exec(disposition)
+  const plainMatch = /filename\s*=\s*"?([^";]+)"?/i.exec(disposition)
+  let candidate = ''
+  try {
+    if (starMatch) candidate = decodeURIComponent(starMatch[1].trim())
+  } catch { /* fall back to plain filename */ }
+  if (!candidate && plainMatch) candidate = plainMatch[1].trim()
+  if (!candidate) candidate = finalUrl.searchParams.get('fname') || ''
+  if (!candidate) {
+    let pathPart = finalUrl.pathname
+    try { pathPart = decodeURIComponent(finalUrl.pathname) } catch { /* keep raw escaped pathname */ }
+    candidate = basename(pathPart.replace(/\/+$/, ''))
+  }
+  const clean = candidate.split(/[\\/]/).pop().replace(/[\u0000-\u001f:*?"<>|]+/g, '').trim()
+  return { bytes, name: clean || 'download' }
+}
+
+/**
+ * Read score bytes for the import verbs: a cached upload by sha256, a local
+ * file, or a direct http(s) download URL.
  *
  * @param {string} spec
- * @returns {{ bytes: Uint8Array, name: string }}
+ * @returns {Promise<{ bytes: Uint8Array, name: string }>}
  */
-function readScoreBytes(spec) {
+async function readScoreBytes(spec) {
   if (/^[0-9a-f]{64}$/.test(spec)) {
     const bytes = readCachedImport(spec)
     if (bytes !== undefined) return { bytes, name: 'upload' }
-    throw new Error(`no upload ${spec} is in the transient import cache; analyze the file path again`)
+    throw new Error(`no upload ${spec} is in the transient import cache; analyze the file path or URL again`)
   }
+  const limit = readConfig().maxMidiBytes
+  if (/^https?:\/\//i.test(spec)) return fetchScoreBytes(spec, limit)
   let stat
   try {
     stat = statSync(spec)
   } catch {
-    throw new Error(`cannot read ${JSON.stringify(spec)}; give a score file path or the sha256 of a cached upload`)
+    throw new Error(`cannot read ${JSON.stringify(spec)}; give a local file path, a downloadable http(s) URL, or the sha256 of a cached upload (a OneBot file_id is not a local path)`)
   }
-  if (!stat.isFile() || stat.size === 0) throw new Error(`${JSON.stringify(spec)} is not a score file`)
-  // Refuse before reading, so an oversized file never lands in memory; analyze
-  // holds the same limit over the bytes themselves.
-  const limit = readConfig().maxMidiBytes
+  if (!stat.isFile()) throw new Error(`${JSON.stringify(spec)} is not a regular file`)
+  // No extension or content pre-filter: bytes go straight to registered importers.
+  // Refuse only on resource size before reading, so an oversized file never
+  // lands in memory; analyze holds the same limit over the bytes themselves.
   if (stat.size > limit) throw new Error(`a score file is at most ${limit} bytes, but this one is ${stat.size}`)
   return { bytes: readFileSync(spec), name: basename(spec) }
 }
@@ -1600,7 +1685,7 @@ export function helpText() {
     '创作与一切修改请用画布工具（模型工具入口已收敛）：svs_melody 生成写画布；svs_canvas_read 查看源文本、svs_canvas_edit 改音高/时值/词/移调/平移；svs_canvas 管理草稿生命周期（load 载入曲库曲目 / undo / clear / save 入库）；svs_sing({canvas:true}) 试听画布。',
     '（本机 CLI 仍可用 compose/edit/lyrics update 管理本地谱面；模型工具 svs 会拒绝这三个命令并指引画布。）',
     'svs usage [--json]（查合成账户配额与用量：套餐、窗口、已用/剩余 credits、调用与音频/GPU 时长；只读）',
-    'svs import analyze <file|sha256> | learn <sha256> <candId> [--title T] [--name F] [--transpose N]',
+    'svs import analyze <file|url|sha256> | learn <sha256> <candId> [--title T] [--name F] [--transpose N]',
     'svs song brief <id|歌名> [--variant v2]（演唱前看这一屏：每行歌词/音符数/静音/标注 + range 与每行音节数）',
     'svs song list [--limit N] | show <id> | rename <id> <title> | intro <id> [<txt>（省略=清空）] | language <id> [<code>] | copy <id> [--title T]',
     '         breaks <id> [<note>,...] [--gap B | --none] [--dry-run] | retime <id>（查看 bpm） | delete <id> --yes',
@@ -1614,7 +1699,7 @@ export function helpText() {
     '- <id> 处可写歌名（精确或不歧义的前缀）；重名/多义时报候选，此时用 id',
     '- break = 1-based 音符号：song breaks sq_1 5,9 → 行2起于音符5，行3起于音符9；音符1恒为行1起点',
     '- 音符全曲从 1 编号：lyrics show 给每行区间，notes show 给音符号',
-    '- 新建曲目（MIDI 导入与 compose 写谱）中未提供歌词的音符默认填“呐”（zh）或“la”（其他语言）；之后仍可 lyrics update 修改',
+    '- 新建曲目（文件导入与 compose 写谱）中未提供歌词的音符默认填“呐”（zh）或“la”（其他语言）；之后仍可 lyrics update 修改',
     '- --variant v2 按变体读谱；编辑可移动音符，其行/音符号可能异于原曲',
     '- 引号保留空格：song rename sq_1 "晚风 轻"',
     '- 演唱语言：歌曲有默认语言（song language <id> [<code>]，默认 zh）；svs_sing 的 language 省略时用歌曲语言，syllableLines[].language 可逐行覆盖以混唱；须为声库支持的演唱语言。zh 写无声调拼音音节，其他语言按该语言写发音音节（英文一音符一音节、多音节词拆开写）',
@@ -1627,7 +1712,7 @@ export function helpText() {
     'language 可选（默认 zh），行可写 language 覆盖以混唱（zh 行按字分音节，非 zh 行按空格分）；相同谱面（title/bpm/meter/language/lines）重复提交返回既有曲目。',
     '',
     '## 加歌',
-    '1. import analyze：读上传（文件路径或已缓存 sha256），按轨/声道列出可唱候选及测量事实',
+    '1. import analyze：读上传（本地文件路径、可直接下载的 http(s) URL 或已缓存 sha256；OneBot file_id 不是本地路径，需先换可下载直链），按内容自动匹配已注册导入器（如 MIDI、DSPX），不按扩展名前置过滤；无法解析时报错并列出支持的格式；成功则按轨/声道列出可唱候选及测量事实',
     '2. 旋律取舍归人：列候选并询问，绝不擅自 learn',
     '3. import learn：存一条成歌；sha256=上传，candId=候选；分行跟随静音，之后可用 song breaks 调整；--transpose 单位半音；--name 记录原文件名',
     '',

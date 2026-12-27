@@ -83,7 +83,7 @@ function cliTool({ service, jobs, mediaUrl }) {
 【唱曲库里的歌（不改词不改音）】直接 svs_sing({ songId })，无需先看谱；首次若提示某行缺演唱音节，按报错为该行传一次 syllableLines 后即会沉淀，之后同曲零参数可直接点唱。
 【获取音频】合成完成唤醒后或用户索要音频时，用 "audio <jobId>"（可选 --mode voice 发语音或 --mode file 发文件）找回或发送已合成音频。
 【创作与一切修改】请走画布环境：写新旋律用 svs_melody（直接写画布、不入库），查看画布源文本用 svs_canvas_read，改音高/时值/休止/词/移调用 svs_canvas_edit，修改已有曲目先用 svs_canvas 的 load 把曲目载入画布再改，最后 svs_canvas save 入库。本工具的 edit / compose / lyrics update 已收敛到画布，调用会被拒绝并指引画布用法。
-【曲库管理】song list、song brief <id>（需要逐行音符/静音细节时排查用）、song rename <id> <新名>、song intro <id> "<简介>"（省略=清空）、song delete <id> --yes、annotations 标注管理、import analyze/learn 学新歌入库；查合成配额用 "usage"，查当前版本号用 "version"；其它语法用 "help" 查全文。
+【曲库管理】song list、song brief <id>（需要逐行音符/静音细节时排查用）、song rename <id> <新名>、song intro <id> "<简介>"（省略=清空）、song delete <id> --yes、annotations 标注管理、import analyze <本地路径|http(s)直链|sha256> / import learn 学新歌入库（不限文件后缀，按内容识别 MIDI/DSPX 等格式；http(s) 下载链接可直接传，OneBot file_id 不是本地路径需先换直链；解析失败会报错）；查合成配额用 "usage"，查当前版本号用 "version"；其它语法用 "help" 查全文。
 【技能库】guide list 列出内置与用户技能；guide <name> 读正文（如 guide compose 读段落创作与画布指南）。
 【输出】默认文本足够；--json 仅在需要精确解析结构时用。`,
     parameters: {
