@@ -498,9 +498,21 @@ function buildDspxRoot(doc, options) {
     }
   }
   notes.sort((a, b) => a.pos - b.pos || a.keyNum - b.keyNum)
-  if (notes.length === 0) throw new Error('该人声轨没有可导出的有歌词音符')
+  // Emit a strictly monophonic line: the editor allows overlapping durations, but
+  // overlapping DSPX notes get dropped on import (losing slur tails). Clip each
+  // earlier note at the next onset in the exported copy without touching the doc.
+  const monophonic = []
+  for (const note of notes) {
+    const prev = monophonic[monophonic.length - 1]
+    if (prev && note.pos < prev.pos + prev.length) {
+      if (note.pos <= prev.pos) continue
+      prev.length = note.pos - prev.pos
+    }
+    monophonic.push(note)
+  }
+  if (monophonic.length === 0) throw new Error('该人声轨没有可导出的有歌词音符')
   let maxEnd = 0
-  for (const n of notes) maxEnd = Math.max(maxEnd, n.pos + n.length)
+  for (const n of monophonic) maxEnd = Math.max(maxEnd, n.pos + n.length)
 
   const [numerator, denominator] = cleanMeter(doc)
   const bpm = Math.min(1000, Math.max(10, Number(doc.tempo) > 0 ? Number(doc.tempo) : 120))
@@ -537,8 +549,8 @@ function buildDspxRoot(doc, options) {
           type: 'singing',
           name: singerClipId,
           control: { gain: 0, mute: false, pan: 0 },
-          time: { pos: 0, clipStart: 0, clipLen: maxEnd, length: maxEnd },
-          notes,
+          time: { pos: 0, clipStart: 0, clipLen: maxEnd, length: maxEnd },      
+          notes: monophonic,
           params: {},
           sources,
           workspace: { diffscope: { defaultLanguage: trackLanguage } },

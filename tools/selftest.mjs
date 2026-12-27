@@ -605,11 +605,18 @@ try {
     const outNotes = json.content.tracks[0].clips[0].notes
     assert.equal(outNotes.length, 4, 'canonical lyric:"" melisma tail is exported, not dropped')
     assert.deepEqual(outNotes.map((n) => [n.pos, n.length, n.lyric]), [
-      [0, 400, '你'],
+      [0, 240, '你'],
       [240, 660, '-'],
       [1680, 480, '你'],
       [2160, 480, 'Hello'],
-    ], 'exported slurs keep each member\'s manually edited pos and length')
+    ], 'exported slurs clip overlap at the next onset without dropping members')
+    const roundTrip = parseDspx(writeDspx(tailResized))
+    assert.deepEqual(roundTrip.entries[0].notes.map((n) => [n.start, n.length, n.lyric]), [
+      [0, 240, '你'],
+      [240, 660, '-'],
+      [1680, 480, '你'],
+      [2160, 480, 'Hello'],
+    ], 're-importing an overlapping-duration export keeps every slur note')
   })
 
   await check('import analyze accepts any file extension and reports format errors from parsers', async () => {
@@ -725,6 +732,49 @@ try {
       const storedNotes = vocalNotesOf(stored.score)
       assert.deepEqual(storedNotes.map((n) => n.lyric), ['你', '-', '你', 'Hello'])
       assert.equal(storedNotes[3].language, 'en')
+    } finally {
+      embedded.dispose()
+      library.configure({ dataDir: prevHome })
+    }
+  })
+
+  await check('learn defaults song language from DSPX candidate and accepts --language override', async () => {
+    const { runCli } = await import('../core/cli.js')
+    const ingest = await import('../core/ingest.js')
+    const { createSvs } = await import('../core/index.js')
+    const enRoot = {
+      version: '1.0.0',
+      content: {
+        timeline: { tempos: [{ pos: 0, value: 120 }], timeSignatures: [{ index: 0, numerator: 4, denominator: 4 }] },
+        tracks: [{
+          name: 'EN',
+          clips: [{
+            type: 'singing', name: 'en-clip',
+            time: { pos: 0, clipStart: 0, clipLen: 960, length: 960 },
+            workspace: { diffscope: { defaultLanguage: 'eng' } },
+            notes: [dspxNote(0, 480, 60, 'Hello'), dspxNote(480, 480, 62, 'world')],
+          }],
+        }],
+      },
+    }
+    const enBytes = new TextEncoder().encode(JSON.stringify(enRoot))
+    const prevHome = library.svsHome()
+    const embedded = createSvs({ dataDir: join(tempHome, 'svs-dspx-en-learn') })
+    try {
+      const analyzed = ingest.analyze(embedded.service, enBytes, 'en.dspx')
+      const learned = ingest.learn(embedded.service, {
+        sha256: analyzed.sha256, candidateId: analyzed.candidates[0].id, importer: 'dspx',
+      })
+      assert.equal(learned.song.language, 'en')
+      const explicit = JSON.parse((await runCli(
+        `import learn ${analyzed.sha256} ${analyzed.candidates[0].id} --transpose 2 --language ja --json`,
+        undefined,
+        { service: embedded.service },
+      )).output)
+      assert.equal(explicit.song.language, 'ja')
+
+      const { decompressZstd } = await import('../core/dspx/codec.js')
+      assert.throws(() => decompressZstd(dspxZstd, 16), (error) => /文件内容超过 16 字节上限/.test(error.message) && !error.message.includes('解压失败'))
     } finally {
       embedded.dispose()
       library.configure({ dataDir: prevHome })

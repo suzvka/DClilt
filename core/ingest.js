@@ -171,6 +171,14 @@ export function learn(service, body) {
   }
   const importerId = typeof body.importer === 'string' && body.importer !== '' ? body.importer : undefined
   const { importer, imported } = service.import(bytes, { name: typeof body.name === 'string' ? body.name : 'upload', ...(importerId === undefined ? {} : { importerId }) })
+  if (songLanguage === undefined) {
+    const candidateLanguage = imported.candidates.find((entry) => entry.id === candidateId)?.language
+    if (typeof candidateLanguage === 'string' && candidateLanguage !== '') {
+      try {
+        songLanguage = parseLanguageCode(candidateLanguage, { where: 'language' })
+      } catch { /* non-standard clip tag: keep the default song language */ }
+    }
+  }
   const id = songIdOf(sha256, candidateId, Number(transpose) || 0)
   const existing = getSong(id)
   if (existing !== undefined) {

@@ -79,7 +79,12 @@ export function EditorSession({
   const rollRef = useRef(null)
   const midiInputRef = useRef(null)
   const dspxInputRef = useRef(null)
+  const dspxModalRef = useRef(null)
   const [dspxPick, setDspxPick] = useState(null)
+
+  useEffect(() => {
+    if (dspxPick) dspxModalRef.current?.focus()
+  }, [dspxPick])
   const studio = useScoreEditor({
     backend,
     initialDoc,
@@ -533,6 +538,8 @@ export function EditorSession({
 
       {dspxPick ? (
         <div
+          ref={dspxModalRef}
+          tabIndex={-1}
           className="pe-dspx-modal-backdrop"
           data-keep-selection
           onMouseDown={(event) => { event.stopPropagation(); if (event.target === event.currentTarget) setDspxPick(null) }}

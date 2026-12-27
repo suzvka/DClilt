@@ -20,6 +20,8 @@ const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd]
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder('utf-8')
 
+class DspxSizeLimitError extends Error {}
+
 /** @param {Uint8Array} bytes */
 export function isZstdFrame(bytes) {
   return bytes.byteLength >= 4
@@ -37,19 +39,15 @@ export function isZstdFrame(bytes) {
 export function decompressZstd(bytes, maxBytes = MAX_DECOMPRESSED_BYTES) {
   const chunks = []
   let total = 0
-  let overflow = false
   const stream = new FzDecompress((chunk) => {
-    if (overflow) return
     total += chunk.byteLength
     if (total > maxBytes) {
-      overflow = true
       chunks.length = 0
-      throw new Error(`dspx: 解压后内容超过 ${maxBytes} 字节上限`)
+      throw new DspxSizeLimitError(`dspx: 文件内容超过 ${maxBytes} 字节上限`)
     }
     chunks.push(chunk.slice())
   })
   stream.push(bytes, true)
-  if (overflow) throw new Error(`dspx: 解压后内容超过 ${maxBytes} 字节上限`)
   const out = new Uint8Array(total)
   let offset = 0
   for (const chunk of chunks) {
@@ -92,10 +90,11 @@ export function decodeDspxJson(bytes) {
   try {
     raw = compressed ? decompressZstd(bytes, MAX_DECOMPRESSED_BYTES) : bytes
   } catch (error) {
+    if (error instanceof DspxSizeLimitError) throw error
     throw new Error(`DSPX zstd 解压失败：${error instanceof Error ? error.message : String(error)}`)
   }
   if (raw.byteLength > MAX_DECOMPRESSED_BYTES) {
-    throw new Error(`dspx: 解压后内容超过 ${MAX_DECOMPRESSED_BYTES} 字节上限`)
+    throw new DspxSizeLimitError(`dspx: 文件内容超过 ${MAX_DECOMPRESSED_BYTES} 字节上限`)
   }
   const text = textDecoder.decode(raw).replace(/^\uFEFF/, '')
   try {

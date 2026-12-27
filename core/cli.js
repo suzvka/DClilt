@@ -1181,7 +1181,7 @@ function importLearn(args, flags, service) {
   if (service === undefined) throw new Error('import learn needs the service')
   const [sha256, candidateId] = args
   if (typeof sha256 !== 'string' || sha256 === '') {
-    throw new Error('usage: import learn <sha256> <candidateId> [--title <title>] [--name <file>] [--transpose N]')
+    throw new Error('usage: import learn <sha256> <candidateId> [--title <title>] [--name <file>] [--transpose N] [--language <code>]')
   }
   if (typeof candidateId !== 'string' || candidateId === '') {
     throw new Error(`missing candidate id: "import analyze" prints the line ids, e.g. import learn ${sha256} t1c0`)
@@ -1192,12 +1192,14 @@ function importLearn(args, flags, service) {
   }
   const title = textFlag(flags, 'title')
   const name = textFlag(flags, 'name')
+  const language = textFlag(flags, 'language')
   const result = learn(service, {
     sha256,
     candidateId,
     transpose,
     ...(title === undefined ? {} : { title }),
     ...(name === undefined ? {} : { name }),
+    ...(language === undefined ? {} : { language }),
   })
   if (jsonWanted(flags)) return json(result)
   const song = result.song
@@ -1685,7 +1687,7 @@ export function helpText() {
     '创作与一切修改请用画布工具（模型工具入口已收敛）：svs_melody 生成写画布；svs_canvas_read 查看源文本、svs_canvas_edit 改音高/时值/词/移调/平移；svs_canvas 管理草稿生命周期（load 载入曲库曲目 / undo / clear / save 入库）；svs_sing({canvas:true}) 试听画布。',
     '（本机 CLI 仍可用 compose/edit/lyrics update 管理本地谱面；模型工具 svs 会拒绝这三个命令并指引画布。）',
     'svs usage [--json]（查合成账户配额与用量：套餐、窗口、已用/剩余 credits、调用与音频/GPU 时长；只读）',
-    'svs import analyze <file|url|sha256> | learn <sha256> <candId> [--title T] [--name F] [--transpose N]',
+    'svs import analyze <file|url|sha256> | learn <sha256> <candId> [--title T] [--name F] [--transpose N] [--language code]',
     'svs song brief <id|歌名> [--variant v2]（演唱前看这一屏：每行歌词/音符数/静音/标注 + range 与每行音节数）',
     'svs song list [--limit N] | show <id> | rename <id> <title> | intro <id> [<txt>（省略=清空）] | language <id> [<code>] | copy <id> [--title T]',
     '         breaks <id> [<note>,...] [--gap B | --none] [--dry-run] | retime <id>（查看 bpm） | delete <id> --yes',
@@ -1714,7 +1716,7 @@ export function helpText() {
     '## 加歌',
     '1. import analyze：读上传（本地文件路径、可直接下载的 http(s) URL 或已缓存 sha256；OneBot file_id 不是本地路径，需先换可下载直链），按内容自动匹配已注册导入器（如 MIDI、DSPX），不按扩展名前置过滤；无法解析时报错并列出支持的格式；成功则按轨/声道列出可唱候选及测量事实',
     '2. 旋律取舍归人：列候选并询问，绝不擅自 learn',
-    '3. import learn：存一条成歌；sha256=上传，candId=候选；分行跟随静音，之后可用 song breaks 调整；--transpose 单位半音；--name 记录原文件名',
+    '3. import learn：存一条成歌；sha256=上传，candId=候选；分行跟随静音，之后可用 song breaks 调整；--transpose 单位半音；--name 记录原文件名；--language 指定歌曲默认语言（缺省沿用候选自带语言）',
     '',
     '## 静音与换气',
     'lyrics show 标注音符后的静音（"rest after 8: 1 s"）；换气规则不是"静音够长"这么简单：',
