@@ -158,7 +158,7 @@ def _parse_audio_command(command):
 
 
 # Mirrors the library's default maxMidiBytes; the bridge enforces the real one.
-SCORE_LIMIT = 4 * 1024 * 1024
+SCORE_LIMIT = 50 * 1024 * 1024
 
 
 class BridgeError(RuntimeError):
@@ -217,7 +217,7 @@ def _read_capped(path):
 
 
 def _fetch_capped(url):
-    with urllib.request.urlopen(url, timeout=30) as response:  # noqa: S310 — the URL comes from the platform adapter
+    with urllib.request.urlopen(url, timeout=60) as response:  # noqa: S310 — the URL comes from the platform adapter
         data = response.read(SCORE_LIMIT + 1)
     if len(data) > SCORE_LIMIT:
         raise ValueError(f'文件超过 {SCORE_LIMIT // 1024 // 1024} MB 上限')

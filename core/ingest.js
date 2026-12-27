@@ -17,7 +17,7 @@ function songIdOf(sha256, candidateId, transpose) {
 // choice of candidate, not the imported song. Idle entries expire after a day
 // and the cache is capped, oldest-last-used first.
 const IMPORT_CACHE_TTL_MS = 24 * 60 * 60 * 1000
-const IMPORT_CACHE_LIMIT_BYTES = 64 * 1024 * 1024
+const IMPORT_CACHE_LIMIT_BYTES = 256 * 1024 * 1024
 const IMPORT_CACHE_FILE = /^[0-9a-f]{64}\.bin$/
 
 function importCacheDir() {

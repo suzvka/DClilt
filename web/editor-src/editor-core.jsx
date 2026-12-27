@@ -297,7 +297,7 @@ export function EditorSession({
     try {
       const parsed = await dspxAdapter.parse(new Uint8Array(await file.arrayBuffer()))
       if (parsed.candidates.length === 0) {
-        studio.setError(parsed.warnings.join('；') || '文件里没有可导入的人声片段')
+        studio.setError(parsed.warnings.join('；') || '文件里没有可导入的人声轨')
         return
       }
       if (parsed.candidates.length === 1) {
@@ -457,7 +457,7 @@ export function EditorSession({
             void pickDspx(file)
           }}
         />
-        <button type="button" className="pe-btn" onClick={() => dspxInputRef.current?.click()} disabled={!writable} title="从 DiffScope .dspx 工程导入一条人声片段（替换当前乐谱内容）">导入 .dspx</button>
+        <button type="button" className="pe-btn" onClick={() => dspxInputRef.current?.click()} disabled={!writable} title="从 DiffScope .dspx 工程导入一条人声轨（合并该轨所有片段，替换当前乐谱内容）">导入 .dspx</button>
         <button type="button" className="pe-btn" onClick={() => void exportDspx()} title="导出当前主唱轨为 DiffScope .dspx 工程（未压缩 JSON，可直接用 DiffScope 打开）">导出 .dspx</button>
         <button type="button" className="pe-btn" onClick={onDownloadOsr} title="下载当前乐谱的 .osr 文件">下载 .osr</button>
       </div>
@@ -546,10 +546,10 @@ export function EditorSession({
           onClick={(event) => event.stopPropagation()}
           onKeyDown={(event) => { event.stopPropagation(); if (event.key === 'Escape') setDspxPick(null) }}
           role="dialog"
-          aria-label="选择要导入的 DSPX 人声片段"
+          aria-label="选择要导入的 DSPX 人声轨"
         >
           <div className="pe-dspx-modal">
-            <div className="pe-dspx-modal-title">选择要导入的人声片段（{dspxPick.parsed.candidates.length} 个候选）</div>
+            <div className="pe-dspx-modal-title">选择要导入的人声轨（{dspxPick.parsed.candidates.length} 个候选）</div>
             <div className="pe-dspx-modal-hint">DClilt 每次只编辑一条主唱轨，导入会替换当前乐谱内容（可先导出 .osr 备份）。</div>
             <div className="pe-dspx-candidates">
               {dspxPick.parsed.candidates.map((candidate) => (
@@ -571,7 +571,7 @@ export function EditorSession({
             </div>
             <div className="pe-dspx-modal-actions">
               <button type="button" className="pe-btn" onClick={() => setDspxPick(null)}>取消</button>
-              <button type="button" className="pe-btn pe-active" onClick={() => applyDspxCandidate(dspxPick.parsed, dspxPick.selectedId)}>导入所选片段</button>
+              <button type="button" className="pe-btn pe-active" onClick={() => applyDspxCandidate(dspxPick.parsed, dspxPick.selectedId)}>导入选中人声轨</button>
             </div>
           </div>
         </div>

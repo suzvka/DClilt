@@ -2,8 +2,11 @@
  * DSPX score importer for the library "learn a line" flow.
  *
  * Thin `ScoreImporter` shell over `core/dspx` (`parseDspx`): the shared adapter
- * handles zstd/JSON decoding, clip trimming, tempo mapping and rest/slur rules;
- * here we only project one chosen singing clip into beat-based `SongNote`s.
+ * handles zstd/JSON decoding, clip trimming, track-level merging, tempo mapping
+ * and rest/slur rules; here we only project one chosen vocal track into beat-based
+ * `SongNote`s. Candidate facts stay on the project timeline (so `startBeat` and
+ * `durationSec` reflect the real arrangement); `materialize` shifts the learned
+ * line's first note to beat 0, matching the MIDI importer.
  *
  * Pure rest gaps are never emitted as notes, so `withDefaultLyrics` cannot turn
  * rests into placeholder syllables ("呐"/"la").
@@ -43,7 +46,7 @@ export const dspxImporter = {
     }
     const parsed = getParsed()
     if (parsed.entries.length === 0) {
-      throw new Error(`${options.name ?? 'this file'} has no singing clip with visible notes`)
+      throw new Error(`${options.name ?? 'this file'} has no vocal track with visible singing notes`)
     }
 
     const candidates = parsed.candidates.map((candidate, index) => {
@@ -82,9 +85,10 @@ export const dspxImporter = {
       }
     })
 
-    const maxEnd = Math.max(...parsed.entries.map((entry) => entry.notes.reduce((max, n) => Math.max(max, n.start + n.length), 0)))
     const bpm = Math.round(parsed.tempo)
-    const durationSec = Math.round(((maxEnd / DSPX_TPQN) * 60 / Math.max(1, bpm)) * 10) / 10
+    const durationSec = Number.isFinite(parsed.durationSec)
+      ? parsed.durationSec
+      : Math.round(((Math.max(...parsed.entries.map((entry) => entry.notes.reduce((max, n) => Math.max(max, n.start + n.length), 0))) / DSPX_TPQN) * 60 / Math.max(1, bpm)) * 10) / 10
 
     return {
       format: 'dspx',
@@ -98,16 +102,17 @@ export const dspxImporter = {
       materialize: (candidateId, materializeOptions = {}) => {
         const p = getParsed()
         const entry = p.entries.find((item) => item.id === candidateId)
-        if (entry === undefined) throw new Error(`this file has no singing clip ${JSON.stringify(candidateId)}`)
+        if (entry === undefined) throw new Error(`this file has no vocal track ${JSON.stringify(candidateId)}`)
         const transpose = Number(materializeOptions.transpose ?? 0)
         if (!Number.isInteger(transpose) || Math.abs(transpose) > 24) throw new Error('transpose must be an integer within ±24')
 
+        const firstStart = entry.notes[0]?.start ?? 0
         const notes = entry.notes.map((note) => {
           const midi = note.midi + transpose
           return {
             midi,
             pitch: pitchName(midi),
-            start: round3(note.start / DSPX_TPQN),
+            start: round3((note.start - firstStart) / DSPX_TPQN),
             dur: round3(note.length / DSPX_TPQN),
             syllable: note.lyric,
             ...(note.language ? { language: note.language } : {}),

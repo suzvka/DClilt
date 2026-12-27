@@ -520,44 +520,54 @@ try {
   })
 
   let dspxParsed
-  await check('splits candidates per singing clip, applies trim, overlap and rest rules', () => {
+  await check('groups candidates per vocal track, merges clips on timeline with trim/overlap/rest rules', () => {
     dspxParsed = parseDspx(dspxZstd)
     assert.equal(dspxParsed.compressed, true)
-    assert.deepEqual(dspxParsed.candidates.map((c) => c.id), ['t0c0', 't0c1', 't1c1'])
-    assert.equal(dspxParsed.candidates[0].lyricCount, 3)
+    assert.deepEqual(dspxParsed.candidates.map((c) => c.id), ['t0', 't1'])
+    assert.equal(dspxParsed.candidates[0].label, '主旋律 · voice-a')
+    assert.equal(dspxParsed.candidates[0].lyricCount, 5)
+    assert.ok(dspxParsed.candidates[0].detail.includes('2 个片段'))
     const e0 = dspxParsed.entries[0]
+    assert.equal(e0.clipCount, 2)
     assert.deepEqual(e0.notes.map((n) => [n.start, n.length, n.midi, n.lyric]), [
-      [0, 240, 60, '你'],
-      [240, 480, 62, '-'],
-      [1680, 480, 67, '你'], // '+' inherited previous normal lyric; 2-beat rest gap before it
-      [2160, 480, 65, 'Hello'],
+      [960, 240, 60, '你'], // visible window starts at project tick 960; stays at its timeline position
+      [1200, 480, 62, '-'],
+      [2640, 480, 67, '你'], // '+' inherited previous normal lyric; real rest gap before it
+      [3120, 480, 65, 'Hello'],
+      [4800, 960, 67, '猫'], // second clip on the same track follows in place, not concatenated or zeroed
+      [5760, 960, 69, '喵'],
     ])
     assert.equal(e0.notes[1].groupId, e0.notes[0].groupId)
     assert.notEqual(e0.notes[2].groupId, e0.notes[0].groupId)
     assert.equal(e0.notes[3].language, 'en')
+    assert.equal(e0.notes[4].language, 'en')
     assert.ok(e0.notes[0].language === undefined)
     assert.ok(e0.warnings.some((w) => w.includes('重叠') && w.includes('1 个')))
     assert.ok(e0.warnings.some((w) => w.includes('+')))
   })
 
   await check('maps tempo changes by real seconds, measure-index time signatures and length=0 content', () => {
-    const e1 = dspxParsed.entries[1]
+    const e0 = dspxParsed.entries[0]
     // At 60 BPM (project tick 4800+) each 480-tick quarter lasts 1s -> 960 ticks at 120 BPM.
-    assert.deepEqual(e1.notes.map((n) => [n.start, n.length]), [[0, 960], [960, 960]])
-    assert.equal(e1.language, 'en')
+    assert.deepEqual(e0.notes.slice(4).map((n) => [n.start, n.length]), [[4800, 960], [5760, 960]])
+    assert.equal(e0.language, 'zh')
+    assert.deepEqual(e0.meter, [4, 4])
+    const e1 = dspxParsed.entries[1]
+    assert.equal(e1.id, 't1')
+    assert.deepEqual(e1.notes.map((n) => [n.start, n.length, n.lyric]), [[15200, 960, '前']]) // 1s at 60 BPM -> 960 main-tempo ticks
     assert.deepEqual(e1.meter, [3, 4])
-    const e2 = dspxParsed.entries[2]
-    assert.equal(e2.id, 't1c1')
-    assert.deepEqual(e2.notes.map((n) => n.lyric), ['前'])
     assert.equal(dspxParsed.meter[0], 4)
+    assert.equal(dspxParsed.durationSec, 16.8)
     assert.ok(dspxParsed.warnings.some((w) => w.includes('变速')))
     assert.ok(dspxParsed.warnings.some((w) => w.includes('非 singing')))
   })
 
   await check('dspxToDoc builds an importable StudioDoc with track and note language', () => {
-    const doc = dspxToDoc(dspxParsed, { candidateIds: ['t0c0'] })
+    const doc = dspxToDoc(dspxParsed, { candidateIds: ['t0'] })
     assert.equal(doc.version, 2)
     assert.equal(doc.ticksPerBeat, 480)
+    assert.equal(doc.tracks.length, 1)
+    assert.equal(doc.tracks[0].name, '主旋律')
     assert.equal(doc.tracks[0].language, 'zh')
     assert.deepEqual(doc.meter, [4, 4])
     assertImportableDoc(doc)
@@ -566,14 +576,18 @@ try {
     assert.equal(doc.tracks[0].notes[1].lyric, '')
     assert.equal(doc.tracks[0].notes[1].groupId, doc.tracks[0].notes[0].groupId)
     assert.throws(() => dspxToDoc(dspxParsed, { candidateIds: ['nope'] }), /不存在/)
-    // Merging multiple candidates keeps ids/groups unique and concatenates sequentially.
-    const merged = dspxToDoc(dspxParsed, { candidateIds: ['t0c0', 't1c1'] })
-    const ids = merged.tracks[0].notes.map((n) => n.id)
-    assert.equal(new Set(ids).size, ids.length)
+    // Selecting multiple source tracks yields one vocal track per source at real positions, ids/groups unique.
+    const multi = dspxToDoc(dspxParsed, { candidateIds: ['t0', 't1'] })
+    assert.equal(multi.tracks.length, 2)
+    const allNotes = multi.tracks.flatMap((t) => t.notes)
+    assert.equal(new Set(allNotes.map((n) => n.id)).size, allNotes.length)
+    const g0 = new Set(multi.tracks[0].notes.map((n) => n.groupId))
+    assert.ok(multi.tracks[1].notes.every((n) => !g0.has(n.groupId)), 'groupIds must not collide across tracks')
+    assert.equal(multi.tracks[1].notes[0].start, 15200)
   })
 
   await check('writeDspx round-trips plain JSON and injected zstd compression', () => {
-    const doc = dspxToDoc(dspxParsed, { candidateIds: ['t0c0'] })
+    const doc = dspxToDoc(dspxParsed, { candidateIds: ['t0'] })
     const plainBytes = writeDspx(doc, { compress: false, singerId: 'voice-x' })
     const zstdBytes = writeDspx(doc, { compress: true, zstdCompress: (u8) => new Uint8Array(zstdCompressSync(u8)), singerId: 'voice-x' })
     assert.equal(dspxAdapter.sniff(zstdBytes), true)
@@ -592,30 +606,34 @@ try {
   await check('manual note length edits survive commit and DSPX export for melisma groups', async () => {
     const { resizeNote } = await import('@yungui/omni-score')
     const { transformCommitDoc, prepareEditorDoc } = await import('../web/editor-src/doc-model.js')
-    const initial = prepareEditorDoc(dspxToDoc(dspxParsed, { candidateIds: ['t0c0'] }), { title: 't', language: 'zh' })
-    // Carrier n1 originally [0, 240), tail n2 [240, 720) with lyric: '' in same group.
-    const shortened = transformCommitDoc(initial, resizeNote(initial, initial.tracks[0].notes[0].id, 120))
+    const initial = prepareEditorDoc(dspxToDoc(dspxParsed, { candidateIds: ['t0'] }), { title: 't', language: 'zh' })
+    // Carrier originally [960, 1200), tail [1200, 1680) with lyric: '' in same group.
+    const shortened = transformCommitDoc(initial, resizeNote(initial, initial.tracks[0].notes[0].id, 1080))
     assert.equal(shortened.tracks[0].notes[0].length, 120, 'shortening carrier to open a gap must not be reverted')
-    const lengthened = transformCommitDoc(shortened, resizeNote(shortened, shortened.tracks[0].notes[0].id, 400))
+    const lengthened = transformCommitDoc(shortened, resizeNote(shortened, shortened.tracks[0].notes[0].id, 1360))
     assert.equal(lengthened.tracks[0].notes[0].length, 400, 'lengthening carrier past tail onset must not be clipped')
-    const tailResized = transformCommitDoc(lengthened, resizeNote(lengthened, lengthened.tracks[0].notes[1].id, 900))
-    assert.equal(tailResized.tracks[0].notes[1].length, 900 - tailResized.tracks[0].notes[1].start)
+    const tailResized = transformCommitDoc(lengthened, resizeNote(lengthened, lengthened.tracks[0].notes[1].id, 1860))
+    assert.equal(tailResized.tracks[0].notes[1].length, 1860 - tailResized.tracks[0].notes[1].start)
 
     const json = JSON.parse(new TextDecoder().decode(writeDspx(tailResized)))
     const outNotes = json.content.tracks[0].clips[0].notes
-    assert.equal(outNotes.length, 4, 'canonical lyric:"" melisma tail is exported, not dropped')
+    assert.equal(outNotes.length, 6, 'canonical lyric:"" melisma tail is exported, not dropped')
     assert.deepEqual(outNotes.map((n) => [n.pos, n.length, n.lyric]), [
-      [0, 240, '你'],
-      [240, 660, '-'],
-      [1680, 480, '你'],
-      [2160, 480, 'Hello'],
+      [960, 240, '你'],
+      [1200, 660, '-'],
+      [2640, 480, '你'],
+      [3120, 480, 'Hello'],
+      [4800, 960, '猫'],
+      [5760, 960, '喵'],
     ], 'exported slurs clip overlap at the next onset without dropping members')
     const roundTrip = parseDspx(writeDspx(tailResized))
     assert.deepEqual(roundTrip.entries[0].notes.map((n) => [n.start, n.length, n.lyric]), [
-      [0, 240, '你'],
-      [240, 660, '-'],
-      [1680, 480, '你'],
-      [2160, 480, 'Hello'],
+      [960, 240, '你'],
+      [1200, 660, '-'],
+      [2640, 480, '你'],
+      [3120, 480, 'Hello'],
+      [4800, 960, '猫'],
+      [5760, 960, '喵'],
     ], 're-importing an overlapping-duration export keeps every slur note')
   })
 
@@ -627,7 +645,7 @@ try {
     writeFileSync(oddPath, dspxPlain)
     const analyzed = JSON.parse((await runCli(`import analyze "${oddPath}" --json`, undefined, { service: cliService })).output)
     assert.equal(analyzed.importer, 'dspx')
-    assert.equal(analyzed.candidates.length, 3)
+    assert.equal(analyzed.candidates.length, 2)
 
     const garbagePath = join(tempHome, 'notes.txt')
     writeFileSync(garbagePath, 'plain text, definitely not a score')
@@ -694,17 +712,22 @@ try {
     svsService.registerImporter(dspxImporter)
     const { importer, imported } = svsService.import(dspxZstd, { name: '混合工程.dspx' })
     assert.equal(importer.id, 'dspx')
-    assert.deepEqual(imported.candidates.map((c) => c.id), ['t0c0', 't0c1', 't1c1'])
+    assert.deepEqual(imported.candidates.map((c) => c.id), ['t0', 't1'])
+    assert.equal(imported.meta.durationSec, 16.8)
+    assert.equal(imported.candidates[0].startBeat, 2)
+    assert.equal(imported.candidates[0].endBeat, 14)
+    const materialized = imported.materialize('t0')
+    assert.deepEqual(materialized.notes.map((n) => n.start), [0, 0.5, 3.5, 4.5, 8, 10])
     const built = score.buildSong({
       id: 'sq_dspx_test',
       title: 'DSPX测试',
       source: { name: '混合工程.dspx', importer: 'dspx' },
       imported,
-      candidateId: 't0c0',
+      candidateId: 't0',
       language: 'zh',
     })
     const lyrics = built.song.notes.map((n) => n.syllable)
-    assert.deepEqual(lyrics, ['你', '-', '你', 'Hello'])
+    assert.deepEqual(lyrics, ['你', '-', '你', 'Hello', '猫', '喵'])
     assert.equal(built.song.notes[0].dur, 0.5)
     assert.equal(built.song.notes[3].language, 'en')
     assert.ok(!lyrics.includes('呐'), 'rest gap must not become placeholder lyric 呐')
@@ -721,7 +744,7 @@ try {
       assert.equal(analyzed.importer, 'dspx')
       const learned = ingest.learn(embedded.service, {
         sha256: analyzed.sha256,
-        candidateId: 't0c0',
+        candidateId: 't0',
         name: '混合工程.dspx',
         importer: 'dspx',
         title: 'DSPX学歌',
@@ -730,7 +753,7 @@ try {
       assert.equal(learned.song.language, 'zh')
       const stored = library.getSong(learned.song.id)
       const storedNotes = vocalNotesOf(stored.score)
-      assert.deepEqual(storedNotes.map((n) => n.lyric), ['你', '-', '你', 'Hello'])
+      assert.deepEqual(storedNotes.map((n) => n.lyric), ['你', '-', '你', 'Hello', '猫', '喵'])
       assert.equal(storedNotes[3].language, 'en')
     } finally {
       embedded.dispose()

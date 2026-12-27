@@ -49,7 +49,7 @@ export const DEFAULT_CONFIG = {
   /** Silence in beats that starts a new phrase. */
   phraseGapBeats: 1.5,
   /** Upload cap for one score file. */
-  maxMidiBytes: 4 * 1024 * 1024,
+  maxMidiBytes: 50 * 1024 * 1024,
   /** Register the silent mock provider (development only). */
   enableMockSynth: false,
   /** Deadline for one synth request. */
@@ -114,7 +114,10 @@ export function readConfig() {
     return initial
   }
   try {
-    return normalizeConfig({ ...DEFAULT_CONFIG, ...JSON.parse(readFileSync(path, 'utf8')) })
+    const stored = JSON.parse(readFileSync(path, 'utf8'))
+    // Lift configs still carrying the old 4 MiB default to the current default.
+    if (stored?.maxMidiBytes === 4 * 1024 * 1024) stored.maxMidiBytes = DEFAULT_CONFIG.maxMidiBytes
+    return normalizeConfig({ ...DEFAULT_CONFIG, ...stored })
   } catch {
     // A corrupt config must not hide the plugin: fall back to defaults and let
     // the next write repair the file.

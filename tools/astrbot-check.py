@@ -839,7 +839,7 @@ async def check(folder, port):
             message_id='msg-dspx', message=[File(name='blob.unknown', file=str(dspx_fixture))])), dspx_req)
         assert len(dspx_req.extra_user_content_parts) == 1
         assert 'import learn' in dspx_req.extra_user_content_parts[0].text, dspx_req.extra_user_content_parts[0].text
-        assert 't0c0' in dspx_req.extra_user_content_parts[0].text
+        assert re.search(r'"id":\s*"t0"', dspx_req.extra_user_content_parts[0].text), dspx_req.extra_user_content_parts[0].text
 
         # Unparseable files report a format error instead of being silently skipped.
         txt_req = SimpleNamespace(extra_user_content_parts=[])

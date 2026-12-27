@@ -3,7 +3,8 @@
  *
  * Pure JS shared between Node and the browser piano-roll bundle (no `node:*`).
  * Scope of the first version: melody, lyrics, slurs, and per-note language for
- * visible singing clips. Curves (`params`), explicit phonemes/pronunciations,
+ * visible singing clips, grouped into one candidate per vocal track at its real
+ * timeline position. Curves (`params`), explicit phonemes/pronunciations,
  * vibrato, centShift, audio clips and embedded audio are reported as warnings
  * rather than silently emulated.
  *
@@ -179,6 +180,7 @@ export function parseDspx(bytes) {
   let sawCentShift = Number.isFinite(globalCentShift) && globalCentShift !== 0
   let sawParams = false
   let skippedAudioClips = 0
+  let maxProjectEndTick = 0
 
   const candidates = []
   const entries = []
@@ -186,7 +188,13 @@ export function parseDspx(bytes) {
   content.tracks.forEach((track, trackIndex) => {
     if (!isObject(track) || !Array.isArray(track.clips)) return
     const trackName = typeof track.name === 'string' && track.name.trim() !== '' ? track.name.trim() : `轨道 ${trackIndex + 1}`
-    track.clips.forEach((clip, clipIndex) => {
+    /** Items from every singing clip on this track, in original project ticks. */
+    const rawItems = []
+    const singers = []
+    let trackDefaultLanguage = ''
+    let singingClipCount = 0
+
+    track.clips.forEach((clip) => {
       if (!isObject(clip) || clip.type !== 'singing') {
         skippedAudioClips += 1
         return
@@ -201,11 +209,13 @@ export function parseDspx(bytes) {
       const clipDefaultLanguage = normalizeDspxLanguage(
         isObject(clip.workspace) && isObject(clip.workspace.diffscope) ? clip.workspace.diffscope.defaultLanguage : '',
       )
+      if (trackDefaultLanguage === '' && clipDefaultLanguage !== '') trackDefaultLanguage = clipDefaultLanguage
+      const singer = singerLabelOf(clip)
+      if (singer !== '' && !singers.includes(singer)) singers.push(singer)
+      singingClipCount += 1
+
       const visibleStart = Math.max(0, Math.round(pos))
       const visibleEnd = Math.min(INT32_MAX, Math.round(pos) + Math.round(clipLen))
-
-      /** @type {Array<{ startTick: number, endTick: number, keyNum: number, lyric: string, language: string }>} */
-      const rawItems = []
       if (Array.isArray(clip.notes)) {
         for (const note of clip.notes) {
           if (!isObject(note)) continue
@@ -216,7 +226,7 @@ export function parseDspx(bytes) {
           if (!Number.isFinite(keyNum) || keyNum < 0 || keyNum > 127) continue
           if (note.centShift !== undefined && Number(note.centShift) !== 0) sawCentShift = true
 
-          const noteStart = visibleStart - Math.round(clipStart) + Math.round(notePos)
+          const noteStart = Math.round(pos) - Math.round(clipStart) + Math.round(notePos)
           const noteEnd = noteStart + Math.round(noteLen)
           const startTick = Math.max(noteStart, visibleStart)
           const endTick = Math.min(noteEnd, visibleEnd)
@@ -237,112 +247,109 @@ export function parseDspx(bytes) {
           })
         }
       }
+    })
 
-      rawItems.sort((a, b) => a.startTick - b.startTick || (b.endTick - b.startTick) - (a.endTick - a.startTick))
-      /** @type {typeof rawItems} */
-      const kept = []
-      let lastEnd = -1
-      let droppedOverlap = 0
-      for (const item of rawItems) {
-        if (item.startTick < lastEnd) {
-          droppedOverlap += 1
-          continue
-        }
-        kept.push(item)
-        lastEnd = item.endTick
+    rawItems.sort((a, b) => a.startTick - b.startTick || (b.endTick - b.startTick) - (a.endTick - a.startTick))
+    /** @type {typeof rawItems} */
+    const kept = []
+    let lastEnd = -1
+    let droppedOverlap = 0
+    for (const item of rawItems) {
+      if (item.startTick < lastEnd) {
+        droppedOverlap += 1
+        continue
       }
-      if (kept.length === 0) return
+      kept.push(item)
+      lastEnd = item.endTick
+    }
+    if (kept.length === 0) return
 
-      const id = `t${trackIndex}c${clipIndex}`
-      const labelParts = [trackName, typeof clip.name === 'string' && clip.name.trim() !== '' ? clip.name.trim() : `片段 ${clipIndex + 1}`]
-      const singerLabel = singerLabelOf(clip)
-      if (singerLabel !== '') labelParts.push(singerLabel)
-      const label = labelParts.join(' · ')
+    maxProjectEndTick = Math.max(maxProjectEndTick, lastEnd)
+    const id = `t${trackIndex}`
+    const singerLabel = singers[0] || ''
+    const label = singerLabel !== '' && singerLabel !== trackName ? `${trackName} · ${singerLabel}` : trackName
 
-      const localWarnings = []
-      if (droppedOverlap > 0) localWarnings.push(`${label}：丢弃了 ${droppedOverlap} 个与其他音符重叠的音符`)
+    const localWarnings = []
+    if (droppedOverlap > 0) localWarnings.push(`${label}：丢弃了 ${droppedOverlap} 个与其他音符重叠的音符`)
 
-      const originSec = secondsAt(kept[0].startTick)
-      const trackLanguage = clipDefaultLanguage || kept.find((item) => item.language !== '')?.language || ''
-      const notes = []
-      let groupSerial = 0
-      let prevNormalLyric = ''
-      let orphanSlurs = 0
-      let plusCount = 0
-      let minMidi = 127
-      let maxMidi = 0
+    const trackLanguage = trackDefaultLanguage || kept.find((item) => item.language !== '')?.language || ''
+    const notes = []
+    let groupSerial = 0
+    let prevNormalLyric = ''
+    let orphanSlurs = 0
+    let plusCount = 0
+    let minMidi = 127
+    let maxMidi = 0
 
-      for (const item of kept) {
-        const sSec = secondsAt(item.startTick)
-        const eSec = secondsAt(item.endTick)
-        const start = Math.max(0, Math.round(((sSec - originSec) * tempo * DSPX_TPQN) / 60))
-        const length = Math.max(1, Math.round(((eSec - sSec) * tempo * DSPX_TPQN) / 60))
-        minMidi = Math.min(minMidi, item.keyNum)
-        maxMidi = Math.max(maxMidi, item.keyNum)
+    for (const item of kept) {
+      const sSec = secondsAt(item.startTick)
+      const eSec = secondsAt(item.endTick)
+      const start = Math.max(0, Math.round((sSec * tempo * DSPX_TPQN) / 60))
+      const length = Math.max(1, Math.round(((eSec - sSec) * tempo * DSPX_TPQN) / 60))
+      minMidi = Math.min(minMidi, item.keyNum)
+      maxMidi = Math.max(maxMidi, item.keyNum)
 
-        let lyric = item.lyric
-        let groupId
-        if (lyric === '-') {
-          if (notes.length > 0) {
-            groupId = notes[notes.length - 1].groupId
-          } else {
-            orphanSlurs += 1
-            lyric = defaultLyricFor(trackLanguage || item.language)
-            groupId = `g${++groupSerial}`
-            prevNormalLyric = lyric
-          }
-        } else if (lyric === '+') {
-          plusCount += 1
-          lyric = prevNormalLyric || defaultLyricFor(trackLanguage || item.language)
-          groupId = `g${++groupSerial}`
+      let lyric = item.lyric
+      let groupId
+      if (lyric === '-') {
+        if (notes.length > 0) {
+          groupId = notes[notes.length - 1].groupId
         } else {
+          orphanSlurs += 1
+          lyric = defaultLyricFor(trackLanguage || item.language)
           groupId = `g${++groupSerial}`
           prevNormalLyric = lyric
         }
-
-        const note = {
-          id: `n${notes.length + 1}`,
-          start,
-          length,
-          midi: item.keyNum,
-          lyric,
-          pinyin: '',
-          groupId,
-        }
-        if (lyric !== '-' && item.language !== '' && item.language !== trackLanguage) {
-          note.language = item.language
-        }
-        notes.push(note)
+      } else if (lyric === '+') {
+        plusCount += 1
+        lyric = prevNormalLyric || defaultLyricFor(trackLanguage || item.language)
+        groupId = `g${++groupSerial}`
+      } else {
+        groupId = `g${++groupSerial}`
+        prevNormalLyric = lyric
       }
 
-      if (orphanSlurs > 0) localWarnings.push(`${label}：${orphanSlurs} 个开头的 '-' 拖音无法绑定前音符，已替换为默认歌词`)
-      if (plusCount > 0) localWarnings.push(`${label}：${plusCount} 个 '+' 多音节续唱符已近似替换为前一歌词`)
+      const note = {
+        id: `n${notes.length + 1}`,
+        start,
+        length,
+        midi: item.keyNum,
+        lyric,
+        pinyin: '',
+        groupId,
+      }
+      if (lyric !== '-' && item.language !== '' && item.language !== trackLanguage) {
+        note.language = item.language
+      }
+      notes.push(note)
+    }
 
-      const candidateMeter = meterAtTick(meterSegments, visibleStart)
-      const language = trackLanguage
-      candidates.push({
-        id,
-        label,
-        noteCount: notes.length,
-        lyricCount: notes.filter((n) => n.lyric !== '-').length,
-        ...(language ? { language } : {}),
-        detail: `音域 ${pitchNameOf(minMidi)}–${pitchNameOf(maxMidi)} · ${candidateMeter[0]}/${candidateMeter[1]}`,
-      })
-      entries.push({
-        id,
-        trackIndex,
-        clipIndex,
-        label,
-        clipName: typeof clip.name === 'string' ? clip.name.trim() : '',
-        trackName,
-        singerLabel,
-        language,
-        meter: candidateMeter,
-        notes,
-        warnings: localWarnings,
-      })
-      warnings.push(...localWarnings)
+    if (orphanSlurs > 0) localWarnings.push(`${label}：${orphanSlurs} 个开头的 '-' 拖音无法绑定前音符，已替换为默认歌词`)
+    if (plusCount > 0) localWarnings.push(`${label}：${plusCount} 个 '+' 多音节续唱符已近似替换为前一歌词`)
+
+    const candidateMeter = meterAtTick(meterSegments, kept[0].startTick)
+    const language = trackLanguage
+    candidates.push({
+      id,
+      label,
+      noteCount: notes.length,
+      lyricCount: notes.filter((n) => n.lyric !== '-').length,
+      ...(language ? { language } : {}),
+      detail: `音域 ${pitchNameOf(minMidi)}–${pitchNameOf(maxMidi)} · ${candidateMeter[0]}/${candidateMeter[1]} · ${singingClipCount} 个片段`,
     })
+    entries.push({
+      id,
+      trackIndex,
+      clipCount: singingClipCount,
+      label,
+      trackName,
+      singerLabel,
+      language,
+      meter: candidateMeter,
+      notes,
+      warnings: localWarnings,
+    })
+    warnings.push(...localWarnings)
   })
 
   if (skippedAudioClips > 0) {
@@ -361,6 +368,7 @@ export function parseDspx(bytes) {
     tempo,
     ticksPerBeat: DSPX_TPQN,
     meter,
+    durationSec: Math.round(secondsAt(maxProjectEndTick) * 10) / 10,
     compressed,
     warnings: [...globalWarnings, ...warnings],
     globalWarnings,
@@ -370,14 +378,15 @@ export function parseDspx(bytes) {
 }
 
 /**
- * Build a StudioDoc (single merged vocal track) from parsed DSPX candidates.
+ * Build a StudioDoc from parsed DSPX track candidates: one vocal track per
+ * selected source track, keeping each note's position on the project timeline.
  *
  * @param {object} parsed Result of `parseDspx`.
  * @param {{ candidateIds?: readonly string[] }} [selection]
  */
 export function dspxToDoc(parsed, selection = {}) {
   if (!parsed || !Array.isArray(parsed.entries) || parsed.entries.length === 0) {
-    throw new Error('没有可导入的人声片段')
+    throw new Error('没有可导入的人声轨')
   }
   const requested = Array.isArray(selection?.candidateIds) && selection.candidateIds.length > 0
     ? selection.candidateIds
@@ -390,20 +399,18 @@ export function dspxToDoc(parsed, selection = {}) {
     chosen.push(entry)
   }
 
-  const notes = []
-  let offset = 0
-  let serial = 0
+  let noteSerial = 0
   let groupSerial = 0
-  for (const entry of chosen) {
+  const tracks = chosen.map((entry, index) => {
     const localGroupIds = new Map()
-    for (const raw of entry.notes) {
+    const notes = entry.notes.map((raw) => {
       const isTail = raw.lyric === '-' && localGroupIds.has(raw.groupId)
       if (!localGroupIds.has(raw.groupId)) localGroupIds.set(raw.groupId, `g${++groupSerial}`)
-      serial += 1
+      noteSerial += 1
       const note = {
         ...raw,
-        id: `n${serial}`,
-        start: raw.start + offset,
+        id: `n${noteSerial}`,
+        start: raw.start,
         groupId: localGroupIds.get(raw.groupId),
       }
       if (isTail) {
@@ -411,28 +418,27 @@ export function dspxToDoc(parsed, selection = {}) {
         note.lyric = ''
         delete note.language
       }
-      notes.push(note)
+      return note
+    })
+    const language = entry.language || ''
+    return {
+      id: index === 0 ? 'vt_main' : `vt_${entry.id}`,
+      kind: 'vocal',
+      name: entry.trackName || entry.label || '主唱',
+      ...(language ? { language } : {}),
+      notes,
+      curves: emptyCurves(defaultCurveStep(DSPX_TPQN)),
     }
-    if (notes.length > 0) offset = notes.reduce((max, n) => Math.max(max, n.start + n.length), offset)
-  }
+  })
 
   const first = chosen[0]
-  const language = first.language || ''
-  const track = {
-    id: 'vt_main',
-    kind: 'vocal',
-    name: first.clipName || first.trackName || '主唱',
-    ...(language ? { language } : {}),
-    notes,
-    curves: emptyCurves(defaultCurveStep(DSPX_TPQN)),
-  }
   return {
     version: 2,
-    name: first.clipName || parsed.name || 'DSPX 导入',
+    name: parsed.name || first.trackName || 'DSPX 导入',
     tempo: Number(parsed.tempo) > 0 ? parsed.tempo : 120,
     ticksPerBeat: DSPX_TPQN,
     meter: [...first.meter],
-    tracks: [track],
+    tracks,
   }
 }
 

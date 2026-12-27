@@ -14,7 +14,7 @@ import { Decompress as FzDecompress } from 'fzstd'
 
 export const DSPX_VERSION = '1.0.0'
 export const DSPX_TPQN = 480
-export const MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+export const MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024
 
 const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd]
 const textEncoder = new TextEncoder()
