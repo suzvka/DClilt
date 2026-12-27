@@ -1017,18 +1017,23 @@ class SingingPlugin(Star):
         finally:
             await self._reap(proc)
 
-    def _settled_prompt(self, data, job_id, fallback_title, lines):
+    def _settled_prompt(self, data, job_id, fallback_title, lines, agent=None):
         title = data.get('title') or fallback_title or '这首歌'
         if data.get('status') != 'ready':
-            err = str(data.get('error') or '未知错误')[:300]
-            if data.get('retryable') is True:
-                advice = (
-                    '这是服务端/网络类瞬时错误（5xx、超时或 GPU sidecar 未就绪），与谱面参数无关；'
-                    '可直接原参数重试（已成功乐句命中缓存不会重算），不要为规避 5xx 修改旋律。'
-                    '若再次失败再如实告知用户，不要打包票说“谱子肯定没问题”。'
-                )
+            raw_error = data.get('error') or '未知错误'
+            if '[MISSING_CREDENTIAL]' in str(raw_error) or '[INVALID_CREDENTIAL]' in str(raw_error):
+                err = self._tailor_failure(_error_excerpt(raw_error, self.home), agent)
+                advice = '这是声音服务凭证错误，请勿用原 Token 或原参数盲目重试；请按上述指引处理后再试。'
             else:
-                advice = '请如实告知用户失败原因；只有报错明确指向谱面、音节或参数时才调整参数重试，不要盲目改旋律。'
+                err = _error_excerpt(raw_error, self.home)
+                if data.get('retryable') is True:
+                    advice = (
+                        '这是服务端/网络类瞬时错误（5xx、超时或 GPU sidecar 未就绪），与谱面参数无关；'
+                        '可直接原参数重试（已成功乐句命中缓存不会重算），不要为规避 5xx 修改旋律。'
+                        '若再次失败再如实告知用户，不要打包票说“谱子肯定没问题”。'
+                    )
+                else:
+                    advice = '请如实告知用户失败原因；只有报错明确指向谱面、音节或参数时才调整参数重试，不要盲目改旋律。'
             return f'[SVS] 《{title}》合成失败（jobId: {job_id}）：{err}。{advice}'
         detail = _sung_receipt(data, lines)
         tail = f'，{detail}' if detail else ''
@@ -1047,7 +1052,7 @@ class SingingPlugin(Star):
             )
         return f'[SVS] 《{title}》合成结束（jobId: {job_id}），但未返回音频文件。'
 
-    async def _watch_sing(self, proc, job_id, first, lines, umo, source_event, agent_session, role, stop_signal):
+    async def _watch_sing(self, proc, job_id, first, lines, umo, source_event, agent_session, role, stop_signal, agent=None):
         data = await self._read_settled(proc, job_id)
         title = data.get('title') or first.get('title') or '这首歌'
         self._remember_job(job_id, {
@@ -1065,7 +1070,7 @@ class SingingPlugin(Star):
             return
         if wake_main_agent is None or not umo:
             return
-        prompt = self._settled_prompt(data, job_id, title, lines)
+        prompt = self._settled_prompt(data, job_id, title, lines, agent=agent)
         try:
             await wake_main_agent(
                 self.context,
@@ -1122,7 +1127,7 @@ class SingingPlugin(Star):
                 else None
             )
             task = asyncio.create_task(self._watch_sing(
-                proc, job_id, first, lines, umo, event, agent_session, role, stop_signal
+                proc, job_id, first, lines, umo, event, agent_session, role, stop_signal, agent=agent
             ))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
@@ -1149,7 +1154,7 @@ class SingingPlugin(Star):
             'url': data.get('url'),
             'error': data.get('error'),
         })
-        prompt = self._settled_prompt(data, job_id, title, lines)
+        prompt = self._settled_prompt(data, job_id, title, lines, agent=agent)
         if data.get('status') != 'ready':
             raise RuntimeError(prompt)
         return prompt
@@ -1168,7 +1173,8 @@ class SingingPlugin(Star):
             if tracked.get('status') == 'pending':
                 return f'任务 {job_id} 仍在后台合成中，完成后会自动唤醒你，请勿轮询。'
             if tracked.get('status') == 'failed':
-                raise RuntimeError(f'任务 {job_id} 合成失败：' + str(tracked.get('error') or '未知错误')[:300])
+                detail = self._tailor_failure(_error_excerpt(tracked.get('error'), self.home), agent)
+                raise RuntimeError(f'任务 {job_id} 合成失败：' + detail)
             # A URL-only render never lands in media/, so the CLI lookup below
             # would report it missing; the link is the whole deliverable.
             if not tracked.get('file') and tracked.get('url'):
@@ -1188,7 +1194,8 @@ class SingingPlugin(Star):
         if status == 'pending':
             return f'任务 {job_id} 仍在后台合成中，完成后会自动唤醒你，请勿轮询。'
         if status == 'failed':
-            raise RuntimeError(f'任务 {job_id} 合成失败：' + str(data.get('error') or '未知错误')[:300])
+            detail = self._tailor_failure(_error_excerpt(data.get('error'), self.home), agent)
+            raise RuntimeError(f'任务 {job_id} 合成失败：' + detail)
         if status == 'missing':
             raise RuntimeError(str(data.get('error') or f'未在缓存中找到任务 {job_id} 对应的音频文件。'))
         if status != 'ready':

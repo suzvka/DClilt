@@ -54,7 +54,11 @@ function cacheImportBytes(bytes) {
   const dir = importCacheDir()
   mkdirSync(dir, { recursive: true })
   const file = join(dir, `${sha256}.bin`)
-  if (!existsSync(file)) writeFileSync(file, bytes)
+  if (existsSync(file)) {
+    try { const now = new Date(); utimesSync(file, now, now) } catch { writeFileSync(file, bytes) }
+  } else {
+    writeFileSync(file, bytes)
+  }
   pruneImportCache(dir)
   return sha256
 }

@@ -497,6 +497,24 @@ async def check(folder, port):
     await fails(svs_cli.call(ctx, command=f'audio {timed_id}'), '合成失败')
     retry_prompt = bot._settled_prompt({'status': 'failed', 'error': 'HTTP 502 GPU sidecar', 'retryable': True}, 'j_retry_1', '雪山', None)
     assert '原参数重试' in retry_prompt and '不要为规避 5xx' in retry_prompt, retry_prompt
+
+    # Async credential failures keep full admin guidance (no 300-char cut) and tailor for group members.
+    invalid_error = (
+        '[INVALID_CREDENTIAL] 声音服务 API Token 无效、已过期或已被吊销（HTTP 401）（返回：' + 'x' * 200 + '）。'
+        '请勿用原 Token 反复重试，也切勿让用户把新 Token 发到聊天里。'
+        '请引导管理员打开 https://example.com/web/account 登录后点「重新生成」签发新密钥并立即复制（只显示一次），'
+        '再到本插件「合成服务设置」更新 API Token。'
+    )
+    member_agent = SimpleNamespace(event=SimpleNamespace(unified_msg_origin='test:group:42', role='member'))
+    admin_agent = SimpleNamespace(event=SimpleNamespace(unified_msg_origin='test:group:42', role='admin'))
+    admin_prompt = bot._settled_prompt({'status': 'failed', 'error': invalid_error}, 'j_cred_1', '雪山', None, agent=admin_agent)
+    assert '重新生成' in admin_prompt and '切勿让用户把新 Token' in admin_prompt, admin_prompt
+    assert '凭证错误' in admin_prompt and '调整参数重试' not in admin_prompt, admin_prompt
+    member_prompt = bot._settled_prompt({'status': 'failed', 'error': invalid_error}, 'j_cred_2', '雪山', None, agent=member_agent)
+    assert '请 bot 主或管理员' in member_prompt and 'web/account' not in member_prompt, member_prompt
+    bot.jobs['j_cred_3'] = {'status': 'failed', 'error': invalid_error}
+    await fails(svs_cli.call(ctx, command='audio j_cred_3'), '重新生成')
+    bot.jobs.pop('j_cred_3', None)
     assert not bot.active
     await bot.terminate()
 

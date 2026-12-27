@@ -5505,11 +5505,23 @@ try {
     assert.equal(stalePreview.status, 404)
     assert.match(stalePreview.json.error, /no longer in the transient import cache/)
 
+    // Re-analyzing the same bytes after TTL expiry refreshes the cache instead of returning a dead handle.
+    const reanalyzed = await call(midi, '/svs/api/analyze?name=ephemeral.mid')
+    assert.equal(reanalyzed.json.sha256, sha)
+    assert.equal(existsSync(cachedFile), true)
+    utimesSync(cachedFile, old, old)
+    const reanalyzedStale = await call(midi, '/svs/api/analyze?name=ephemeral.mid')
+    assert.equal(reanalyzedStale.json.sha256, sha)
+    assert.equal(existsSync(cachedFile), true, 're-analyzing expired cache refreshes mtime before pruning')
+    const refreshedPreview = await call(JSON.stringify({ sha256: sha, candidateId: 't1c0' }), '/svs/api/preview')
+    assert.equal(refreshedPreview.status, 200, JSON.stringify(refreshedPreview.json))
+
     // Evicted handle cannot learn, while the already learned song still loads and exports MIDI.
     const analyzed2 = await call(midi, '/svs/api/analyze?name=ephemeral2.mid')
     const cached2 = join(tempHome, 'svs', 'import-cache', `${analyzed2.json.sha256}.bin`)
     utimesSync(cached2, old, old)
-    await call(midi, '/svs/api/analyze?name=prune-trigger.mid')
+    const pruneTrigger = await call(SLOW_MIDI, '/svs/api/analyze?name=prune-trigger.mid')
+    assert.equal(pruneTrigger.status, 200, JSON.stringify(pruneTrigger.json))
     assert.equal(existsSync(cached2), false, 'analyze prunes expired cache entries')
     const staleLearn = await call(JSON.stringify({ sha256: analyzed2.json.sha256, candidateId: 't1c0', title: 'Too Late' }), '/svs/api/songs')
     assert.equal(staleLearn.status, 404)
