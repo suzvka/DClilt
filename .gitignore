@@ -13,6 +13,9 @@ astrbot_plugin_dclilt.zip
 .drawai-motion/
 .pilot/
 /assets/raw/
-/DClilt*.mp4
+/*.mp4
+/*.wav
+/*.jpg
+/*.png
 /*.drawai
 /*.anyaudio
