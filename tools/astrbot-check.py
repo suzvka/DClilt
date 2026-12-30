@@ -224,6 +224,13 @@ async def fails(awaitable, needle):
     raise AssertionError(f'expected a tool failure containing {needle!r}')
 
 
+def valid_melody_args(**overrides):
+    """Valid baseline for svs_melody; each test overrides only the field under test."""
+    base = {'title': '测试旋律', 'lines': ['晚风'], 'syllables': ['wan feng']}
+    base.update(overrides)
+    return base
+
+
 async def check(folder, port):
     home = folder / 'library with spaces'
 
@@ -560,12 +567,17 @@ async def check(folder, port):
         cfg['providers'][0]['baseUrl'] = f'http://127.0.0.1:{port}'
         cfg['providers'][0]['token'] = 'melody-bridge-token'
         config_path.write_text(json.dumps(cfg), encoding='utf-8')
-        await fails(melody_tool.call(ctx, title='坏参数', lines=['晚风'], intent={'meter': '3/4'}), '不支持的字段')
+        no_syllables = valid_melody_args()
+        no_syllables.pop('syllables')
+        await fails(melody_tool.call(ctx, **no_syllables), '必须同时提供 syllables')
+        await fails(melody_tool.call(ctx, **valid_melody_args(intent={'meter': '3/4'})), '不支持的字段')
         listed_before = await write_tools['svs'].call(ctx, command='song list --json')
         count_before = len(json.loads(listed_before)['songs'] if 'songs' in json.loads(listed_before) else json.loads(listed_before))
         raw_melody = await melody_tool.call(
-            ctx, title='桥接旋律段', lines=['晚风轻轻吹', '月亮慢慢睡'],
-            intent={'section': 'verse', 'mood': 'positive', 'tempo': 92, 'key': 'C'}, seed=11)
+            ctx, **valid_melody_args(
+                title='桥接旋律段', lines=['晚风轻轻吹', '月亮慢慢睡'],
+                syllables=['wan feng qing', 'yue liang man'],
+                intent={'section': 'verse', 'mood': 'positive', 'tempo': 92, 'key': 'C'}, seed=11))
         # svs_melody canvas returns a compact summary only, never the raw source view.
         assert isinstance(raw_melody, str) and '词:' not in raw_melody and '行拍区间' not in raw_melody, raw_melody
         summary_melody = json.loads(raw_melody)

@@ -89,6 +89,12 @@ function chordTrack(name, channel, program, chords, ppq) {
 }
 
 const PPQ = 480
+
+/** Valid baseline for `svs_melody`; each negative test overrides only the field under test. */
+function validMelodyArgs(overrides = {}) {
+  return { title: '测试旋律', lines: ['晚风'], syllables: ['wan feng'], ...overrides }
+}
+
 const vocalNotes = [
   { beat: 0, pitch: 60, dur: 1, lyric: '晚' },
   { beat: 1, pitch: 62, dur: 1, lyric: '风' },
@@ -4373,12 +4379,12 @@ try {
     globalThis.fetch = async () => { calls += 1; throw new Error('must not call network') }
     try {
       // Real defineTool rejects undeclared intent fields at the schema gate; the core check is the fallback.
-      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], syllables: ['wan feng'], intent: { meter: '3/4' } }), /intent\.meter|不支持的字段/)
-      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], syllables: ['wan feng'], intent: { key: 7 } }), /intent.key/)
-      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], syllables: ['wan feng'], intent: { vocalRange: [75, 60] } }), /vocalRange/)
-      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], syllables: ['wan feng'], intent: { creativity: 1.5 } }), /creativity/)
-      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], syllables: ['wan feng'], seed: -1 }), /seed/)
-      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: Array.from({ length: 65 }, () => '晚') }), /64/)
+      await assert.rejects(() => byName.svs_melody.execute(validMelodyArgs({ intent: { meter: '3/4' } })), /intent\.meter|不支持的字段/)
+      await assert.rejects(() => byName.svs_melody.execute(validMelodyArgs({ intent: { key: 7 } })), /intent.key/)
+      await assert.rejects(() => byName.svs_melody.execute(validMelodyArgs({ intent: { vocalRange: [75, 60] } })), /vocalRange/)
+      await assert.rejects(() => byName.svs_melody.execute(validMelodyArgs({ intent: { creativity: 1.5 } })), /creativity/)
+      await assert.rejects(() => byName.svs_melody.execute(validMelodyArgs({ seed: -1 })), /seed/)
+      await assert.rejects(() => byName.svs_melody.execute(validMelodyArgs({ lines: Array.from({ length: 65 }, () => '晚'), syllables: Array.from({ length: 65 }, () => 'wan') })), /64/)
       assert.equal(calls, 0)
     } finally {
       globalThis.fetch = originalFetch
@@ -7363,7 +7369,7 @@ try {
       const enFragSessionId = 'refactor-melody-language-fragment'
       const enFragSession = { signal: new AbortController().signal, agent: { id: enFragSessionId } }
       await assert.rejects(
-        () => byName.svs_melody.execute({ title: '英文语种', target: 'fragment', syllableCounts: [3], language: 'bad code' }, enFragSession),
+        () => byName.svs_melody.execute(validMelodyArgs({ title: '英文语种', target: 'fragment', lines: undefined, syllableCounts: [3], syllables: ['beau ti ful'], language: 'bad code' }), enFragSession),
         /svs_melody language/,
       )
       useCapture()
@@ -7498,23 +7504,23 @@ try {
   })
 
   await check('svs_melody input validation: exclusive lines/syllableCounts and syllables alignment', () => {
-    assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'], syllableCounts: [2] }), /只能二选一/)
+    assert.throws(() => melodyRefactor.prepareMelodyInput(validMelodyArgs({ syllableCounts: [2] })), /只能二选一/)
     assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T' }), /需要 lines/)
-    assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', syllableCounts: [] }), /非空数组/)
-    assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', syllableCounts: [0] }), /syllableCounts 第 1 项/)
-    assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', syllableCounts: [128] }), /syllableCounts 第 1 项/)
-    assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', syllableCounts: [2.5] }), /syllableCounts 第 1 项/)
+    assert.throws(() => melodyRefactor.prepareMelodyInput(validMelodyArgs({ lines: undefined, syllableCounts: [] })), /非空数组/)
+    assert.throws(() => melodyRefactor.prepareMelodyInput(validMelodyArgs({ lines: undefined, syllableCounts: [0] })), /syllableCounts 第 1 项/)
+    assert.throws(() => melodyRefactor.prepareMelodyInput(validMelodyArgs({ lines: undefined, syllableCounts: [128] })), /syllableCounts 第 1 项/)
+    assert.throws(() => melodyRefactor.prepareMelodyInput(validMelodyArgs({ lines: undefined, syllableCounts: [2.5] })), /syllableCounts 第 1 项/)
     assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'] }), /必须同时提供 syllables.*本次未调用旋律服务/)
     assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', syllableCounts: [2] }), /必须同时提供 syllables/)
-    assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'], syllables: ['wan -'] }), /不能是 "-".*本次未调用旋律服务/)
-    assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'], syllables: ['晚 feng'] }), /是汉字.*本次未调用旋律服务/)
+    assert.throws(() => melodyRefactor.prepareMelodyInput(validMelodyArgs({ syllables: ['wan -'] })), /不能是 "-".*本次未调用旋律服务/)
+    assert.throws(() => melodyRefactor.prepareMelodyInput(validMelodyArgs({ syllables: ['晚 feng'] })), /是汉字.*本次未调用旋律服务/)
     const proxy = melodyRefactor.prepareMelodyInput({ title: 'T', syllableCounts: [4, 5], syllables: ['a b c d', 'e f g h i'] })
     assert.deepEqual(proxy.lines, ['啦啦啦啦', '啦啦啦啦啦'])
     assert.deepEqual(proxy.syllables, ['a b c d', 'e f g h i'])
     assert.equal(proxy.lyricProxy, true)
     assert.equal(melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'], syllables: ['wan feng'], melody: 'ignored' }).request.melody, undefined, 'melody service ID is no longer accepted')
-    assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'], syllables: ['a', 'b'] }), /等长/)
-    assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'], syllables: ['  '] }), /第 1 行必须是非空/)
+    assert.throws(() => melodyRefactor.prepareMelodyInput(validMelodyArgs({ syllables: ['a', 'b'] })), /等长/)
+    assert.throws(() => melodyRefactor.prepareMelodyInput(validMelodyArgs({ syllables: ['  '] })), /第 1 行必须是非空/)
     const failingScore = {
       score: {
         ppq: 480, meter: '4/4', tempo: 90, key: 'C', sentences: ['云开风'],
@@ -7610,7 +7616,7 @@ try {
       assert.match(captured.url, /\/v1\/melody\/generate$/)
       assert.deepEqual(captured.body.lyrics.lines, ['云开风', '山水'])
       await assert.rejects(
-        () => byName.svs_melody.execute({ title: '片段测试', target: 'fragment', lines: ['晚风'], range: 'p1' }, fragSession),
+        () => byName.svs_melody.execute(validMelodyArgs({ title: '片段测试', target: 'fragment', range: 'p1' }), fragSession),
         /range 仅用于 target: "canvas"/,
       )
       useCapture()

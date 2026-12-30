@@ -1,0 +1,43 @@
+# Shared test gate called by every publish workflow. Publishing depends on
+# `needs: test`, so neither npm nor the AstrBot branch ships when any suite fails.
+name: Test
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19'
+
+      - name: Install dependencies
+        run: npm install --no-package-lock --no-audit --no-fund
+
+      - name: Build web workbench bundle
+        run: npm run build:web
+
+      # Test the release version without committing; the publish job syncs and
+      # commits package.json on its own runner afterwards.
+      - name: Sync package.json version for tests
+        run: node tools/sync-version.mjs
+
+      - name: Test core and npm package
+        run: node tools/selftest.mjs
+
+      - name: Build plugin package
+        run: python tools/package-astrbot.py
+
+      - name: Check plugin package
+        run: python tools/astrbot-check.py

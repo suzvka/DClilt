@@ -20,11 +20,17 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   publish:
+    needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -39,11 +45,12 @@ jobs:
       - name: Install dependencies
         run: npm install --no-package-lock --no-audit --no-fund
 
+      - name: Build web workbench bundle
+        run: npm run build:web
+
+      # Package check already ran in `test`; the zip build is deterministic.
       - name: Build plugin package
         run: python tools/package-astrbot.py
-
-      - name: Check plugin package
-        run: python tools/astrbot-check.py
 
       - name: Publish astrbot-plugin branch
         env:

@@ -2,8 +2,8 @@
 # adapters/astrbot/metadata.yaml.
 #
 # Every push to main (and a manual run from the Actions tab):
-#   1. sync package.json's version from metadata.yaml, and commit the bump if needed;
-#   2. run the test suite;
+#   1. run the shared test gate (selftest + AstrBot package check) in `test.yml`;
+#   2. sync package.json's version from metadata.yaml, and commit the bump if needed;
 #   3. publish dsh-dclilt@<version> when that version is not on npm yet.
 #
 # A version bump therefore reaches npm — and the community catalogs that read the
@@ -22,16 +22,22 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: publish-npm
   cancel-in-progress: false
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   publish:
+    needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
 
@@ -53,9 +59,6 @@ jobs:
           node tools/sync-version.mjs
           VERSION=$(node -p "require('./package.json').version")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Test
-        run: node tools/selftest.mjs
 
       - name: Commit version sync
         if: github.ref == 'refs/heads/main'
