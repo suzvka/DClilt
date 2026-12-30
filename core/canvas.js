@@ -153,8 +153,8 @@ function canvasNoteKey(start, midi, lyric) {
 
 /**
  * Rebuild the primary vocal track from canvas beat notes while preserving each
- * matching StudioNote's original object — `id` and extension fields such as
- * structured `syllable` specs — so canvas saves never downgrade a StudioDoc.
+ * matching StudioNote's id and extension fields so canvas saves never
+ * downgrade a StudioDoc.
  */
 function withMergedCanvasNotes(doc, beatNotes, options = {}) {
   const base = normalizeScoreDoc(doc, options)
@@ -177,7 +177,7 @@ function withMergedCanvasNotes(doc, beatNotes, options = {}) {
     }
     const oldId = typeof old.id === 'string' && old.id !== '' ? old.id : undefined
     return {
-      ...extras, // extension fields such as structured syllable specs
+      ...extras, // note extension fields
       ...fresh, // normalized start/length/midi/lyric/pinyin/groupId/language
       ...(oldId === undefined ? {} : { id: oldId }),
     }
@@ -1525,13 +1525,18 @@ export function canvasToSongRecord(state, base = null) {
     groupId: note.groupId || '',
     ...(normalizeLanguage(note.language) !== '' ? { language: normalizeLanguage(note.language) } : {}),
   }))
-  const scoreDoc = createScoreDoc({
-    name: state.title,
-    tempo: Number(state.bpm) > 0 ? Number(state.bpm) : 90,
-    ticksPerBeat: DOC_TICKS_PER_BEAT,
-    notes: beatNotes,
-    language: state.language || 'zh',
-  })
+  const tempo = Number(state.bpm) > 0 ? Number(state.bpm) : 90
+  const scoreDoc = withMergedCanvasNotes(
+    state.score ?? createScoreDoc({
+      name: state.title,
+      tempo,
+      ticksPerBeat: DOC_TICKS_PER_BEAT,
+      notes: beatNotes,
+      language: state.language || 'zh',
+    }),
+    beatNotes,
+    { name: state.title, tempo, language: state.language || 'zh' },
+  )
   const now = new Date().toISOString()
   const id = base?.id || state.savedSongId || freshSongId()
   const lines = buildLines(state.notes, state.breaks)

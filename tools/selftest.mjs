@@ -3299,6 +3299,8 @@ try {
 
     const legacySyllables = [{ ...syllables[0], phonemes: ['hang'] }, { ...syllables[1], phonemes: ['tian'] }]
     assert.equal(docModel.pendingDurationPredictions(doc, [view(legacySyllables, groups)]).key, '', 'legacy single tokens are not predictable')
+    const bareSyllables = [{ ...syllables[0], phonemes: ['h', 'ang'] }, { ...syllables[1], phonemes: ['t', 'ian'] }]
+    assert.deepEqual(docModel.pendingDurationPredictions(doc, [view(bareSyllables, groups)]).carrierIds, ['n1', 'n2'], 'bare phoneme tokens are predictable')
     assert.equal(docModel.pendingDurationPredictions(doc, [view(syllables, groups, ['行'])]).key, '', 'segments with unknown syllables are skipped')
     const withRest = [
       { lyric: '行', pinyin: 'hang', phonemes: ['zh/h', 'zh/ang'], language: 'zh', unknown: false },
@@ -3413,6 +3415,17 @@ try {
     legacy.syllables[2].phonemes = ['tian']
     const legacyRequest = segmentRender.buildSegmentSynthRequest(segment, legacy, config)
     assert.equal(legacyRequest.phonemeState, undefined)
+
+    // Bare phoneme sequences (voicebanks without lang/ prefixes) build a state
+    // render whose wire syllables still carry pinyin; single-token syllables in
+    // the same segment remain state-eligible once another unit is multi-token.
+    const barePhonemes = structuredClone(payload)
+    barePhonemes.syllables[0].phonemes = ['h', 'ang']
+    barePhonemes.syllables[2].phonemes = ['t', 'ian']
+    const barePhonemeRequest = segmentRender.buildSegmentSynthRequest(segment, barePhonemes, config)
+    assert.equal(barePhonemeRequest.phonemeState.version, 1)
+    assert.ok(barePhonemeRequest.phonemeState.phonemes.some((p) => p.token === 'h'))
+    assert.deepEqual(barePhonemeRequest.notes.map((n) => n.syllable), ['hang', '-', 'SP', 'tian'])
 
     // Two vowels inside one syllable unit cannot form one DS word.
     const badMulti = structuredClone(payload)
@@ -3553,6 +3566,16 @@ try {
     assert.deepEqual(Object.keys(zhTable).sort(), ['hang', 'nihao'])
     const enTable = lexiconModule.compactLexicon(raw, 'en')
     assert.deepEqual(Object.keys(enTable), ['hi'], 'only single-vowel en entries stay')
+    const bareZh = lexiconModule.compactLexicon({
+      chuang: ['ch', 'uang'], wai: ['w', 'uai'], a: ['a'], sp: ['SP'],
+      hello: ['en/ae'], mixed: ['ch', 'en/ae'], bad: ['ch uang'], punct: ['ch-u'],
+    }, 'zh')
+    assert.deepEqual(bareZh, { chuang: ['ch', 'uang'], wai: ['w', 'uai'], a: ['a'], sp: ['SP'] }, 'bare phoneme tokens (no lang/ prefix) are accepted for zh')
+    assert.deepEqual(
+      lexiconModule.compactLexicon({ hi: ['HH', 'AY1'], no: ['HH', 'AY1', 'OW1'] }, 'en'),
+      { hi: ['HH', 'AY1'] },
+      'bare uppercase en tokens with stress digits count one vowel',
+    )
     assert.deepEqual(
       lexiconModule.lexiconTokens(raw),
       ['en/ae', 'en/ah', 'en/ay', 'en/hh', 'en/l', 'en/ow', 'zh/ang', 'zh/ao', 'zh/h', 'zh/i', 'zh/n'],
@@ -3646,6 +3669,138 @@ try {
       }
       assert.deepEqual(unknown, [])
       assert.deepEqual(sung, tokens)
+    } finally {
+      rmSync(syllables.syllableCachePath(id, undefined), { force: true })
+      library.removeSong(id)
+    }
+  })
+
+  await check('withStudioNotes invalidates syllable specs only when pronunciation fields change', async () => {
+    const docModule = await import('../core/document.js')
+    const spec = {
+      phonemes: ['zh/n', 'zh/i'],
+      language: 'zh',
+      automation: { durations: [0.1, 0.4], signature: 'sig-a' },
+      user: { offsets: { '0': 0.05 }, signature: 'sig-a' },
+    }
+    const baseDoc = docModule.studioDocFromNotes([
+      { id: 'n1', start: 0, length: 1000, midi: 60, lyric: '你', pinyin: 'ni', language: 'zh' },
+      { id: 'n2', start: 1000, length: 1000, midi: 62, lyric: '好', pinyin: 'hao', language: 'zh' },
+      { id: 'n3', start: 2000, length: 1000, midi: 64, lyric: '吗', pinyin: 'ma', language: 'zh' },
+      { id: 'n4', start: 3000, length: 1000, midi: 65, lyric: '呀', pinyin: 'ya', language: 'zh' },
+      { id: 'n5', start: 4000, length: 1000, midi: 67, lyric: '呢', pinyin: 'ne', language: 'zh' },
+    ].map((note) => ({ ...note, syllable: structuredClone(spec) })), { name: 'specs', tempo: 120, ticksPerBeat: 1000, language: 'zh' })
+    const nextNotes = docModule.docNotes(baseDoc).map((note) => {
+      if (note.id === 'n1') return { ...note, lyric: '换' }
+      if (note.id === 'n2') return { ...note, pinyin: 'huan' }
+      if (note.id === 'n3') return { ...note, language: 'en' }
+      if (note.id === 'n4') return { ...note, length: 1500 }
+      if (note.id === 'n5') { const { language: _drop, ...rest } = note; return rest }
+      return note
+    })
+    const next = docModule.withStudioNotes(baseDoc, nextNotes)
+    const notes = vocalNotesOf(next)
+    assert.equal(notes[0].syllable, undefined, 'lyric change drops stale syllable spec')
+    assert.equal(notes[1].syllable, undefined, 'pinyin change drops stale syllable spec')
+    assert.equal(notes[2].syllable, undefined, 'language override change drops stale syllable spec')
+    assert.deepEqual(notes[3].syllable, spec, 'pure duration change keeps syllable spec intact')
+    assert.equal(notes[4].syllable, undefined, 'clearing language override drops stale syllable spec')
+  })
+
+  await check('line lyric/language edits and canvas beat-note edits do not leave stale syllable specs', async () => {
+    const docModule = await import('../core/document.js')
+    const ingestModule = await import('../core/ingest.js')
+    const spec = { phonemes: ['zh/h', 'zh/ong'], language: 'zh' }
+    const baseDoc = docModule.studioDocFromNotes([
+      { id: 'a1', start: 0, length: 1000, midi: 60, lyric: '行', language: 'zh' },
+      { id: 'a2', start: 1000, length: 1000, midi: 62, lyric: '街', language: 'zh' },
+    ].map((note) => ({ ...note, syllable: { ...spec } })), { name: 'ingest-specs', tempo: 120, ticksPerBeat: 1000, language: 'zh' })
+
+    const lyricSong = { score: baseDoc, breaks: [], lines: [{ first: 0, last: 1 }], language: 'zh', manual: {} }
+    ingestModule.applySyllableEdits(lyricSong, [{ index: 0, syllable: '星' }])
+    let notes = vocalNotesOf(lyricSong.score)
+    assert.equal(notes[0].syllable, undefined)
+    assert.deepEqual(notes[1].syllable, spec)
+
+    const langSong = { score: baseDoc, breaks: [], lines: [{ first: 0, last: 1 }], language: 'zh', manual: {} }
+    ingestModule.applyLanguageEdits(langSong, [{ index: 0, language: 'en' }])
+    notes = vocalNotesOf(langSong.score)
+    assert.equal(notes[0].syllable, undefined, 'language edit invalidates stored syllable spec')
+    assert.deepEqual(notes[1].syllable, spec)
+
+    const cstate = canvasModule.createCanvas({ session: 'unit-test-canvas-spec', title: '画布音素', bpm: 90, language: 'zh' })
+    cstate.notes = [
+      { midi: 60, pitch: 'C4', start: 0, dur: 1, syllable: '风', pinyin: 'feng', groupId: 'g1' },
+      { midi: 62, pitch: 'D4', start: 1, dur: 1, syllable: '雨', pinyin: 'yu', groupId: 'g2' },
+    ]
+    const withSpecs = structuredClone(cstate.score)
+    vocalNotesOf(withSpecs)[0].syllable = { phonemes: ['zh/f', 'zh/eng'], language: 'zh' }
+    vocalNotesOf(withSpecs)[1].syllable = { phonemes: ['zh/y', 'zh/v'], language: 'zh' }
+    cstate.score = withSpecs
+    const edited = cstate.notes.map((note) => ({ ...note }))
+    edited[0].pinyin = 'fong'
+    edited[1].dur = 1.5
+    cstate.notes = edited
+    const cnotes = vocalNotesOf(cstate.score)
+    assert.equal(cnotes[0].syllable, undefined, 'canvas pinyin change drops preserved syllable spec')
+    assert.deepEqual(cnotes[1].syllable, { phonemes: ['zh/y', 'zh/v'], language: 'zh' }, 'canvas timing-only change keeps syllable spec')
+  })
+
+  await check('DSPX export judges rests by lyric without reading syllable specs and emits empty phoneme slots', async () => {
+    const docModule = await import('../core/document.js')
+    const { dspxAdapter, writeDspx, parseDspx } = await import('../core/dspx/index.js')
+    const { dspxImporter } = await import('../core/import/dspx-importer.js')
+    const doc = docModule.studioDocFromNotes([
+      { id: 'c1', start: 0, length: 480, midi: 60, lyric: '你', groupId: 'g1', syllable: { phonemes: ['zh/n', 'zh/i'], language: 'zh' } },
+      { id: 't1', start: 480, length: 480, midi: 62, lyric: '', groupId: 'g1' },
+      { id: 'e1', start: 960, length: 480, midi: 64, lyric: '', groupId: 'gEmpty', syllable: { phonemes: ['zh/h'], language: 'zh' } },
+      { id: 'e2', start: 1440, length: 480, midi: 65, lyric: '', groupId: 'gEmpty' },
+    ], { name: 'dspx-lyric-only', tempo: 120, ticksPerBeat: 480, language: 'zh' })
+
+    const fromDocBytes = dspxAdapter.fromDoc(doc, { compress: false })
+    const writeBytes = writeDspx(doc, { compress: false })
+    assert.deepEqual(fromDocBytes, writeBytes)
+    const root = JSON.parse(new TextDecoder().decode(fromDocBytes))
+    const exported = root.content.tracks[0].clips[0].notes
+    assert.equal(exported.length, 2, 'lyric-less group is skipped even if it carries an explicit syllable spec')
+    assert.deepEqual(exported.map((n) => n.lyric), ['你', '-'])
+    for (const note of exported) {
+      assert.deepEqual(note.phonemes, { edited: [], original: [] })
+      assert.deepEqual(note.pronunciation, { edited: '', original: '' })
+    }
+
+    const parsed = parseDspx(fromDocBytes)
+    assert.ok(parsed.entries[0].notes.every((n) => !('syllable' in n)))
+    const importedDspx = dspxImporter.import(fromDocBytes, { name: 'export.dspx' })
+    const mat = importedDspx.materialize(importedDspx.candidates[0].id)
+    assert.deepEqual(mat.notes.map((n) => n.syllable), ['你', '-'])
+    assert.ok(mat.notes.every((n) => !('phonemes' in n) && typeof n.syllable === 'string'))
+  })
+
+  await check('editorSongView skips sidecar pinyin backfill on notes with explicit phoneme specs', async () => {
+    const docModule = await import('../core/document.js')
+    const syllables = await import('../core/syllables.js')
+    const id = 'sq_piano_sidecar_explicit'
+    const scoreDoc = docModule.studioDocFromNotes([
+      { id: 'e1', start: 0, length: 1000, midi: 60, lyric: '行', pinyin: '', syllable: { phonemes: ['zh/h', 'zh/ang'], language: 'zh' } },
+      { id: 'e2', start: 1000, length: 1000, midi: 62, lyric: '风', pinyin: '' },
+    ], { name: 'sidecar-explicit', tempo: 120, ticksPerBeat: 1000, language: 'zh' })
+    const now = new Date().toISOString()
+    library.putSong({
+      id, title: 'sidecar-explicit', intro: '', language: 'zh', score: scoreDoc, breaks: [], annotations: [],
+      createdAt: now, updatedAt: now, manual: {}, formatVersion: 8, scorePath: `scores/${id}.osr`,
+    })
+    try {
+      const song = library.getSong(id)
+      const tokens = ['hang', 'feng']
+      syllables.writeSyllableLines(id, undefined, [{
+        fingerprint: syllables.lineFingerprint(docModule.beatNotesOfDoc(song.score)),
+        syllables: tokens,
+        languages: ['zh', 'zh'],
+      }])
+      const view = workspace.editorSongView(song)
+      assert.deepEqual(view.score.tracks[0].notes.map((n) => n.pinyin), ['', 'feng'])
+      assert.deepEqual(song.score.tracks[0].notes.map((n) => n.pinyin), ['', ''], 'stored score stays untouched')
     } finally {
       rmSync(syllables.syllableCachePath(id, undefined), { force: true })
       library.removeSong(id)
@@ -3779,13 +3934,8 @@ try {
     assert.equal(routes.length, 1)
     assert.equal(routes[0].path, '/svs')
   })
-  await check('declares the DSH 0.3 route auth policy for loopback and remote hosts', () => {
-    assert.equal(typeof routes[0].auth, 'function')
-    assert.equal(routes[0].auth({ headers: { host: '127.0.0.1:3080' } }), 'anonymous')
-    assert.equal(routes[0].auth({ headers: { host: 'localhost:3080' } }), 'anonymous')
-    assert.equal(routes[0].auth({ headers: { host: '[::1]:3080' } }), 'anonymous')
-    assert.equal(routes[0].auth({ headers: { host: '::1' } }), 'anonymous')
-    assert.equal(routes[0].auth({ headers: { host: 'voice.example' } }), 'required')
+  await check('declares required host authentication on the /svs route', () => {
+    assert.equal(routes[0].auth, 'required')
   })
 
   const { runCli } = await import('../core/cli.js')
@@ -4223,11 +4373,11 @@ try {
     globalThis.fetch = async () => { calls += 1; throw new Error('must not call network') }
     try {
       // Real defineTool rejects undeclared intent fields at the schema gate; the core check is the fallback.
-      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], intent: { meter: '3/4' } }), /intent\.meter|不支持的字段/)
-      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], intent: { key: 7 } }), /intent.key/)
-      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], intent: { vocalRange: [75, 60] } }), /vocalRange/)
-      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], intent: { creativity: 1.5 } }), /creativity/)
-      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], seed: -1 }), /seed/)
+      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], syllables: ['wan feng'], intent: { meter: '3/4' } }), /intent\.meter|不支持的字段/)
+      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], syllables: ['wan feng'], intent: { key: 7 } }), /intent.key/)
+      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], syllables: ['wan feng'], intent: { vocalRange: [75, 60] } }), /vocalRange/)
+      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], syllables: ['wan feng'], intent: { creativity: 1.5 } }), /creativity/)
+      await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: ['晚风'], syllables: ['wan feng'], seed: -1 }), /seed/)
       await assert.rejects(() => byName.svs_melody.execute({ title: 'T', lines: Array.from({ length: 65 }, () => '晚') }), /64/)
       assert.equal(calls, 0)
     } finally {
@@ -4236,10 +4386,10 @@ try {
   })
   await check('melody seed defaults to random non-zero; repetition hint fires only for 3+ identical lines', async () => {
     const { prepareMelodyInput } = await import('../core/melody.js')
-    const omitted = prepareMelodyInput({ title: 'T', lines: ['晚风'] }).request.seed
+    const omitted = prepareMelodyInput({ title: 'T', lines: ['晚风'], syllables: ['wan feng'] }).request.seed
     assert.ok(Number.isInteger(omitted) && omitted >= 1 && omitted <= 0xffffffff, `expected random non-zero seed, got ${omitted}`)
-    assert.equal(prepareMelodyInput({ title: 'T', lines: ['晚风'], seed: 42 }).request.seed, 42)
-    assert.equal(prepareMelodyInput({ title: 'T', lines: ['晚风'], seed: 0 }).request.seed, 0)
+    assert.equal(prepareMelodyInput({ title: 'T', lines: ['晚风'], syllables: ['wan feng'], seed: 42 }).request.seed, 42)
+    assert.equal(prepareMelodyInput({ title: 'T', lines: ['晚风'], syllables: ['wan feng'], seed: 0 }).request.seed, 0)
 
     const canvasMod = await import('../core/canvas.js')
     const mkLine = (startBeat, pitches) => pitches.map((midi, i) => ({
@@ -4349,7 +4499,7 @@ try {
     }
     library.writeConfig({ providers: prev.providers.map((p) => p.id === 'dcsynth' ? { ...p, baseUrl: 'https://melody.example.test', token: 'tok', singer: '' } : p) })
     try {
-      const created = await byName.svs_melody.execute({ title: '雪山测试', lines: ['雪山啊你听我说', '风从你肩头过'], intent: { section: 'chorus', tempo: 84 } }, ctx)
+      const created = await byName.svs_melody.execute({ title: '雪山测试', lines: ['雪山啊你听我说', '风从你肩头过'], syllables: ['xue shan a ni ting wo shuo', 'feng cong ni jian tou guo'], intent: { section: 'chorus', tempo: 84 } }, ctx)
       assert.equal(created.writtenRange, 'p1..p2')
       assert.equal(created.view, undefined, 'summary receipt must not carry raw source view')
       assert.equal(created.notes, undefined)
@@ -4365,7 +4515,7 @@ try {
 
       const before = fetchCalls
       await assert.rejects(
-        () => byName.svs_melody.execute({ title: '雪山测试', lines: ['追加一句歌词'], range: 'p5..p8' }, ctx),
+        () => byName.svs_melody.execute({ title: '雪山测试', lines: ['追加一句歌词'], syllables: ['zhui jia yi ju ge ci'], range: 'p5..p8' }, ctx),
         /追加新乐段请省略 range/,
       )
       assert.equal(fetchCalls, before, 'out-of-range replacement fails locally before spending a melody call')
@@ -4390,7 +4540,7 @@ try {
       },
     )
     assert.throws(() => melodyMod.prepareMelodyInput({ title: 'T', lines: ['2026 年我们'] }), /不支持的字符「2、0、6」/)
-    assert.doesNotThrow(() => melodyMod.prepareMelodyInput({ title: '标点', lines: ['晚风，轻轻吹！'] }), '标点与空白留给服务端清洗')
+    assert.doesNotThrow(() => melodyMod.prepareMelodyInput({ title: '标点', lines: ['晚风，轻轻吹！'], syllables: ['wan feng qing qing chui'] }), '标点与空白留给服务端清洗')
     assert.throws(
       () => melodyMod.prepareMelodyInput({ title: 'T', syllableCounts: [9], syllables: ['jian shi wu ti'] }),
       /syllables 第 1 行有 4 个音节，但 syllableCounts 第 1 项为 9.*本次未调用旋律服务/,
@@ -4438,7 +4588,7 @@ try {
         type: 'error', problem: { code: 'E_PROJECT_INVALID', message: "E_OOV_CHAR: unsupported character 'T' in line 0", status: 422 },
       })
       await assert.rejects(
-        () => byName.svs_melody.execute({ title: '歼十五T', target: 'fragment', lines: ['歼十五改'] }, { signal: new AbortController().signal, agent: { id: 'melody-oov-test' } }),
+        () => byName.svs_melody.execute({ title: '歼十五T', target: 'fragment', lines: ['歼十五改'], syllables: ['jian shi wu gai'] }, { signal: new AbortController().signal, agent: { id: 'melody-oov-test' } }),
         (error) => {
           assert.match(error.message, /E_OOV_CHAR: unsupported character 'T' in line 0/)
           assert.match(error.message, /第 1 行含旋律服务不支持的字符 "T"/)
@@ -4507,7 +4657,7 @@ try {
         return Response.json({ type: 'result', melody: body?.seed === 8 ? secondMelody : generateMelody })
       }
       const created = await byName.svs_melody.execute({
-        title: '新歌', lines: ['站台的风有点凉'],
+        title: '新歌', lines: ['站台的风有点凉'], syllables: ['zhan tai'],
         intent: { key: 'Am', tempo: 76, section: 'verse' }, seed: 7,
       }, sClear)
       assert.equal(created.bpm, 76, 'intent.tempo must survive the empty canvas left by clear')
@@ -4520,7 +4670,7 @@ try {
       // it is generated independently and appended after the existing line.
       const prefixBefore = canvasMod.readCanvas(sessionId).notes.map((note) => ({ ...note }))
       const appended = await byName.svs_melody.execute({
-        title: '新歌', lines: ['晚风'],
+        title: '新歌', lines: ['晚风'], syllables: ['wan feng'],
         intent: { key: 'Am', tempo: 100, section: 'chorus' }, seed: 8,
       }, sClear)
       assert.equal(appended.bpm, 76, 'appending to a non-empty canvas keeps the established song tempo')
@@ -4580,6 +4730,7 @@ try {
       const beforeCount = library.readLibrary().songs.length
       const created = await byName.svs_melody.execute({
         title: 'Melody Canvas Song', lines: ['云开风初起', '山水一程歌'],
+        syllables: ['yun kai feng chu qi', 'shan shui yi cheng ge'],
         intent: { key: 'Am', tempo: 96, mood: 'positive', section: 'chorus', vocalRange: [57, 74], creativity: 0.4 }, seed: 7,
       }, s1)
       assert.equal(created.writtenRange, 'p1..p2')
@@ -4599,7 +4750,7 @@ try {
 
       // Appending a second section generates independently and puts new lines after line 2.
       const prefixBefore = canvasMod.readCanvas('canvas-session-1').notes.map((note) => ({ ...note }))
-      const appended = await byName.svs_melody.execute({ title: 'Melody Canvas Song', lines: ['云开风初起', '山水一程歌'], seed: 8 }, s1)
+      const appended = await byName.svs_melody.execute({ title: 'Melody Canvas Song', lines: ['云开风初起', '山水一程歌'], syllables: ['yun kai feng chu qi', 'shan shui yi cheng ge'], seed: 8 }, s1)
       assert.equal(appended.writtenRange, 'p3..p4')
       assert.equal(appended.lineCount, 4)
       assert.equal(appended.noteCount, 22)
@@ -4845,7 +4996,7 @@ try {
     globalThis.fetch = async () => { melodyCalls += 1; throw new Error('must not call network') }
     try {
       await assert.rejects(
-        () => byName.svs_melody.execute({ title: '另一首新歌', lines: ['晚风'] }, sMulti),
+        () => byName.svs_melody.execute({ title: '另一首新歌', lines: ['晚风'], syllables: ['wan feng'] }, sMulti),
         /已有《十二行草稿》的草稿（12 行.*另一首新歌.*不同/,
       )
       assert.equal(melodyCalls, 0, 'the guard must fire before the melody provider is called')
@@ -5474,9 +5625,10 @@ try {
       end(payload) { this.body = payload === undefined ? '' : String(payload) },
     }
   }
-  const call = async (body, url, method = 'POST') => {
+  const ownerPeer = { id: 'peer_owner', principal: { kind: 'owner' }, signal: new AbortController().signal }
+  const call = async (body, url, method = 'POST', peer = ownerPeer) => {
     const res = fakeResponse()
-    await routes[0].handler(fakeRequest(body, url, method), res)
+    await routes[0].handler(fakeRequest(body, url, method), res, peer)
     return { status: res.statusCode, json: res.body === '' ? null : JSON.parse(res.body) }
   }
 
@@ -5727,15 +5879,72 @@ try {
     assert.equal(patched.status, 400)
     assert.match(patched.json.error, /lines cover 6 of \d+ notes/)
   })
-  await check('rejects a request from a foreign host', async () => {
-    const res = fakeResponse()
-    await routes[0].handler({ method: 'GET', url: '/svs/api/songs', headers: { host: 'evil.example' } }, res)
-    assert.equal(res.statusCode, 403)
+  await check('rejects a request with no verifiable caller identity even on loopback', async () => {
+    for (const host of ['evil.example', '127.0.0.1:3080']) {
+      const res = fakeResponse()
+      await routes[0].handler({ method: 'GET', url: '/svs/api/songs', headers: { host } }, res)
+      assert.equal(res.statusCode, 403)
+    }
   })
   await check('accepts a remote request admitted by the DSH 0.3 web carrier', async () => {
     const res = fakeResponse()
-    await routes[0].handler({ method: 'GET', url: '/svs/api/songs', headers: { host: 'voice.example' } }, res, { id: 'peer' })
+    await routes[0].handler({ method: 'GET', url: '/svs/api/songs', headers: { host: 'voice.example' } }, res, ownerPeer)
     assert.equal(res.statusCode, 200)
+  })
+  await check('config, media clear and song delete require a live owner identity', async () => {
+    const beforeConfig = JSON.stringify(library.readConfig())
+    const rejectedPeers = [
+      null,
+      { id: 'guest', principal: { kind: 'guest' }, signal: new AbortController().signal },
+      { id: 'no-principal' },
+      { ...ownerPeer, id: 'aborted', signal: AbortSignal.abort() },
+    ]
+    for (const peer of rejectedPeers) {
+      const cfg = await call(JSON.stringify({ defaultVoice: 'unauthorized-voice' }), '/svs/api/config', 'POST', peer)
+      assert.equal(cfg.status, 403)
+      assert.equal(cfg.json.code, 'HOST_IDENTITY_UNVERIFIED')
+      const media = await call(undefined, '/svs/api/media', 'DELETE', peer)
+      assert.equal(media.status, 403)
+      const del = await call(undefined, `/svs/api/songs?id=${song.id}`, 'DELETE', peer)
+      assert.equal(del.status, 403)
+    }
+    assert.equal(JSON.stringify(library.readConfig()), beforeConfig, 'rejected config writes never touch config')
+    assert.ok(library.getSong(song.id) !== undefined, 'rejected deletes never remove songs')
+
+    const crossOrigin = fakeRequest(JSON.stringify({ defaultVoice: 'csrf' }), '/svs/api/config', 'POST')
+    crossOrigin.headers.origin = 'https://evil.example'
+    const csrfRes = fakeResponse()
+    await routes[0].handler(crossOrigin, csrfRes, ownerPeer)
+    assert.equal(csrfRes.statusCode, 403)
+    assert.equal(JSON.parse(csrfRes.body).code, 'CROSS_ORIGIN_BLOCKED')
+    assert.equal(JSON.stringify(library.readConfig()), beforeConfig)
+  })
+  await check('connection fallbacks fail closed on missing, throwing or non-owner admission', async () => {
+    try {
+      provided.set('connection', { admit: () => ({ peer: ownerPeer }) })
+      assert.equal((await call(JSON.stringify({ defaultVoice: 'admitted-fallback' }), '/svs/api/config', 'POST', null)).status, 200)
+
+      provided.set('connection', { admit: () => ({ rejection: 401 }) })
+      assert.equal((await call(JSON.stringify({ defaultVoice: 'x' }), '/svs/api/config', 'POST', null)).status, 401)
+
+      provided.set('connection', { admit: () => ({ peer: { principal: { kind: 'guest' } } }) })
+      assert.equal((await call(JSON.stringify({ defaultVoice: 'x' }), '/svs/api/config', 'POST', null)).status, 403)
+
+      provided.set('connection', { admit: () => { throw new Error('auth backend down') } })
+      assert.equal((await call(JSON.stringify({ defaultVoice: 'x' }), '/svs/api/config', 'POST', null)).status, 403)
+      assert.equal((await call(undefined, '/svs/api/media', 'DELETE', null)).status, 403)
+
+      provided.set('connection', { requestRejection: () => 403 })
+      assert.equal((await call(JSON.stringify({ defaultVoice: 'x' }), '/svs/api/config', 'POST', null)).status, 403)
+      provided.set('connection', { requestRejection: () => undefined })
+      assert.equal((await call(JSON.stringify({ defaultVoice: 'x' }), '/svs/api/config', 'POST', null)).status, 200)
+
+      // A Peer explicitly passed by WebServer is authoritative: bad Peer never falls back to admit().
+      provided.set('connection', { admit: () => ({ peer: ownerPeer }) })
+      assert.equal((await call(JSON.stringify({ defaultVoice: 'x' }), '/svs/api/config', 'POST', { id: 'bad', principal: { kind: 'guest' } })).status, 403)
+    } finally {
+      provided.delete('connection')
+    }
   })
   await check('config round-trips through the route', async () => {
     await call(JSON.stringify({ synthProvider: 'thirdparty', defaultVoice: 'v1', dcsynthToken: 'secret-test-token' }), '/svs/api/config')
@@ -5766,7 +5975,7 @@ try {
     const name = sung.url.split('/svs/media/')[1]
     assert.equal(name, `${sung.jobId}.wav`)
     const res = fakeResponse()
-    await routes[0].handler({ method: 'GET', url: `/svs/media/${name}`, headers: { host: '127.0.0.1:3080' } }, res)
+    await routes[0].handler({ method: 'GET', url: `/svs/media/${name}`, headers: { host: '127.0.0.1:3080' } }, res, ownerPeer)
     assert.equal(res.statusCode, 200)
     assert.equal(res.headers['content-type'], 'audio/wav')
   })
@@ -5808,7 +6017,7 @@ try {
   })
   await check('serves the framework-free panel as a static asset', async () => {
     const res = fakeResponse()
-    await routes[0].handler({ method: 'GET', url: '/svs/web/svs-panel.js', headers: { host: '127.0.0.1:3080' } }, res)
+    await routes[0].handler({ method: 'GET', url: '/svs/web/svs-panel.js', headers: { host: '127.0.0.1:3080' } }, res, ownerPeer)
     assert.equal(res.statusCode, 200)
     assert.match(res.headers['content-type'], /javascript/)
     assert.match(res.body, /customElements\.define\('svs-panel'/)
@@ -5817,7 +6026,7 @@ try {
   await check('serves the piano editor bundle and exposes workbench HTTP endpoints with 409 and WAV responses', async () => {
     assert.ok(existsSync(join(root, 'web', 'score-editor.js')), 'web/score-editor.js must be built (npm run build:web)')
     const bundleRes = fakeResponse()
-    await routes[0].handler({ method: 'GET', url: '/svs/web/score-editor.js', headers: { host: '127.0.0.1:3080' } }, bundleRes)
+    await routes[0].handler({ method: 'GET', url: '/svs/web/score-editor.js', headers: { host: '127.0.0.1:3080' } }, bundleRes, ownerPeer)
     assert.equal(bundleRes.statusCode, 200)
     assert.match(bundleRes.headers['content-type'], /javascript/)
 
@@ -5890,7 +6099,7 @@ try {
           },
           payload: { members: [['q1']], syllables: [{ lyric: 'la', pinyin: 'la', phonemes: ['la'], unknown: false }] },
           config: { bpm: 120, ticksPerBeat: 1000, language: 'zh' },
-        }), '/svs/api/editor/render', 'POST'), rawRes)
+        }), '/svs/api/editor/render', 'POST'), rawRes, ownerPeer)
         assert.equal(rawRes.statusCode, 200, String(rawRes.raw))
         assert.equal(rawRes.headers['content-type'], 'audio/wav')
         assert.equal(rawRes.headers['x-segment-offset-sec'], '0', 'non-state render carries explicit zero offset header')
@@ -7295,10 +7504,15 @@ try {
     assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', syllableCounts: [0] }), /syllableCounts 第 1 项/)
     assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', syllableCounts: [128] }), /syllableCounts 第 1 项/)
     assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', syllableCounts: [2.5] }), /syllableCounts 第 1 项/)
-    const proxy = melodyRefactor.prepareMelodyInput({ title: 'T', syllableCounts: [4, 5] })
+    assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'] }), /必须同时提供 syllables.*本次未调用旋律服务/)
+    assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', syllableCounts: [2] }), /必须同时提供 syllables/)
+    assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'], syllables: ['wan -'] }), /不能是 "-".*本次未调用旋律服务/)
+    assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'], syllables: ['晚 feng'] }), /是汉字.*本次未调用旋律服务/)
+    const proxy = melodyRefactor.prepareMelodyInput({ title: 'T', syllableCounts: [4, 5], syllables: ['a b c d', 'e f g h i'] })
     assert.deepEqual(proxy.lines, ['啦啦啦啦', '啦啦啦啦啦'])
+    assert.deepEqual(proxy.syllables, ['a b c d', 'e f g h i'])
     assert.equal(proxy.lyricProxy, true)
-    assert.equal(melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'], melody: 'ignored' }).request.melody, undefined, 'melody service ID is no longer accepted')
+    assert.equal(melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'], syllables: ['wan feng'], melody: 'ignored' }).request.melody, undefined, 'melody service ID is no longer accepted')
     assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'], syllables: ['a', 'b'] }), /等长/)
     assert.throws(() => melodyRefactor.prepareMelodyInput({ title: 'T', lines: ['晚风'], syllables: ['  '] }), /第 1 行必须是非空/)
     const failingScore = {
@@ -7366,6 +7580,7 @@ try {
         title: '片段测试',
         target: 'fragment',
         lines: ['云开风', '山水'],
+        syllables: ['yun kai feng', 'shan shui'],
         intent: { section: 'verse', mood: 'positive', key: 'C' },
         seed: 11,
       }, fragSession)
@@ -7384,7 +7599,7 @@ try {
       assert.deepEqual(storedFragmentRaw.tags, ['主歌', '主歌'])
       assert.equal(storedFragmentRaw.notes[0].start, 0)
       assert.equal(storedFragmentRaw.notes[1].syllable, '-')
-      assert.equal(storedFragmentRaw.notes[1].pinyin, '')
+      assert.deepEqual(storedFragmentRaw.notes.map((note) => note.pinyin), ['yun', '-', 'kai', 'feng', 'shan', 'shui'])
       assert.equal(storedFragmentRaw.notes[1].groupId, storedFragmentRaw.notes[0].groupId)
       assert.notEqual(storedFragmentRaw.notes[2].groupId, storedFragmentRaw.notes[0].groupId)
       assert.equal(canvasRefactor.readCanvas(fragSessionId), null, 'fragment target must not create or touch the canvas')
@@ -7398,25 +7613,12 @@ try {
         () => byName.svs_melody.execute({ title: '片段测试', target: 'fragment', lines: ['晚风'], range: 'p1' }, fragSession),
         /range 仅用于 target: "canvas"/,
       )
-      await assert.rejects(
-        () => byName.svs_sing.execute({ fragmentId: fragment.fragmentId, language: 'zh' }, fragSession),
-        (error) => {
-          assert.match(error.message, /缺少已确认的演唱音节/)
-          assert.match(error.message, /第 1 行（4 音 \/ 3 发声位）/)
-          assert.match(error.message, /第 2 行（2 音 \/ 2 发声位）/)
-          return true
-        },
-      )
       useCapture()
       synthRequests.length = 0
       const firstFragmentSing = await singAndCollect({
         fragmentId: fragment.fragmentId,
         range: 'p1..p2',
         language: 'zh',
-        syllableLines: [
-          { line: 1, syllables: 'yun kai feng' },
-          { line: 2, syllables: 'shan shui' },
-        ],
       }, fragSession)
       assert.equal(firstFragmentSing.status, 'ready')
       assert.equal(firstFragmentSing.notes, 6)
@@ -7511,7 +7713,7 @@ try {
       })
       const before = canvasRefactor.readCanvas(sessionId).notes.map((note) => [note.midi, note.start, note.dur, note.syllable])
       const replaced = await byName.svs_melody.execute({
-        title: '替换测试', lines: ['新曲'], intent: { section: 'bridge', mood: 'positive' }, seed: 22, range: 'p2',
+        title: '替换测试', lines: ['新曲'], syllables: ['xin qu'], intent: { section: 'bridge', mood: 'positive' }, seed: 22, range: 'p2',
       }, session)
       const call = melodyCalls.at(-1)
       assert.equal(call.url, 'https://melody.example.test/v1/melody/generate')
@@ -7610,13 +7812,123 @@ try {
     }
   })
 
+  await check('svs_melody converts syllables to phoneme specs on canvas while keeping pinyin zero-arg singing', async () => {
+    const fs = await import('node:fs')
+    const lexiconMod = await import('../core/lexicon.js')
+    const docMod = await import('../core/document.js')
+    const prevConfig = library.readConfig()
+    const originalFetch = globalThis.fetch
+    const sessionId = 'melody-phoneme-attach'
+    const ctx = { signal: new AbortController().signal, agent: { id: sessionId } }
+    const cachePath = lexiconMod.lexiconCachePath('https://melody.example.test', 'test-singer', 'zh')
+    const hadCache = fs.existsSync(cachePath)
+    const melodyBodies = []
+    let totalFetches = 0
+    const melodyFixture = {
+      score: {
+        ppq: 480, meter: '4/4', tempo: 90, key: 'C', sentences: ['云开', '山水'],
+        notes: [
+          { pitch: 60, startTick: 0, durationTicks: 480, sentenceIndex: 0, syllableIndex: 0 },
+          { pitch: 62, startTick: 480, durationTicks: 240, sentenceIndex: 0, syllableIndex: 0 },
+          { pitch: 64, startTick: 720, durationTicks: 240, sentenceIndex: 0, syllableIndex: 1 },
+          { pitch: 65, startTick: 960, durationTicks: 480, sentenceIndex: 1, syllableIndex: 0 },
+          { pitch: 67, startTick: 1440, durationTicks: 480, sentenceIndex: 1, syllableIndex: 1 },
+        ],
+      },
+      seed: 55, meta: { key: 'C', tempo: 90, mood: 'neutral', sections: [{ lineFrom: 0, lineTo: 1, type: 'Verse' }] }, warnings: [],
+    }
+    library.writeConfig({
+      providers: [{ ...prevConfig.providers[0], baseUrl: 'https://melody.example.test/', token: 'melody-token', singer: 'test-singer' }],
+    })
+    globalThis.fetch = async (url, init) => {
+      totalFetches += 1
+      const endpoint = String(url)
+      if (endpoint.includes('/lexicon/')) {
+        return Response.json({
+          table: {
+            yun: ['zh/y', 'zh/un'],
+            kai: ['zh/k', 'zh/ai'],
+            la: ['zh/l', 'zh/a'],
+            lv: ['zh/l', 'zh/v'],
+          },
+        })
+      }
+      melodyBodies.push(JSON.parse(init.body))
+      return Response.json({ type: 'result', melody: melodyFixture })
+    }
+    let savedId = ''
+    try {
+      // Unit checks for local syllable → phoneme table lookup.
+      assert.deepEqual(lexiconMod.syllablePhonemeTokens({ lv: ['zh/l', 'zh/v'] }, 'lü', 'zh'), ['zh/l', 'zh/v'])
+      assert.deepEqual(lexiconMod.syllablePhonemeTokens({ lv: ['zh/l', 'zh/v'] }, 'lv', 'zh'), ['zh/l', 'zh/v'])
+      assert.deepEqual(lexiconMod.syllablePhonemeTokens({}, 'sp', 'zh'), ['SP'])
+      assert.deepEqual(lexiconMod.syllablePhonemeTokens({}, 'AP', 'zh'), ['AP'])
+      assert.equal(lexiconMod.syllablePhonemeTokens({}, 'notaword', 'zh'), null)
+
+      // Missing syllables fails locally before any network call.
+      await assert.rejects(
+        () => byName.svs_melody.execute({ title: '无音节', lines: ['云开'] }, ctx),
+        /必须同时提供 syllables/,
+      )
+      assert.equal(totalFetches, 0, 'missing syllables must be rejected before melody or lexicon requests')
+
+      const created = await byName.svs_melody.execute({
+        title: '音素测试', lines: ['云开', '山水'],
+        syllables: ['yun kai', 'la missingword'], seed: 55,
+      }, ctx)
+      assert.equal(created.writtenRange, 'p1..p2')
+      assert.equal(melodyBodies.length, 1)
+      assert.deepEqual(melodyBodies[0].lyrics.lines, ['云开', '山水'], 'lyric lines go to melody API')
+      assert.equal(melodyBodies[0].syllables, undefined, 'syllables are never sent to melody API')
+      assert.match(created.warning, /1 个发声位的音节未在 zh 声库词典中命中/)
+      assert.match(created.hint, /已写入 3 组显式音素序列/)
+      assert.match(created.hint, /无需 syllableLines/)
+
+      const state = canvasRefactor.readCanvas(sessionId)
+      assert.deepEqual(state.notes.map((note) => note.syllable), ['云', '-', '开', '山', '水'])
+      assert.deepEqual(state.notes.map((note) => note.pinyin), ['yun', '-', 'kai', 'la', 'missingword'])
+      const studioNotes = docMod.docNotes(state.score)
+      assert.deepEqual(studioNotes[0].syllable.phonemes, ['zh/y', 'zh/un'])
+      assert.equal(studioNotes[0].syllable.language, 'zh')
+      assert.equal(studioNotes[1].syllable, undefined, 'melisma tail carries no syllable spec')
+      assert.equal(studioNotes[1].lyric, '-', 'melisma tail lyric stays "-" for canvas view')
+      assert.equal(studioNotes[1].pinyin, '-', 'melisma tail pinyin stays "-" for sing cache')
+      assert.deepEqual(studioNotes[2].syllable.phonemes, ['zh/k', 'zh/ai'])
+      assert.deepEqual(studioNotes[3].syllable.phonemes, ['zh/l', 'zh/a'])
+      assert.equal(studioNotes[4].syllable, undefined, 'dictionary miss leaves no explicit phoneme spec')
+      assert.equal(studioNotes[4].pinyin, 'missingword', 'dictionary miss still caches pinyin for singing')
+
+      // Zero-arg canvas singing uses the cached pinyin syllables, not phoneme tokens.
+      useCapture()
+      synthRequests.length = 0
+      const sung = await singAndCollect({ canvas: true }, ctx)
+      assert.equal(sung.status, 'ready')
+      assert.deepEqual(singNotesOf(lastCapture()).map((note) => note.syllable), ['yun', '-', 'kai', 'la', 'missingword'])
+      assert.equal(lastCapture().phonemeState, undefined, 'svs_sing does not send a phoneme state timeline')
+
+      // Explicit canvas save into the library preserves the StudioNote phoneme specs.
+      const saved = await byName.svs_canvas.execute({ action: 'save' }, ctx)
+      savedId = saved.savedSongId
+      const savedSong = library.getSong(savedId)
+      const savedStudioNotes = docMod.docNotes(savedSong.score)
+      assert.deepEqual(savedStudioNotes[0].syllable.phonemes, ['zh/y', 'zh/un'])
+      assert.deepEqual(savedStudioNotes[2].syllable.phonemes, ['zh/k', 'zh/ai'])
+    } finally {
+      globalThis.fetch = originalFetch
+      library.writeConfig({ providers: prevConfig.providers, synthProvider: prevConfig.synthProvider })
+      if (savedId) library.removeSong(savedId)
+      if (!hadCache) fs.rmSync(cachePath, { force: true })
+    }
+  })
+
   await check('tool schemas convert through dsh-schema and keep output property types consistent', async () => {
     const { createTools } = await import('../core/tools.js')
     const rawTools = createTools({ service: published, jobs: {} })
     const rawByName = Object.fromEntries(rawTools.map((tool) => [tool.name, tool]))
     assert.deepEqual(Object.keys(rawByName).sort(), ['svs', 'svs_canvas', 'svs_canvas_edit', 'svs_canvas_read', 'svs_melody', 'svs_sing'])
     const melodyRaw = rawByName.svs_melody
-    assert.deepEqual(melodyRaw.parameters.required, ['title'])
+    assert.deepEqual(melodyRaw.parameters.required, ['title', 'syllables'])
+    assert.equal(dshSchemaRefactor.toDshParameters(melodyRaw.parameters).syllables.required, true)
     assert.equal(melodyRaw.parameters.additionalProperties, false)
     assert.equal(melodyRaw.parameters.properties.target.enum.join(','), 'canvas,fragment')
     assert.equal(melodyRaw.output.properties.pitchRange.type, 'string')

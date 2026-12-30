@@ -143,6 +143,13 @@ export function createEditorBackend(transport, options = {}) {
         // lyric unresolved instead of materializing a syllable-only spec.
         return { pinyin: String(pinyin ?? '').trim(), tokens: [], unknown: true }
       }
+      if (lang === 'zh' && String(pinyin ?? '').trim() === '' && HANZI.test(String(lyric ?? '')) && typeof toPinyin === 'function') {
+        // Degraded syllable path without a loaded lexicon: still convert Hanzi
+        // to pinyin (notes wire resolves pinyin server-side) instead of
+        // reporting every unprefixed Hanzi lyric as an unknown syllable.
+        const derived = String(toPinyin(lyric) ?? '').trim()
+        if (derived !== '' && !/\s/.test(derived)) return resolveDcliltSyllable(lyric, derived, lang)
+      }
       return resolveDcliltSyllable(lyric, pinyin, lang)
     },
     parsePhonemes(text, language) {

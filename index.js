@@ -45,8 +45,8 @@ export const inject = ['tools']
 
 const MAX_BODY = 8 * 1024 * 1024
 
-/** Hostnames that make a request local (loopback). The port is already stripped. */
-const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\]|::1)$/
+/** State-changing HTTP methods admitted only for a verified owner identity. */
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
 /** Core error codes are transport-neutral; this is the one HTTP mapping. */
 const STATUS_BY_CODE = {
@@ -161,32 +161,83 @@ function baseUrlOfWebServer(webServer) {
   return typeof webServer?.port === 'number' ? `${protocol}//${urlHost}:${webServer.port}` : ''
 }
 
-/**
- * Read the Host header without its port from Node or Fetch headers.
- * @param {any} headers
- * @returns {string}
- */
-function hostOf(headers) {
-  const raw = typeof headers?.get === 'function' ? headers.get('host') : headers?.host
+function headerValue(headers, name) {
+  const raw = typeof headers?.get === 'function' ? headers.get(name) : headers?.[name]
   const value = Array.isArray(raw) ? raw[0] : raw
-  const host = String(value ?? '').trim().toLowerCase()
-  if (host.startsWith('[')) return host.replace(/^(\[[^\]]*\]).*$/, '$1')
-  if (/^[^:]+:\d+$/.test(host)) return host.replace(/:\d+$/, '')
-  return host
+  return String(value ?? '').trim()
+}
+
+/** Read the Host header from Node or Fetch headers, lowercased. */
+function hostHeader(req) {
+  return headerValue(req?.headers, 'host').toLowerCase()
+}
+
+/** A live owner Peer fixed by in-process Host code (never trusted from wire fields). */
+function isOwnerPeer(peer) {
+  if (peer === null || typeof peer !== 'object') return false
+  if (peer.principal === null || typeof peer.principal !== 'object' || peer.principal.kind !== 'owner') return false
+  return peer.signal?.aborted !== true
 }
 
 /**
- * Host-only gate for carriers without an admission layer (DSH 0.2 and tests).
- * DSH 0.3 admits first and forwards an authenticated Peer to the handler; a
- * request that reached the handler with a Peer is already trusted.
- * @param {any} headers
- * @param {any} peer
- * @returns {number | undefined}
+ * CSRF guard for state-changing requests: reject cross-site Origin/Referer or
+ * `Sec-Fetch-Site: cross-site` even if a cookie ever became ambient on a write.
  */
-function hostRejection(headers, peer) {
-  if (peer !== undefined) return undefined
-  const host = hostOf(headers)
-  return host === '' || LOOPBACK_HOST.test(host) ? undefined : 403
+function isSameOriginWrite(req) {
+  const site = headerValue(req?.headers, 'sec-fetch-site').toLowerCase()
+  if (site !== '' && site !== 'same-origin' && site !== 'none') return false
+  const host = hostHeader(req)
+  const origin = headerValue(req?.headers, 'origin')
+  const referer = headerValue(req?.headers, 'referer')
+  const candidate = origin !== '' ? origin : referer
+  if (candidate === '') return true
+  try {
+    const parsed = new URL(candidate)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && host !== '' && parsed.host.toLowerCase() === host
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Confirm the caller identity before any panel operation runs.
+ * DSH 0.3 WebServer admits `auth: 'required'` routes and passes the selected
+ * owner Peer; only when a carrier hands over no Peer do we fall back to the
+ * host connection service (0.2 `requestRejection`, else 0.3 `admit`). Every
+ * missing, throwing or malformed host decision fails closed — never a
+ * Host-header or loopback-only fallback.
+ *
+ * @param {any} ctx
+ * @param {any} req
+ * @param {any} peer
+ * @returns {{ status: 'admitted' } | { status: 'rejected', code: number }}
+ */
+function callerAdmission(ctx, req, peer) {
+  if (peer !== undefined && peer !== null) {
+    return isOwnerPeer(peer) ? { status: 'admitted' } : { status: 'rejected', code: 403 }
+  }
+  try {
+    const connection = ctx.get('connection')
+    if (connection !== null && typeof connection === 'object') {
+      if (typeof connection.requestRejection === 'function') {
+        const rejected = connection.requestRejection({ headers: req.headers })
+        if (rejected === undefined) return { status: 'admitted' }
+        return { status: 'rejected', code: typeof rejected === 'number' ? rejected : 403 }
+      }
+      if (typeof connection.admit === 'function') {
+        const admission = connection.admit({ headers: req.headers })
+        if (admission?.peer !== undefined) {
+          return isOwnerPeer(admission.peer) ? { status: 'admitted' } : { status: 'rejected', code: 403 }
+        }
+        if (typeof admission?.rejection === 'number') {
+          return { status: 'rejected', code: admission.rejection }
+        }
+      }
+    }
+  } catch {
+    // A throwing fence must never become an open door.
+  }
+  return { status: 'rejected', code: 403 }
 }
 
 /* ------------------------------------------------------------------- routes */
@@ -197,30 +248,26 @@ function hostRejection(headers, peer) {
  * @param {any} webServer
  */
 function registerRoutes(ctx, service, webServer) {
-  /** @param {any} req @param {any} peer @returns {number | undefined} */
-  const rejection = (req, peer) => {
-    // DSH 0.2 exposed the host/credential gate as `connection.requestRejection`;
-    // DSH 0.3 replaced it with the WebServer `auth` rule resolved before this
-    // handler runs (and forwards the admitted Peer as the third argument).
-    const connection = ctx.get('connection')
-    if (typeof connection?.requestRejection === 'function') {
-      return connection.requestRejection({ headers: req.headers })
-    }
-    return hostRejection(req.headers, peer)
-  }
-
   ctx.effect(() => webServer.register({
     kind: 'prefix',
     path: '/svs',
-    // DSH 0.3 WebServer defaults a route to `required` and admits through
-    // `webserver/authorize` before dispatch; 0.2 carriers ignore this field.
-    // Loopback keeps the historical anonymous panel; a remote host must present
-    // an authenticated Peer (for example through DSH 0.3 remote access). The
-    // connection's origin fence still applies to anonymous requests.
-    auth: (request) => LOOPBACK_HOST.test(hostOf(request?.headers)) ? 'anonymous' : 'required',
+    // DSH 0.3 WebServer admits `required` through `webserver/authorize` before
+    // dispatch and passes the verified Peer as the third handler argument;
+    // anonymous and non-owner callers never reach config or data mutations.
+    auth: 'required',
     handler: async (req, res, peer) => {
-      const status = rejection(req, peer)
-      if (status !== undefined) { res.writeHead(status); res.end(); return }
+      const admission = callerAdmission(ctx, req, peer)
+      if (admission.status !== 'admitted') {
+        sendJson(res, admission.code, {
+          error: admission.code === 401 ? '需要有效的宿主会话凭据' : '调用者身份未核验，拒绝访问此接口',
+          code: 'HOST_IDENTITY_UNVERIFIED',
+        })
+        return
+      }
+      if (WRITE_METHODS.has(String(req.method ?? '').toUpperCase()) && !isSameOriginWrite(req)) {
+        sendJson(res, 403, { error: '拒绝跨站写入请求', code: 'CROSS_ORIGIN_BLOCKED' })
+        return
+      }
       try {
         await route(service, req, res)
       } catch (error) {

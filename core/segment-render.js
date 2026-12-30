@@ -27,6 +27,7 @@ import { join } from 'node:path'
 import { BREATH, REST, assertSequential } from './compile.js'
 import { ERROR_CODES, isRetryableError, svsError } from './errors.js'
 import { HANZI, isZhLanguage, normalizeLanguage } from './languages.js'
+import { hasStatePhonemeTokens, isStatePhonemeToken } from './phonemes.js'
 import { svsHome, readConfig } from './library.js'
 import { activeConnection } from './providers.js'
 import { createPhraseCache, phraseSignature } from './phrase-cache.js'
@@ -37,15 +38,6 @@ import { buildPhrasePhonemeLayout, cropEdgeSamples, trimEdgePhonemes } from '@yu
 const MAX_SEGMENT_SECONDS = 60
 const MAX_SEGMENT_NOTES = 500
 const DEFAULT_SAMPLE_RATE = 44_100
-
-/**
- * Real phoneme tokens carry a `lang/name` prefix (e.g. `zh/h`, `en/ae`);
- * bare `SP`/`AP` are the only prefix-less tokens a RenderState may carry.
- */
-function isStatePhonemeToken(token) {
-  if (token === 'SP' || token === 'AP') return true
-  return /^[A-Za-z][A-Za-z0-9_-]*\/[^/\s]+$/.test(token)
-}
 
 /** @type {Map<string, ReturnType<typeof createPhraseCache>>} */
 const cachesByDir = new Map()
@@ -237,12 +229,14 @@ function buildSegmentRenderPlan(segment, payload, config = {}) {
     }
 
     // Explicit phoneme tokens (omni-score buildUnits: note.syllable.phonemes
-    // or the backend resolver's tokens) feed the DCsynth state entry.
+    // or the backend resolver's tokens) feed the DCsynth state entry. Bare
+    // phoneme sequences (`['ch', 'uang']`) are real phonemes too; legacy single
+    // syllable tokens (`['hang']` for pinyin `'hang'`) are not and stay on notes.
     const rawTokens = Array.isArray(unit.phonemes)
       ? unit.phonemes.map((token) => normalizeStateToken(token))
       : []
-    if (rawTokens.length > 0 && rawTokens.every((token) => token !== '' && isStatePhonemeToken(token))) {
-      if (rawTokens.some((token) => token.includes('/'))) sawPhonemeToken = true
+    if (rawTokens.length > 0 && rawTokens.every((token) => isStatePhonemeToken(token))) {
+      if (hasStatePhonemeTokens(rawTokens, unit.pinyin)) sawPhonemeToken = true
     } else {
       stateEligible = false
     }

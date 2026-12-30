@@ -28,7 +28,8 @@ import { buildInlineScore } from './compose.js'
 import { renderTimeline } from './timeline.js'
 import { activeConnection } from './providers.js'
 import { DEFAULT_LANGUAGE, HANZI, isZhLanguage, normalizeLanguage, parseLanguageCode } from './languages.js'
-import { MELODY_MOODS, MELODY_SECTIONS, buildMelodyPart, describePitchRange, prepareMelodyInput, vocalRangeNotice } from './melody.js'
+import { MELODY_MOODS, MELODY_SECTIONS, buildMelodyPart, describePitchRange, prepareMelodyInput, vocalRangeNotice, withMelodyPhonemes } from './melody.js'
+import { editorLexicon, syllablePhonemeTokens } from './lexicon.js'
 import { lineFingerprint, lookupLineSyllables, writeSyllableLines } from './syllables.js'
 import { readFragment, updateFragmentSyllables, writeFragment } from './fragments.js'
 import {
@@ -650,12 +651,12 @@ function melodyTool({ service }) {
 【输入】
 - lines：中文歌词数组，一行一句（1–64 行）；中文按字对齐发声位。只收汉字，标点/空白由服务端清洗；字母、数字等会被拒（E_OOV_CHAR）——改写同音汉字，或改用 syllableCounts + syllables。
 - syllableCounts：无歌词/只想定节奏时，每行音节槽数数组（1–64 项，每项 1–127），系统用占位字「啦」重复生成对应长度的行驱动 API（返回 lyricProxy: true）。
-- lines 与 syllableCounts 二选一（不可同时传，也不可都省略）。
-- syllables：string[]，与 lines/syllableCounts 等长，每行用空格给出该行各发声位的实际演唱音节（数量=该行发声位数：lines 即汉字数，syllableCounts 即槽数），如 ["jian shi wu gai chao zhe tian bian fei"]、["beau ti ful"]；zh 写无声调拼音（不要汉字，多音字按语义定音）。写中文歌词时建议顺手一并给出，落画后直接零参试唱；不给则首唱前还要按提示补一次 syllableLines 拼音。英文/非中文唱词用 syllableCounts + syllables，或中文代理行 + syllables 覆盖成英文音节。
+- lines 与 syllableCounts 二选一（不可同时传，也不可都省略），且两种模式都必须同时传 syllables。
+- syllables（必填）：string[]，与 lines/syllableCounts 等长，每行用空格给出该行各发声位的实际演唱音节（数量=该行发声位数：lines 即汉字数，syllableCounts 即槽数），如 ["jian shi wu gai chao zhe tian bian fei"]、["beau ti ful"]；zh 写无声调拼音（不要汉字、不要 "-"，多音字按语义定音）。歌词 lines 送旋律 API；syllables 不发给旋律 API，而是在本地按发声位对齐成逐音符发音（拖音位补 "-"）并查声库词典转为显式音素序列写入画布音符（供钢琴窗使用），落画后 svs_sing 可直接零音节参数试唱。英文/非中文唱词用 syllableCounts + syllables，或中文代理行 + syllables 覆盖成英文音节。
 - language：可选演唱语言短码（如 zh、en，默认 zh）；落盘到画布/片段后试唱即按该语言发送；用英文 syllables 时传 "en"（lines 仍用汉字或 syllableCounts）。
 【target 两种落点】
-- canvas（默认）：直接作用于当前会话画布（省略 range=追加新段；传 range 如 "p1..p4"=替换已存在的这些行，range 不能越界用来追加），只返回摘要回执（writtenRange、本次与全画布行/音数、本次音域 pitchRange、key/bpm/seed、warning、hint），不返回源文本原文；需要核对小节分界/重音或改音改词时再调 svs_canvas_read({ range: writtenRange }) 查看源文本。每次调用均独立生成（不参考画布已有旋律），追加或替换只改动对应行，画布其它行不动。注意：intent.vocalRange/tempo 只是给服务的倾向/速度标记，实际音域以回执 pitchRange/warning 为准（整段偏离请求音区时 warning 会提示）；不传 syllables 时首次试唱需按提示补 syllableLines 拼音。
-- fragment：不落画布，存为当前会话片段并返回 fragmentId + 摘要（pitchRange 实际音域、行/音数、时长、key/bpm/seed），不返回逐音 notes 与 source 原文。用法：svs_sing({ fragmentId }) 试唱（中文未传 syllables 时首唱需按报错补一次 syllableLines 拼音）；或 svs_canvas({ action: "apply", fragmentId, range? }) 写入画布（需要原文时再用 svs_canvas_read 查看、svs_canvas_edit 修改）。
+- canvas（默认）：直接作用于当前会话画布（省略 range=追加新段；传 range 如 "p1..p4"=替换已存在的这些行，range 不能越界用来追加），只返回摘要回执（writtenRange、本次与全画布行/音数、本次音域 pitchRange、key/bpm/seed、warning、hint），不返回源文本原文；需要核对小节分界/重音或改音改词时再调 svs_canvas_read({ range: writtenRange }) 查看源文本。每次调用均独立生成（不参考画布已有旋律），追加或替换只改动对应行，画布其它行不动。注意：intent.vocalRange/tempo 只是给服务的倾向/速度标记，实际音域以回执 pitchRange/warning 为准（整段偏离请求音区时 warning 会提示）；落画后音节与音素已写入，可直接 svs_sing 试唱。
+- fragment：不落画布，存为当前会话片段并返回 fragmentId + 摘要（pitchRange 实际音域、行/音数、时长、key/bpm/seed），不返回逐音 notes 与 source 原文。用法：svs_sing({ fragmentId }) 试唱（生成时已给 syllables，音节已就绪）；或 svs_canvas({ action: "apply", fragmentId, range? }) 写入画布（需要原文时再用 svs_canvas_read 查看、svs_canvas_edit 修改）。
 【intent 只能含以下 6 个可选字段，多传 422】
 - section：${MELODY_SECTIONS.join(' / ')} 旋律倾向：缺省 verse。需配合音域/情绪才能拉开对比。
 - mood：${MELODY_MOODS.join(' / ')}（缺省 neutral）。
@@ -664,21 +665,21 @@ function melodyTool({ service }) {
 - vocalRange：[最低音 MIDI, 最高音 MIDI]（35 ≤ 最低 < 最高 ≤ 94），如 [60, 74]。
 - creativity：创意度 0–1；省略用模型默认。`,
     parameters: {
-      type: 'object', additionalProperties: false, required: ['title'],
+      type: 'object', additionalProperties: false, required: ['title', 'syllables'],
       properties: {
         title: { type: 'string', description: '标题。' },
         target: { type: 'string', enum: ['canvas', 'fragment'], description: '落点：canvas（默认）直接写入当前会话画布并返回摘要；fragment 存为会话片段并返回 fragmentId 与摘要供试唱或落画。' },
         lines: {
           type: 'array', items: { type: 'string' },
-          description: '中文歌词，一行一句；1–64 行，每行去标点后 1–127 字。只收汉字（标点/空白服务端清洗），字母/数字会被拒（E_OOV_CHAR）。与 syllableCounts 二选一。',
+          description: '中文歌词，一行一句；1–64 行，每行去标点后 1–127 字。只收汉字（标点/空白服务端清洗），字母/数字会被拒（E_OOV_CHAR）。与 syllableCounts 二选一，须与 syllables 同时给出。',
         },
         syllableCounts: {
           type: 'array', items: { type: 'integer' },
-          description: '每行音节槽数（1–64 项，每项 1–127 整数）；无法写中文歌词时用占位字「啦」驱动 API。与 lines 二选一。',
+          description: '每行音节槽数（1–64 项，每项 1–127 整数）；无法写中文歌词时用占位字「啦」驱动 API。与 lines 二选一，须与 syllables 同时给出。',
         },
         syllables: {
           type: 'array', items: { type: 'string' },
-          description: '建议与 lines 同给：与 lines/syllableCounts 等长，每行空格分隔的演唱音节 token，数量须等于该行发声位数（lines 为汉字数，syllableCounts 为槽数）；如 ["jian shi wu gai"]、["beau ti ful"]；zh 写无声调拼音、多音字按语义定音，不要汉字。',
+          description: '必填，与 lines（或 syllableCounts）同时给出：与 lines/syllableCounts 等长，每行空格分隔的演唱音节 token，数量须等于该行发声位数（lines 为汉字数，syllableCounts 为槽数）；如 ["jian shi wu gai"]、["beau ti ful"]；zh 写无声调拼音、多音字按语义定音，不要汉字、不要 "-"。后台据此写入逐音符拼音与音素序列。',
         },
         language: {
           type: 'string',
@@ -770,7 +771,17 @@ function melodyTool({ service }) {
       const signal = context.signal ?? new AbortController().signal
       const result = await provider.generateMelody(request, signal)
       const part = buildMelodyPart({ title, request, result, syllables, lyricProxy })
+      // Local syllable→phoneme conversion via the voicebank lexicon; never blocks
+      // canvas placement when the lexicon is unavailable (pinyin still written).
+      const lexicon = await editorLexicon({ language: melodyLanguage }).catch(() => null)
+      const groupPhonemes = part.groupSyllables.map((syllable) => (syllable === null ? null : syllablePhonemeTokens(lexicon?.table, syllable, melodyLanguage)))
       const warningParts = [...part.warnings]
+      if (lexicon === null) {
+        warningParts.push('声库词典未加载，本次未写入显式音素序列（已写入逐音符拼音，可直接试唱）。')
+      } else {
+        const missedCount = groupPhonemes.filter((tokens) => tokens === null || tokens.length === 0).length
+        if (missedCount > 0) warningParts.push(`${missedCount} 个发声位的音节未在 ${melodyLanguage} 声库词典中命中，对应音符组保留拼音回退、未写显式音素序列。`)
+      }
       const rangeNotice = vocalRangeNotice(request.intent?.vocalRange, part.notes)
       if (rangeNotice !== undefined) warningParts.push(rangeNotice)
       const warning = warningParts.length === 0 ? undefined : warningParts.join(' ')
@@ -787,6 +798,14 @@ function melodyTool({ service }) {
           tags: part.tags,
           range: rangeArg,
         })
+        const placedLines = canvasLines(state)
+        const phonemeWrite = withMelodyPhonemes(state.score, {
+          startIndex: placedLines[writtenFrom - 1].first,
+          endIndex: placedLines[writtenTo - 1].last,
+          groupPhonemes,
+          language: melodyLanguage,
+        })
+        state.score = phonemeWrite.doc
         writeCanvas(state)
         const writtenRange = writtenFrom === writtenTo ? `p${writtenFrom}` : `p${writtenFrom}..p${writtenTo}`
         const frag = writeFragment({
@@ -812,15 +831,10 @@ function melodyTool({ service }) {
         const writtenNoteCount = writtenLines.slice(writtenFrom - 1, writtenTo).reduce((sum, line) => sum + (line.last - line.first + 1), 0)
         const firstWrittenNote = writtenLines[writtenFrom - 1].first
         const writtenPitchRange = describePitchRange(state.notes.slice(firstWrittenNote, firstWrittenNote + writtenNoteCount))
-        const missingPinyin = writtenLines.slice(writtenFrom - 1, writtenTo).some((line) => {
-          const slice = state.notes.slice(line.first, line.last + 1)
-          return pinyinCacheTokens(slice) === null && lexicalTokens(slice, melodyLanguage) === null
-        })
-        const singTip = missingPinyin
-          ? `首次试唱 svs_sing({ canvas: true, range: "${writtenRange}", syllableLines: [...] })：中文行尚未缓存全部拼音，先按工具提示为这些行补一次拼音 syllableLines（或下次 svs_melody 直接传 syllables 免补）。`
-          : `试唱 svs_sing({ canvas: true, range: "${writtenRange}" })（音节已就绪，无需 syllableLines）。`
+        const singTip = `试唱 svs_sing({ canvas: true, range: "${writtenRange}" })（音节已就绪，无需 syllableLines）。`
+        const phonemeTip = phonemeWrite.attached > 0 ? `已写入 ${phonemeWrite.attached} 组显式音素序列（钢琴窗打开即用）。` : ''
         const proxyTip = part.lyricProxy
-          ? (missingPinyin ? ' 画布歌词为占位字「啦」，请先改词或补 syllables 后再正式演唱。' : ' 画布歌词仍是占位字「啦」（演唱用你给的 syllables；展示或入库前如需可读歌词请再改词）。')
+          ? ' 画布歌词仍是占位字「啦」（演唱用你给的 syllables；展示或入库前如需可读歌词请再改词）。'
           : ''
         return {
           target: 'canvas',
@@ -841,7 +855,7 @@ function melodyTool({ service }) {
           pitchRange: writtenPitchRange,
           lyricProxy: part.lyricProxy,
           ...(warning === undefined ? {} : { warning }),
-          hint: `已写入画布`,
+          hint: `已写入画布。${singTip}${phonemeTip}${proxyTip}`,
         }
       }
 

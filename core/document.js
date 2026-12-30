@@ -331,12 +331,30 @@ export function normalizeScoreDoc(doc, options = {}) {
   return { ...doc, version: 2, name, tempo: bpm, ticksPerBeat: ppq, tracks }
 }
 
-/** Replace the primary vocal track's notes with StudioNote-shaped notes. */
+/**
+ * Replace the primary vocal track's notes with StudioNote-shaped notes.
+ *
+ * Host/lyric-layer batch replacements invalidate a stored structured
+ * `syllable` spec (phoneme tokens and duration layers) whenever its note's
+ * pronunciation-bearing fields (`lyric`, `pinyin` or `language`) changed (or the
+ * note id is new). Piano-roll full-document saves go through
+ * `normalizeSingleTrackDoc` instead, which preserves edited syllable specs.
+ */
 export function withStudioNotes(doc, notes, options = {}) {
   const base = normalizeScoreDoc(doc, options)
   const ppq = base.ticksPerBeat
-  const normalized = normalizeStudioNotes(notes, { ppq })
   const track = primaryVocalTrack(base)
+  const oldById = new Map(track.notes.map((note) => [note.id, note]))
+  const normalized = normalizeStudioNotes(notes, { ppq }).map((note) => {
+    const old = oldById.get(note.id)
+    const unchanged = old !== undefined
+      && note.lyric === old.lyric
+      && (note.pinyin ?? '') === (old.pinyin ?? '')
+      && normalizeLanguage(note.language) === normalizeLanguage(old.language)
+    if (unchanged || !('syllable' in note)) return note
+    const { syllable: _staleSyllable, ...rest } = note
+    return rest
+  })
   return {
     ...base,
     tracks: base.tracks.map((item) => (item === track ? { ...item, notes: normalized } : item)),

@@ -95,9 +95,7 @@ assert.deepEqual(Object.keys(byName).sort(), ['svs', 'svs_canvas', 'svs_canvas_e
 for (const tool of tools) {
   assert.match(tool.name, /^svs(?:_[a-z][a-z0-9]*)*$/, `${tool.name} must live in the svs_* family`)
 }
-assert.equal(typeof routes[0].auth, 'function', 'DSH 0.3 route auth rule must be declared')
-assert.equal(routes[0].auth({ headers: { host: '127.0.0.1:3080' } }), 'anonymous')
-assert.equal(routes[0].auth({ headers: { host: 'voice.example' } }), 'required')
+assert.equal(routes[0].auth, 'required', 'DSH 0.3 route must require host admission')
 
 /** @param {any} tool @param {unknown} value */
 function contract(tool, value) {
@@ -184,7 +182,7 @@ globalThis.fetch = async () => Response.json({
 library.writeConfig({ providers: previousProviders.map((p) => p.id === 'dcsynth' ? { ...p, baseUrl: 'https://dcsynth.example.test', token: 'contract-token' } : p) })
 let melodyResult
 try {
-  melodyResult = await byName.svs_melody.execute({ title: 'Contract Melody', lines: ['晚风'], intent: { section: 'verse', vocalRange: [60, 72] }, seed: 3 }, { signal })
+  melodyResult = await byName.svs_melody.execute({ title: 'Contract Melody', lines: ['晚风'], syllables: ['wan feng'], intent: { section: 'verse', vocalRange: [60, 72] }, seed: 3 }, { signal })
 } finally {
   globalThis.fetch = originalFetch
   library.writeConfig({ providers: previousProviders })
@@ -253,7 +251,7 @@ globalThis.fetch = async () => Response.json({
 })
 library.writeConfig({ providers: previousProviders.map((p) => p.id === 'dcsynth' ? { ...p, baseUrl: 'https://dcsynth.example.test', token: 'contract-token' } : p) })
 try {
-  contract(byName.svs_melody, await byName.svs_melody.execute({ title: 'C Melody', lines: ['晚风'] }, cs))
+  contract(byName.svs_melody, await byName.svs_melody.execute({ title: 'C Melody', lines: ['晚风'], syllables: ['wan feng'] }, cs))
 } finally {
   globalThis.fetch = prevFetch2
   library.writeConfig({ providers: previousProviders })
@@ -305,7 +303,8 @@ const response = {
   writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers ?? {}) },
   end(payload) { this.body = payload === undefined ? '' : String(payload) },
 }
-await routes[0].handler(request, response)
+const ownerPeer = { id: 'peer_contract', principal: { kind: 'owner' }, signal: { aborted: false } }
+await routes[0].handler(request, response, ownerPeer)
 assert.equal(response.statusCode, 200)
 const analyzed = JSON.parse(response.body)
 assert.equal(analyzed.importer, 'midi')
@@ -321,7 +320,7 @@ const exportResponse = {
         : Buffer.from(String(payload))
   },
 }
-await routes[0].handler({ method: 'GET', url: `/svs/api/songs/midi?id=${song.id}`, headers: { host: '127.0.0.1:3080' } }, exportResponse)
+await routes[0].handler({ method: 'GET', url: `/svs/api/songs/midi?id=${song.id}`, headers: { host: '127.0.0.1:3080' } }, exportResponse, ownerPeer)
 assert.equal(exportResponse.statusCode, 200)
 assert.equal(exportResponse.headers['content-type'], 'audio/midi')
 assert.equal(exportResponse.body.subarray(0, 4).toString('latin1'), 'MThd')
@@ -347,7 +346,7 @@ const callRoute = async (method, url, payload) => {
             : Buffer.from(String(chunk))
     },
   }
-  await routes[0].handler(req, res)
+  await routes[0].handler(req, res, ownerPeer)
   const json = () => {
     try { return JSON.parse(res.body.toString('utf8')) } catch { return null }
   }

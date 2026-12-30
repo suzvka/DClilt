@@ -102,12 +102,29 @@ never touches DCsynth credentials.
   by surviving note ids unless explicit `breaks` are supplied.
 - **Confirmed syllables on open**: `getSong` (HTTP `/songs?id=` and the AstrBot
   `song` op) fills each note's `pinyin` from the confirmed line cache (sidecar)
-  for lines that were already sung successfully, without persisting the copy.
-  The workbench surfaces `pinyin` as the sung syllable and prefers a valid
-  syllable over a Hanzi lyric. Opening and saving also give every syllable
-  carrier a unique `groupId` (old scores reused per-line ids across sections,
-  which omni-score would treat as melisma members) and close gaps inside a
-  melisma group so no rest splits the group.
+  for lines that were already sung successfully, without persisting the copy;
+  notes that already carry an explicit `syllable.phonemes` spec keep their own
+  `pinyin` untouched. The workbench surfaces `pinyin` as the sung syllable and
+  prefers a valid syllable over a Hanzi lyric. Opening and saving also give
+  every syllable carrier a unique `groupId` (old scores reused per-line ids
+  across sections, which omni-score would treat as melisma members) and close
+  gaps inside a melisma group so no rest splits the group.
+- **Phoneme scope**: `note.syllable` (`SyllableSpec`: explicit phonemes,
+  `automation` and `user` duration layers) is domain data of the score editor
+  (piano roll) and its dedicated support modules (`segment-render.js`,
+  `lexicon.js`, `score-workspace.js`, the `/editor/render`, `/editor/predict`
+  and `/lexicon` endpoints, and the provider's `phonemeState` / `predictDurations`
+  transport). The line editor, `svs_sing` whole-song singing, agent tools and
+  format import/export work on the syllable/lyric layer only and never read or
+  build phoneme timelines. Non-editor StudioNote batch replacements through
+  `core/document.js`'s `withStudioNotes` (line-editor `syllableEdits` and
+  `languageEdits`, canvas `state.notes` writes) centrally strip a note's stored
+  `syllable` spec when its `lyric`, `pinyin` or `language` changes. In the other
+  direction, `svs_melody` requires `syllables` alongside the lyric lines and
+  pre-writes explicit `syllable.phonemes` (from the voicebank lexicon) onto
+  canvas carrier StudioNotes for the piano roll to consume; canvas singing and
+  editing still read only lyrics/pinyin, and `canvasToSongRecord` preserves
+  those phoneme specs when the canvas is saved to the library.
 - **Segment render**: the server re-validates every request, maps each segment
   back to DCsynth wire notes (group carrier syllable, `-` for melisma tails,
   `SP`/`AP` for rests, per-note language overrides) and returns a WAV fitted to

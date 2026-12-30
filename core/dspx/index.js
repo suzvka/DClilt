@@ -464,7 +464,7 @@ function buildDspxRoot(doc, options) {
 
   // Group membership comes from `groupId` alone (omni-score truth); non-carrier
   // members have `lyric: ''` and must still be exported as `'-'` slur notes with
-  // their own start/length. Only groups without any lyric or syllable are rests.
+  // their own start/length. Only lyric-bearing groups are exported.
   const groups = new Map()
   for (const note of allNotes) {
     const groupId = typeof note.groupId === 'string' && note.groupId !== '' ? note.groupId : note.id
@@ -474,7 +474,7 @@ function buildDspxRoot(doc, options) {
 
   const notes = []
   for (const members of groups.values()) {
-    const isRestGroup = members.every((n) => n.lyric.trim() === '' && (n.syllable === undefined || n.syllable === null))
+    const isRestGroup = members.every((n) => n.lyric.trim() === '')
     if (isRestGroup) continue
     const lyricSource = members.find((n) => {
       const lyric = n.lyric.trim()

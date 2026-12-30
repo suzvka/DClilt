@@ -12,6 +12,7 @@
  */
 
 import { phonemeUnitSignature, validAutomationLayer } from '@yungui/omni-score'
+import { hasStatePhonemeTokens, isStatePhonemeToken } from '../../core/phonemes.js'
 
 export const PRIMARY_TRACK_ID = 'vt_main'
 
@@ -137,19 +138,13 @@ export function sparseNoteLanguages(doc) {
   return out
 }
 
-/** RenderState phoneme token shape accepted by DCsynth (`lang/name`); SP/AP are the only bare tokens. */
-const STATE_TOKEN_RE = /^[A-Za-z][A-Za-z0-9_-]*\/[^/\s]+$/
-
-function isStatePhonemeToken(token) {
-  return token === 'SP' || token === 'AP' || STATE_TOKEN_RE.test(token)
-}
-
 /**
  * Whether one segment view can be predicted at all: every non-rest unit must
- * resolve to RenderState tokens (`lang/name`, `SP`, `AP`) and at least one
- * real `lang/name` token must exist — mirroring the server's `phonemeState`
- * eligibility so auto prediction never fires a request the server would refuse
- * (e.g. legacy single-token syllables from a degraded voicebank lexicon).
+ * resolve to RenderState tokens (`lang/name`, bare phonemes like `ch`, `SP`,
+ * `AP`) and real phoneme tokens must exist — mirroring the server's
+ * `phonemeState` eligibility so auto prediction never fires a request the
+ * server would refuse (e.g. legacy single-token syllables from a degraded
+ * voicebank lexicon).
  */
 function segmentPredictable(view) {
   const payload = view?.payload
@@ -158,11 +153,10 @@ function segmentPredictable(view) {
   if (!Array.isArray(payload?.unknown) || payload.unknown.length > 0 || syllables.length === 0) return false
   let sawPhonemeToken = false
   for (let index = 0; index < syllables.length; index++) {
-    const tokens = Array.isArray(syllables[index]?.phonemes) ? syllables[index].phonemes : []
-    if (tokens.length === 0) return false
+    const tokens = Array.isArray(syllables[index]?.phonemes) ? syllables[index].phonemes.map((t) => String(t ?? '').trim()) : []
+    if (tokens.length === 0 || !tokens.every(isStatePhonemeToken)) return false
     if (groups[index]?.rest === true) continue
-    if (!tokens.every((token) => typeof token === 'string' && isStatePhonemeToken(token.trim()))) return false
-    if (tokens.some((token) => token.includes('/'))) sawPhonemeToken = true
+    if (hasStatePhonemeTokens(tokens, syllables[index]?.pinyin)) sawPhonemeToken = true
   }
   return sawPhonemeToken
 }

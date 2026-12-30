@@ -20,6 +20,7 @@ import { normalizeLanguage } from './languages.js'
 import { readConfig, svsHome } from './library.js'
 import { activeConnection } from './providers.js'
 import { writeTextAtomic } from './score-files.js'
+import { isBarePhonemeToken, normalizePinyin, phonemesOf, restTokenOf } from './phonemes.js'
 
 /** Directory below `svsHome()` holding cached voicebank lexicons. */
 export const LEXICON_DIR = 'lexicon'
@@ -60,14 +61,18 @@ export function lexiconTokens(rawTable) {
 }
 
 /**
- * Keep only what a per-note editor lookup needs:
- * - zh: bare pinyin syllable keys (`^[a-z]+$`) whose phonemes are `zh/…`;
- * - en: single-vowel word keys (`^[a-z']+$`) whose phonemes are `en/…`
+ * Keep only what a per-note editor lookup needs. Voicebank lexicons may store
+ * either `lang/`-prefixed tokens or bare phoneme tokens (e.g. qixuan returns
+ * `['ch', 'uang']` without a `zh/` prefix); both are kept verbatim:
+ * - zh: bare pinyin syllable keys (`^[a-z]+$`) with zh or bare phoneme tokens;
+ * - en: single-vowel word keys (`^[a-z']+$`) whose phonemes are en or bare
  *   (multi-syllable words cannot live on one note anyway);
- * - other languages: entries whose phonemes all carry the `${lang}/` prefix.
+ * - other languages: entries whose phonemes carry `${lang}/` or are bare.
  */
 export function compactLexicon(rawTable, language) {
   const lang = normalizeLanguage(language) || 'zh'
+  const prefix = `${lang}/`
+  const acceptable = (token) => token.startsWith(prefix) || isBarePhonemeToken(token)
   const table = {}
   for (const [rawKey, value] of Object.entries(rawTable)) {
     if (typeof rawKey !== 'string' || !Array.isArray(value) || value.length === 0) continue
@@ -76,18 +81,17 @@ export function compactLexicon(rawTable, language) {
     if (key === '') continue
     if (lang === 'zh') {
       if (!ZH_KEY_RE.test(key) || key.length > 7) continue
-      if (!value.every((token) => token.startsWith('zh/'))) continue
+      if (!value.every(acceptable)) continue
       table[key] = value
     } else if (lang === 'en') {
       if (!EN_KEY_RE.test(key) || key.length > 24) continue
-      if (!value.every((token) => token.startsWith('en/'))) continue
-      const vowels = value.filter((token) => EN_VOWELS.has(token.slice(token.indexOf('/') + 1))).length
+      if (!value.every(acceptable)) continue
+      const vowels = value.filter((token) => EN_VOWELS.has(token.slice(token.indexOf('/') + 1).toLowerCase().replace(/[0-9]+$/, ''))).length
       if (vowels !== 1) continue
       table[key] = value
     } else {
-      const prefix = `${lang}/`
       if (/\s/.test(key) || key.length > 32) continue
-      if (!value.every((token) => token.startsWith(prefix))) continue
+      if (!value.every(acceptable)) continue
       table[key] = value
     }
   }
@@ -204,4 +208,34 @@ export async function editorLexicon({ language, force = false } = {}) {
     // Cache I/O failure must not fail loading the lexicon.
   }
   return { singer, language: lang, entries, table, tokens }
+}
+
+/**
+ * Map one explicit singing syllable (pinyin for zh, syllable string for other
+ * languages, or SP/AP) to voicebank `lang/…` phoneme tokens using the compact
+ * lexicon table. Returns `null` on miss so callers can fall back to pinyin.
+ *
+ * @param {Record<string, string[]>} table compact lexicon table
+ * @param {string} syllable
+ * @param {string} [language]
+ * @returns {string[] | null}
+ */
+export function syllablePhonemeTokens(table, syllable, language = 'zh') {
+  if (table === null || typeof table !== 'object') return null
+  const raw = String(syllable ?? '').trim()
+  if (raw === '' || raw === '-') return null
+  const rest = restTokenOf(raw)
+  if (rest !== null) return [rest]
+  const lang = normalizeLanguage(language) || 'zh'
+  if (lang === 'zh') {
+    const key = normalizePinyin(raw)
+    if (!key) return null
+    for (const variant of new Set([key, key.replace(/v/g, 'ü')])) {
+      const tokens = phonemesOf(variant, 'zh', table)
+      if (tokens) return [...tokens]
+    }
+    return null
+  }
+  const tokens = phonemesOf(raw.toLowerCase(), lang, table)
+  return tokens ? [...tokens] : null
 }

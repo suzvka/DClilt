@@ -8,68 +8,8 @@
  * Pure functions only: no DOM / network / Node imports.
  */
 
-export const HANZI = /[\u3400-\u9fff\uf900-\ufaff]/
-
-/**
- * Toneless pinyin normalization: lowercase, ü → v, strip tone marks and
- * tone digits. Precomposed `ü` must be replaced before NFD splits it, or
- * `lü` would degrade into `lu`.
- */
-export function normalizePinyin(raw) {
-  return String(raw ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/ü/g, 'v')
-    .normalize('NFD')
-    .replace(/u\u0308/g, 'v')
-    .replace(/[\u0300-\u036f]/g, '')
-    .normalize('NFC')
-    .replace(/[0-9]/g, '')
-}
-
-/** SP / AP (rest / breath) lyrics, case-insensitive. */
-export function restTokenOf(lyric) {
-  const upper = String(lyric ?? '').trim().toUpperCase()
-  return upper === 'SP' || upper === 'AP' ? upper : null
-}
-
-/**
- * Pronunciation → phoneme tokens via the lexicon table (with zh greedy
- * longest-match for concatenated pinyin like `nihao`). Returns null on miss.
- */
-export function phonemesOf(pronunciation, language, table) {
-  const text = String(pronunciation ?? '').trim().toLowerCase()
-  if (!table || !text) return null
-  const direct = table[text]
-  if (Array.isArray(direct) && direct.length > 0) return direct
-  const parts = text.split(/\s+/).filter(Boolean)
-  if (parts.length > 1) {
-    const out = []
-    for (const part of parts) {
-      const tokens = table[part]
-      if (!Array.isArray(tokens) || tokens.length === 0) return null
-      out.push(...tokens)
-    }
-    return out
-  }
-  if (language !== 'zh') return null
-  const out = []
-  let rest = text
-  while (rest.length > 0) {
-    let matched = false
-    for (let len = Math.min(6, rest.length); len >= 1; len -= 1) {
-      const tokens = table[rest.slice(0, len)]
-      if (Array.isArray(tokens) && tokens.length > 0) {
-        out.push(...tokens)
-        rest = rest.slice(len)
-        matched = true
-        break
-      }
-    }
-    if (!matched) return null
-  }
-  return out.length > 0 ? out : null
-}
+export { HANZI, normalizePinyin, restTokenOf, phonemesOf } from '../../core/phonemes.js'
+import { HANZI, normalizePinyin, phonemesOf, restTokenOf } from '../../core/phonemes.js'
 
 /** 查表候选：v 形与 ü 形都试一次，避免不同词典写法造成假未命中。 */
 function lookup(pronunciation, table) {

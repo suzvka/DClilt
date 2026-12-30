@@ -295,10 +295,10 @@ export function createDcsynthSynth(readConfig) {
             accept: 'application/x-ndjson, application/json',
           },
           body: JSON.stringify(payload),
-          signal: AbortSignal.any([signal, timeout]),
+          signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         })
       } catch (error) {
-        if (signal.aborted) throw error
+        if (signal?.aborted) throw error
         if (timeout.aborted) throw retryable(new Error('DCsynth 合成超时；请稍后重试。'))
         throw retryable(new Error(`DCsynth 请求失败：${error instanceof Error ? error.message : String(error)}`))
       }

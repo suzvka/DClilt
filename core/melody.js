@@ -13,10 +13,10 @@
  */
 
 import { createHash, randomInt } from 'node:crypto'
-import { DOC_TICKS_PER_BEAT, hydrateSong, scoreDurationSeconds, studioDocFromNotes } from './document.js'
+import { DOC_TICKS_PER_BEAT, hydrateSong, primaryVocalTrack, scoreDurationSeconds, studioDocFromNotes } from './document.js'
 import { MAX_TITLE, readConfig } from './library.js'
 import { PIPELINE_VERSION } from './score.js'
-import { HANZI } from './languages.js'
+import { HANZI, normalizeLanguage } from './languages.js'
 import { pitchName } from './midi.js'
 import { sectionLabel } from './canvas.js'
 
@@ -122,31 +122,37 @@ export function prepareMelodyInput(args) {
     lyricProxy = true
   }
 
-  let syllables
-  if (input.syllables !== undefined && input.syllables !== null) {
-    if (!Array.isArray(input.syllables)) {
-      throw new Error('syllables 必须是字符串数组，与 lines（或 syllableCounts）逐行对应，每项是空格分隔的演唱音节。')
-    }
-    if (input.syllables.length !== lines.length) {
-      throw new Error(`syllables 有 ${input.syllables.length} 行，但本次旋律有 ${lines.length} 行；须与 lines/syllableCounts 等长。`)
-    }
-    syllables = input.syllables.map((line, index) => {
-      if (typeof line !== 'string' || line.trim() === '') {
-        throw new Error(`syllables 第 ${index + 1} 行必须是非空字符串（该行各发声位的演唱音节，空格分隔）。`)
-      }
-      return line.trim()
-    })
-    if (lyricProxy) {
-      // lyricProxy slot counts are declared up front, so a token-count mistake
-      // is a local error instead of a melody call thrown away afterwards.
-      syllables.forEach((entry, index) => {
-        const tokens = entry.split(/\s+/).filter(Boolean)
-        if (tokens.length !== input.syllableCounts[index]) {
-          throw new Error(`syllables 第 ${index + 1} 行有 ${tokens.length} 个音节，但 syllableCounts 第 ${index + 1} 项为 ${input.syllableCounts[index]}；须逐一对应。本次未调用旋律服务。`)
-        }
-      })
-    }
+  if (input.syllables === undefined || input.syllables === null) {
+    throw new Error('svs_melody 必须同时提供 syllables（与 lines 或 syllableCounts 逐行对应的演唱音节数组，zh 写无声调拼音）：歌词行送旋律服务，音节序列在本地对齐发音并转换音素。本次未调用旋律服务。')
   }
+  if (!Array.isArray(input.syllables)) {
+    throw new Error('syllables 必须是字符串数组，与 lines（或 syllableCounts）逐行对应，每项是空格分隔的演唱音节。')
+  }
+  if (input.syllables.length !== lines.length) {
+    throw new Error(`syllables 有 ${input.syllables.length} 行，但本次旋律有 ${lines.length} 行；须与 lines/syllableCounts 等长。`)
+  }
+  const syllables = input.syllables.map((line, index) => {
+    if (typeof line !== 'string' || line.trim() === '') {
+      throw new Error(`syllables 第 ${index + 1} 行必须是非空字符串（该行各发声位的演唱音节，空格分隔）。`)
+    }
+    return line.trim()
+  })
+  syllables.forEach((entry, index) => {
+    const tokens = entry.split(/\s+/).filter(Boolean)
+    // lyricProxy slot counts are declared up front, so a token-count mistake
+    // is a local error instead of a melody call thrown away afterwards.
+    if (lyricProxy && tokens.length !== input.syllableCounts[index]) {
+      throw new Error(`syllables 第 ${index + 1} 行有 ${tokens.length} 个音节，但 syllableCounts 第 ${index + 1} 项为 ${input.syllableCounts[index]}；须逐一对应。本次未调用旋律服务。`)
+    }
+    for (const [k, token] of tokens.entries()) {
+      if (token === '-') {
+        throw new Error(`syllables 第 ${index + 1} 行第 ${k + 1} 个音节不能是 "-"；拖音位置由旋律自动推导，请只给各发声位的音节。本次未调用旋律服务。`)
+      }
+      if (HANZI.test(token)) {
+        throw new Error(`syllables 第 ${index + 1} 行第 ${k + 1} 个音节是汉字 ${JSON.stringify(token)}；zh 写无声调拼音，en 写英文音节。本次未调用旋律服务。`)
+      }
+    }
+  })
 
   let intent
   if (input.intent !== undefined && input.intent !== null) {
@@ -212,7 +218,7 @@ export function prepareMelodyInput(args) {
     title,
     lines,
     lyricProxy,
-    ...(syllables !== undefined ? { syllables } : {}),
+    syllables,
     request: {
       lines,
       ...(intent !== undefined ? { intent } : {}),
@@ -285,6 +291,8 @@ export function buildMelodyPart({ title = '', request, result, syllables, lyricP
   const tags = []
   /** @type {number[]} */
   const syllableLineCounts = []
+  /** @type {(string | null)[]} per-group singing syllable in group traversal order */
+  const groupSyllables = []
   let groupSerial = 0
 
   for (const [sentenceIndex, rawNotes] of [...bySentence.entries()].sort((a, b) => a[0] - b[0])) {
@@ -330,6 +338,7 @@ export function buildMelodyPart({ title = '', request, result, syllables, lyricP
       }
       const first = !seen.has(note.syllableIndex)
       seen.add(note.syllableIndex)
+      if (first) groupSyllables.push(tokens === null ? null : tokens[slotIndex.get(note.syllableIndex)])
       const char = sentenceChars[sentenceIndex]?.[note.syllableIndex] || '呐'
       const pinyin = tokens === null ? '' : (first ? tokens[slotIndex.get(note.syllableIndex)] : '-')
       notes.push({
@@ -353,6 +362,63 @@ export function buildMelodyPart({ title = '', request, result, syllables, lyricP
     tempo,
     lyricProxy,
     syllableLineCounts,
+    groupSyllables,
+  }
+}
+
+/**
+ * Attach explicit phoneme sequences (`note.syllable.phonemes`) to the carrier
+ * note of each syllable group in `[startIndex, endIndex]` on the primary vocal
+ * track. Only carriers get `syllable` (omni-score's `buildUnits` reads the spec
+ * on the group start and merges same-groupId notes into it); tail notes keep
+ * their `'-'` lyric/pinyin so the canvas text projection and `pinyin` sing
+ * cache stay intact. Groups with `null` in `groupPhonemes` are left without an
+ * explicit spec and fall back to `pinyin` resolution.
+ *
+ * @param {object} doc StudioDoc v2
+ * @param {{ startIndex: number, endIndex: number, groupPhonemes: (string[] | null)[], language?: string }} options
+ */
+export function withMelodyPhonemes(doc, { startIndex, endIndex, groupPhonemes, language }) {
+  const track = primaryVocalTrack(doc)
+  if (!track || !Array.isArray(track.notes) || startIndex < 0 || endIndex < startIndex || endIndex >= track.notes.length) {
+    return { doc, attached: 0, total: 0 }
+  }
+  const groups = []
+  for (let i = startIndex; i <= endIndex; i++) {
+    const groupId = track.notes[i]?.groupId
+    const last = groups[groups.length - 1]
+    if (typeof groupId === 'string' && groupId !== '' && last !== undefined && last.groupId === groupId) {
+      last.indices.push(i)
+    } else {
+      groups.push({ groupId, indices: [i] })
+    }
+  }
+  const specByIndex = new Map()
+  let attached = 0
+  groups.forEach((group, g) => {
+    const phonemes = Array.isArray(groupPhonemes?.[g]) ? groupPhonemes[g] : null
+    if (phonemes === null || phonemes.length === 0) return
+    const carrier = track.notes[group.indices[0]]
+    const lang = normalizeLanguage(carrier?.language) || normalizeLanguage(language)
+    const spec = { phonemes: [...phonemes], ...(lang !== '' ? { language: lang } : {}) }
+    group.indices.forEach((idx, memberIndex) => specByIndex.set(idx, memberIndex === 0 ? spec : null))
+    attached += 1
+  })
+  if (specByIndex.size === 0) return { doc, attached: 0, total: groups.length }
+  const notes = track.notes.map((note, i) => {
+    if (!specByIndex.has(i)) return note
+    const spec = specByIndex.get(i)
+    if (spec === null) {
+      if (!('syllable' in note)) return note
+      const { syllable: _stale, ...rest } = note
+      return rest
+    }
+    return { ...note, syllable: spec }
+  })
+  return {
+    doc: { ...doc, tracks: doc.tracks.map((item) => (item === track ? { ...item, notes } : item)) },
+    attached,
+    total: groups.length,
   }
 }
 

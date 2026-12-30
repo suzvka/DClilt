@@ -316,6 +316,7 @@ export function editorSongView(song) {
     const hit = lookupLineSyllables(song.id, undefined, beatNotes.slice(line.first, line.last + 1))
     if (hit === null) continue
     for (let index = line.first; index <= line.last; index++) {
+      if (Array.isArray(filled[index].syllable?.phonemes) && filled[index].syllable.phonemes.length > 0) continue
       const token = hit.syllables[index - line.first]
       if (filled[index].pinyin !== token) {
         filled[index].pinyin = token

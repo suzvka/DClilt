@@ -235,8 +235,7 @@ export function applySyllableEdits(song, edits) {
     if (!changes.has(index)) return note
     const lyric = changes.get(index) ?? ''
     if (lyric === note.lyric) return note
-    const { syllable: _staleSyllable, ...rest } = note
-    return { ...rest, lyric, pinyin: '' }
+    return { ...note, lyric, pinyin: '' }
   })
   const breaks = Array.isArray(song.breaks)
     ? song.breaks
