@@ -20,7 +20,7 @@ import { normalizeLanguage } from './languages.js'
 import { readConfig, svsHome } from './library.js'
 import { activeConnection } from './providers.js'
 import { writeTextAtomic } from './score-files.js'
-import { isBarePhonemeToken, normalizePinyin, phonemesOf, restTokenOf } from './phonemes.js'
+import { isBarePhonemeToken, normalizePinyin, restTokenOf } from './phonemes.js'
 
 /** Directory below `svsHome()` holding cached voicebank lexicons. */
 export const LEXICON_DIR = 'lexicon'
@@ -231,11 +231,11 @@ export function syllablePhonemeTokens(table, syllable, language = 'zh') {
     const key = normalizePinyin(raw)
     if (!key) return null
     for (const variant of new Set([key, key.replace(/v/g, 'ü')])) {
-      const tokens = phonemesOf(variant, 'zh', table)
-      if (tokens) return [...tokens]
+      const tokens = table[variant]
+      if (Array.isArray(tokens) && tokens.length > 0) return [...tokens]
     }
     return null
   }
-  const tokens = phonemesOf(raw.toLowerCase(), lang, table)
-  return tokens ? [...tokens] : null
+  const tokens = table[raw.toLowerCase()]
+  return Array.isArray(tokens) && tokens.length > 0 ? [...tokens] : null
 }

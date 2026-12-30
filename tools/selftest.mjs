@@ -7864,6 +7864,7 @@ try {
       assert.deepEqual(lexiconMod.syllablePhonemeTokens({}, 'sp', 'zh'), ['SP'])
       assert.deepEqual(lexiconMod.syllablePhonemeTokens({}, 'AP', 'zh'), ['AP'])
       assert.equal(lexiconMod.syllablePhonemeTokens({}, 'notaword', 'zh'), null)
+      assert.equal(lexiconMod.syllablePhonemeTokens({ ti: ['zh/t', 'zh/i'], an: ['zh/an'] }, 'tian', 'zh'), null)
 
       // Missing syllables fails locally before any network call.
       await assert.rejects(
