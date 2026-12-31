@@ -10,6 +10,7 @@
     "pinyin",
     "agent",
     "astrbot",
+    "maibot",
     "deepseek-harness",
     "dsh",
     "dsh-plugin",
@@ -74,7 +75,9 @@
     "sync:version": "node tools/sync-version.mjs",
     "check:version": "node tools/sync-version.mjs --check",
     "check:astrbot": "python tools/astrbot-check.py",
-    "build:astrbot": "python tools/package-astrbot.py"
+    "build:astrbot": "python tools/package-astrbot.py",
+    "check:maibot": "python tools/maibot-check.py",
+    "build:maibot": "python tools/package-maibot.py"
   },
   "dependencies": {
     "@yungui/omni-score": "^0.2.6",

@@ -4,12 +4,13 @@
 仓库：`https://github.com/suzvka/DClilt`　本文件：`https://raw.githubusercontent.com/suzvka/DClilt/main/INSTALL.md`
 
 DClilt 是给聊天 agent 用的歌声合成（SVS）插件：把 MIDI 曲谱学进曲库，改词 / 分行 / 变调，再让 agent 唱歌。
-它有两个宿主，**先确认用户用的是哪一个**，再执行对应章节：
+它有三个宿主，**先确认用户用的是哪一个**，再执行对应章节：
 
 | 宿主 | 迹象 | 去哪一节 |
 |---|---|---|
 | AstrBot（4.29+） | 有 AstrBot WebUI / `data/plugins` 目录 | [§1 AstrBot](#1-astrbot) |
-| DeepSeek Harness（DSH） | 有 `dsh` 命令 / 设置页 | [§2 DeepSeek Harness](#2-deepseek-harness-dsh) |
+| MaiBot（1.4.x / 1.5.x） | 有 MaiBot 主程序 / `plugins` 与 dashboard / 工作区 `bots` 或 `data/plugins` 目录 | [§2 MaiBot](#2-maibot) |
+| DeepSeek Harness（DSH） | 有 `dsh` 命令 / 设置页 | [§3 DeepSeek Harness](#3-deepseek-harness-dsh) |
 
 用户没说是哪个宿主时，先检查环境；仍无法判断就问一句。
 
@@ -19,17 +20,18 @@ DClilt 是给聊天 agent 用的歌声合成（SVS）插件：把 MIDI 曲谱学
 python --version  # AstrBot 一键脚本需要；Linux 无 python 时试 python3，Windows 可用 py -3
 ```
 
-- **Node.js ≥ 22.19（AstrBot 侧自动补装，一般无需手动安装）**：
+- **Node.js ≥ 22.19（AstrBot / MaiBot 侧自动补装，一般无需手动安装）**：
   - 方式 A 脚本找不到或版本过低时会自动下载便携 Node 22 到 `<data-dir>/runtime/`（国内 npmmirror 镜像优先、官方源回退，SHA256 校验），
     插件运行时也会优先使用它，并可在运行期缺失时自动补装。下载的私有 Node 放在数据目录，**升级插件不丢失**。
   - 若脚本在宿主机运行而 AstrBot 在 Docker 容器内（例如 Windows 宿主 + Linux 容器），两者平台不同，容器内首次调用工具时会自动补一份容器平台的私有 Node。
   - 只有自动下载失败（断网、musl/Alpine 系统）时才需手动安装 Node 22.19+ 并在插件配置 `node_path` 填绝对路径（可用环境变量 `DCLILT_NODE_MIRROR` 指定自定义镜像源）。
+  - MaiBot 侧：插件会自动探测系统 Node，找不到时在首次工具调用或 WebUI「合成服务设置 → 检测/修复运行环境」时下载便携运行时到 `<data_dir>/runtime/`（`<data_dir>` 默认 `data/plugins/suzvka.dclilt/`）；也可在插件配置 `bridge.node_path` 填绝对路径。
   - DSH 侧本身就是 Node 进程，宿主机自带 Node 即可（要求 ≥ 22.19）。
 - **DCsynth API Token（`dcs_sk_...`）与声库**：唱歌必需，安装不需要。**不要让用户把 Token 发到群聊或聊天里**；
   指引用户本人打开 <https://dcsynth.coze.site/web/account> 登录/注册 →（未订阅先点「订阅免费版」）→ 点「创建 API Key」→ 立即复制
   （完整密钥只显示一次），再粘贴到 WebUI「DClilt 曲库 → 合成服务设置」的 API Token 输入框保存，并在下方声库列表点选声库。
   （Token 存配置键 `dcsynthToken`，也可用环境变量 `DCSYNTH_API_TOKEN`。）
-- **开启写入（可选）**：聊天里让 agent 学新歌、用画布创作/改歌（`svs_melody`、`svs_canvas_edit`、`svs_canvas`）需要打开 `allow_writes`；默认只读（可看曲库、唱已有歌，也可用 `svs_canvas_read` 看草稿）。
+- **开启写入（可选）**：聊天里让 agent 学新歌、用画布创作/改歌（`svs_melody`、`svs_canvas_edit`、`svs_canvas`）需要打开 `allow_writes`（AstrBot 插件配置 / MaiBot `bridge.allow_writes`）；默认只读（可看曲库、唱已有歌，也可用 `svs_canvas_read` 看草稿）。
 
 ---
 
@@ -115,7 +117,32 @@ python DClilt/tools/install-astrbot.py
 
 ---
 
-## 2. DeepSeek Harness (DSH)
+## 2. MaiBot
+
+适用：MaiBot 主程序 1.4.x / 1.5.x（插件 manifest 兼容区间 `1.4.0–1.5.99`）、配套 dashboard 支持 `webui.json` `schema_version: 2` 的自定义插件页；插件 id `suzvka.dclilt`（`maibot-plugin-sdk >= 2.24` 由 MaiBot Runner 自带）。
+
+### 安装
+
+- **镜像仓库 / 插件市场（推荐）**：`https://github.com/suzvka/maibot_plugin_dclilt`（由 DClilt 的 CI 从 main 自动构建同步，仓库根即插件根，内含已打包的 `vendor/` 与 `webui/library.html`）。按 MaiBot 插件市场流程安装，或克隆/下载 Release 源码包后放入 MaiBot 的 `plugins/suzvka.dclilt/` 目录。
+- **本地构建**：在 DClilt 仓库执行 `npm install` → `npm run build:maibot`，把 `.out/maibot/dclilt-maibot-<version>.zip` 解压到 `plugins/suzvka.dclilt/`。
+
+### 激活与配置
+
+1. 重载插件或重启 MaiBot。插件固定数据目录为 `data/plugins/suzvka.dclilt/`（`ctx.paths.data_dir`）：曲库 `library.json`、媒体 `<data_dir>/media/`、导出兜底 `<data_dir>/exports/`、上传临时文件 `<data_dir>/uploads/`、Node 运行时 `<data_dir>/runtime/`。
+2. 插件注册了全部 6 个核心工具：`svs`、`svs_sing`、`svs_melody`、`svs_canvas`、`svs_canvas_read`、`svs_canvas_edit`。默认只读（`bridge.allow_writes = false` 时统一向核心传 `--read-only`）；需要聊天里学歌/改谱时在 MaiBot 插件配置中把 `bridge.allow_writes` 设为 `true` 并重载。
+3. 插件配置（`config.toml`，由 MaiBot 管理，**不要删除 `plugin.config_version`**）：
+   - `plugin.config_version`：`"1.0.0"`（配置版本号，保留）
+   - `bridge.node_path`：`""`（Node 22.19+ 绝对路径；留空自动探测/下载）
+   - `bridge.wait_ms`：`90000`（单次合成等待上限，10000–100000 毫秒）
+   - `bridge.allow_writes`：`false`
+4. **交付边界（重要）**：插件只负责把音频合成出来并交付文件位置。`svs_sing` 在后台合成（core 原生 `--async`），工具立即返回 `pending` 与 `jobId`；完成后通过 `maisaka.proactive.trigger` 唤醒该聊天流的主 agent，并在唤醒内容里给出 `<data_dir>/media/<jobId>.wav` 的本地绝对路径，也可用 `svs` 工具执行 `audio <jobId> --json` 找回。**插件本身不会向聊天发送语音或文件**，也不替上层决定用语音条、文件还是链接；若要在 QQ 里发语音/文件，需要由 MaiBot 宿主或额外的发送类插件/回复扩展消费该文件路径，或在回复中给出链接。
+5. **配置合成服务（引导用户本人操作，不要在聊天里索取 Token）**：MaiBot WebUI 侧栏打开「DClilt 曲库 → 合成服务设置」，粘贴 DCsynth API Token（获取方式见 §0）并点选声库；配置写入 `<data_dir>/config.json`（不在 `config.toml`）。
+6. **曲库编辑器**：同一页面可导入曲谱（分块上传后交核心分析）、分句编辑、打开乐谱编辑器、试听（后台任务轮询）与导出 MIDI。MaiBot 沙箱 iframe 可能拦截浏览器下载，导出时同时把 `.mid` 保存到 `<data_dir>/exports/`。
+7. **聊天侧导入曲谱**：群文件若被适配器转成带链接文本，直接把其中的 `http(s)` 直链（或本地路径）传给 `svs` 的 `import analyze`；不要传 OneBot `file_id`。
+
+---
+
+## 3. DeepSeek Harness (DSH)
 
 前置：环境里有 `dsh` 命令，Node.js ≥ 22.19；支持 DSH 0.2.0+（含 0.3.0，见 `package.json` 的 `engines.dsh`）。
 
@@ -132,17 +159,18 @@ dsh plugin --profile web add dsh-dclilt
 
 ---
 
-## 3. 验收清单（全部完成后才算装好）
+## 4. 验收清单（全部完成后才算装好）
 
 - [ ] AstrBot：Node 运行时已自动解析/补装（设置页「运行环境（Node.js）」卡片显示「可用」）。
 - [ ] AstrBot：插件列表中 `astrbot_plugin_dclilt` 已启用，日志出现 `SVS ready:`；工具 `svs`、`svs_sing`、`svs_canvas_read` 出现
   （`allow_writes` 解锁乐段旋律创作 `svs_melody`、画布编辑 `svs_canvas_edit` / 生命周期 `svs_canvas` 与曲库管理写操作）；「SVS 曲库」页面可打开。
+- [ ] MaiBot：插件 `suzvka.dclilt` 已加载且 6 个工具在工具列表中可见（`visible`）；WebUI 侧栏「DClilt 曲库」可打开；插件数据目录 `data/plugins/suzvka.dclilt/` 包含 `library.json` 与 `media/`；已向用户说明交付边界（插件只给音频路径，不自动发语音/文件）。
 - [ ] 验证命令 `song list --json` 返回 JSON（不是报错）。
 - [ ] DSH：设置页可见「歌声合成」；工具已注册。
 - [ ] 已指引用户本人在 WebUI 设置页粘贴 Token（未在聊天中收集 Token）并选择声库；已确认是否需要 `allow_writes`。
 - [ ] 如果当前环境无法重载 AstrBot 或打开 WebUI，已明确告知用户还差哪一步。
 
-## 4. 失败对照
+## 5. 失败对照
 
 | 现象 | 处理 |
 |---|---|
@@ -158,3 +186,7 @@ dsh plugin --profile web add dsh-dclilt
 | 唱歌失败 / 没声音 | 声库名、Token、合成服务可达性；平台是否支持语音/文件消息 |
 | 页面显示只读 | 登录 AstrBot WebUI 后刷新，或打开 `allow_writes` 作为管理开关 |
 | DSH：`add dsh-dclilt` 提示找不到包 / 404 | 当前包源里没有 `dsh-dclilt`；如实告知用户，不要重复重试 |
+| MaiBot：工具报找不到 Node | 在插件配置 `bridge.node_path` 填 Node ≥ 22.19 绝对路径后重载，或在 WebUI「合成服务设置 → 检测/修复运行环境」重试自动下载 |
+| MaiBot：合成完成但没收到主动通知 | 当前 MaiBot 主动聊天策略可能拒绝 `maisaka.proactive.trigger`；音频文件仍在 `data/plugins/suzvka.dclilt/media/`，让机器人执行 `svs` 的 `audio <jobId> --json` 取回路径 |
+| MaiBot：插件配置报 `config_version` 错误 | 保留 `config.toml` 中的 `plugin.config_version = "1.0.0"`，不要删除该字段 |
+| MaiBot：QQ 里没有收到语音/文件 | 插件按设计只交付音频文件路径给主 agent，不会自行发送；需要宿主或额外的语音/发送类插件消费该路径 |

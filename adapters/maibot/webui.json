@@ -1,0 +1,51 @@
+{
+  "schema_version": 2,
+  "required_capabilities": [
+    "custom_pages"
+  ],
+  "pages": [
+    {
+      "id": "library",
+      "title": "DClilt 曲库",
+      "description": "曲库、乐谱编辑与合成服务设置",
+      "mode": "custom",
+      "entry": "webui/library.html",
+      "layout": "viewport",
+      "icon": "database",
+      "queries": {
+        "q": {
+          "api": "webui_query",
+          "parameters": {
+            "op": {
+              "type": "string",
+              "required": true,
+              "max_length": 64
+            },
+            "payload": {
+              "type": "string",
+              "required": false,
+              "max_length": 60000
+            }
+          }
+        }
+      },
+      "actions": {
+        "a": {
+          "api": "webui_action",
+          "parameters": {
+            "op": {
+              "type": "string",
+              "required": true,
+              "max_length": 64
+            },
+            "payload": {
+              "type": "string",
+              "required": false,
+              "max_length": 60000
+            }
+          }
+        }
+      }
+    }
+  ]
+}

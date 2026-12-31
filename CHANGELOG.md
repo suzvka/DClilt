@@ -1,5 +1,9 @@
 ## [0.3.6] - 2026-12-30
 
+### 新增
+
+- 新增 MaiBot 适配层（`adapters/maibot/`）：原样注册 core 的 6 个工具；`svs_sing` 走 core 原生 `--async` 后台合成并在完成后经 `maisaka.proactive.trigger` 唤醒对应聊天流（只交付音频文件路径，不发送消息）；经 `webui.json` schema v2 挂载单文件「DClilt 曲库」页面（复用 `<svs-panel>` 与乐谱编辑器，支持分块上传、分块返回、后台任务 ticket）。新增 `npm run build:maibot` / `npm run check:maibot` 与镜像发布工作流；`core/`、`bin/`、`web/` 与既有适配器零改动。
+
 ### 变更
 
 - DSH 适配器中，`/svs` 路由统一声明 `auth: 'required'`。

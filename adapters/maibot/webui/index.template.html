@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DClilt 曲库</title>
+    <style>
+      :root {
+        --svs-fg: var(--maibot-foreground, #1f2328);
+        --svs-muted: var(--maibot-muted, #6b7280);
+        --svs-layer: var(--maibot-surface, #ffffff);
+        --svs-layer2: var(--maibot-background, #f6f7f9);
+        --svs-border: var(--maibot-border, #d0d7de);
+      }
+      html.dark {
+        --svs-fg: var(--maibot-foreground, #e6edf3);
+        --svs-muted: var(--maibot-muted, #8b949e);
+        --svs-layer: var(--maibot-surface, #161b22);
+        --svs-layer2: var(--maibot-background, #0d1117);
+        --svs-border: var(--maibot-border, #30363d);
+      }
+      html, body { height: 100%; margin: 0; }
+      body {
+        padding: 14px;
+        box-sizing: border-box;
+        background: var(--svs-layer2, #f6f7f9);
+        color: var(--svs-fg, #1f2328);
+        font: 14px/1.5 system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
+      }
+      main { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
+      #status { margin: 0; color: var(--svs-muted, #6b7280); font-size: 13px; }
+      #notice {
+        margin: 0;
+        padding: 8px 12px;
+        border: 1px solid var(--svs-border, #d0d7de);
+        border-radius: 8px;
+        background: var(--svs-layer, #fff);
+        color: var(--svs-muted, #6b7280);
+        font-size: 12px;
+      }
+      #notice[hidden] { display: none; }
+      svs-panel { flex: 1 1 auto; min-height: 0; }
+      svs-panel[hidden] { display: none; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <p id="status">正在连接 MaiBot…</p>
+      <div id="notice" role="status" hidden></div>
+      <svs-panel id="panel" hidden></svs-panel>
+    </main>
+    <!-- MAIBOT_BUNDLE -->
+  </body>
+</html>

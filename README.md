@@ -6,6 +6,7 @@ DClilt 是一款为 AI Bot 框架打造的通用唱歌插件。你可以在聊�
 > 已支持：
 - AstrBot
 - DSH
+- MaiBot
 
 ## 第一次使用
 
@@ -19,7 +20,14 @@ DClilt 是一款为 AI Bot 框架打造的通用唱歌插件。你可以在聊�
 dsh plugin --profile web add dsh-dclilt
 ```
 
-AstrBot 用户与其他安装方式见[安装指南](INSTALL.md)（缺少 Node 22 时安装脚本与插件运行时会自动补装便携运行时）。装好后到「合成服务设置」粘贴 API Token 并点选声库：Token 在 <https://dcsynth.coze.site/web/account> 登录、点「订阅免费版」后点「创建 API Key」获取（只显示一次）。请在设置页填写 Token，不要发到群聊里。
+AstrBot、MaiBot 用户与其他安装方式见[安装指南](INSTALL.md)（缺少 Node 22 时安装脚本与插件运行时会自动补装便携运行时）。装好后到「合成服务设置」（MaiBot 在 WebUI 侧栏「DClilt 曲库 → 合成服务设置」）粘贴 API Token 并点选声库：Token 在 <https://dcsynth.coze.site/web/account> 登录、点「订阅免费版」后点「创建 API Key」获取（只显示一次）。请在设置页填写 Token，不要发到群聊里。
+
+## MaiBot 使用与交付边界
+
+- 安装：把镜像仓库 <https://github.com/suzvka/maibot_plugin_dclilt>（或本地 `npm run build:maibot` 生成的 `.out/maibot/dclilt-maibot-<version>.zip` 解压结果）放进 MaiBot 的 `plugins/` 目录，使用支持 `webui.json` schema v2 的新版 dashboard；详见[安装指南](INSTALL.md#2-maibot)。
+- 曲库编辑器：在 MaiBot WebUI 侧栏「DClilt 曲库」打开；DCsynth Token 与声库在该页「合成服务设置」中配置（写入 `data/plugins/suzvka.dclilt/config.json`，不在 `config.toml`）。
+- **交付边界**：插件只负责把音频合成出来并交付文件位置——`svs_sing` 立即返回 `pending` 与 `jobId`，完成后通过 `maisaka.proactive.trigger` 唤醒对应聊天流的主 agent，并给出 `<data_dir>/media/<jobId>.wav` 的本地绝对路径（`<data_dir>` 默认 `data/plugins/suzvka.dclilt/`）。**插件本身不会向聊天发送语音或音频文件**；如需在 QQ 里发语音条或文件，请由 MaiBot 宿主或额外的语音/发送类插件消费该文件路径，或让机器人在回复中给出链接。也可随时用 `svs` 工具执行 `audio <jobId> --json` 找回路径。
+- 群文件导入优先传 `http(s)` 直链或本地路径给 `svs` 的 `import analyze`，不要传 OneBot `file_id`。WebUI 沙箱若拦截 MIDI 下载，适配层已同步保存到 `<data_dir>/exports/`。
 
 ## 从一句话开始写歌
 
@@ -76,9 +84,9 @@ AstrBot 用户与其他安装方式见[安装指南](INSTALL.md)（缺少 Node 2
 
 **能唱英文歌吗？** 可以，前提是所选声库支持英语；也可以把某一首歌或某一句设为英语，和中文混唱。想用其他语言演唱时，也要先确认声库支持该语言。
 
-**为什么能点歌，却不能写歌或改词？** 在 AstrBot 上，管理员可以将曲库设为只读。请联系管理员确认是否允许在聊天中新增或修改歌曲。
+**为什么能点歌，却不能写歌或改词？** 在 AstrBot / MaiBot 上，曲库默认只读（AstrBot 由管理员设置，MaiBot 为插件配置 `bridge.allow_writes`）。请联系管理员确认是否允许在聊天中新增或修改歌曲。
 
-**为什么还没收到歌？** 生成歌声可能需要几秒到几分钟。可以先问助手“刚才那首歌好了吗？”如果聊天平台不支持语音消息，可以试试让助手发音频文件。
+**为什么还没收到歌？** 生成歌声可能需要几秒到几分钟。可以先问助手“刚才那首歌好了吗？”如果聊天平台不支持语音消息，可以试试让助手发音频文件。在 MaiBot 上，插件只把音频文件准备到 `<data_dir>/media/` 并唤醒主 agent，不会自己在群里发送语音或文件，需要宿主或发送类插件消费该路径。
 
 ---
 

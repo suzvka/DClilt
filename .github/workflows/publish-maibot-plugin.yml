@@ -1,0 +1,133 @@
+# Publish the built MaiBot plugin tree to the standalone mirror repository
+# https://github.com/suzvka/maibot_plugin_dclilt (main branch) that MaiBot's
+# plugin market and users clone from.
+#
+# The mirror is a snapshot of the zip built by tools/package-maibot.py: its
+# root contains _manifest.json, plugin.py, webui.json, webui/library.html and
+# LICENSE, and never config.toml. Mirror commits are appended on top of the
+# existing main history (no force push); each released version gets a GitHub
+# Release tag v<version> pointing at the snapshot commit.
+#
+# Auth: repository secret MAIBOT_PLUGIN_PUSH_TOKEN (a token with write access
+# to suzvka/maibot_plugin_dclilt). When unset the mirror step is skipped with a
+# notice, like the AstrBot mirror workflow.
+name: Publish MaiBot plugin mirror
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19'
+
+      - name: Install dependencies
+        run: npm install --no-package-lock --no-audit --no-fund
+
+      - name: Build web workbench bundle
+        run: npm run build:web
+
+      - name: Build MaiBot plugin package
+        id: package
+        run: |
+          set -euo pipefail
+          node tools/sync-version.mjs
+          version=$(node -p "require('./package.json').version")
+          python tools/package-maibot.py
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Verify MaiBot package layout
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          zip=".out/maibot/dclilt-maibot-${VERSION}.zip"
+          test -f "$zip"
+          rm -rf out && mkdir out
+          python -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall('out')" "$zip"
+          for f in _manifest.json plugin.py webui.json webui/library.html LICENSE; do
+            test -f "out/$f" || { echo "::error::missing out/$f"; exit 1; }
+          done
+          test ! -e out/config.toml || { echo "::error::config.toml must not ship"; exit 1; }
+
+      - name: Publish to MaiBot plugin mirror
+        env:
+          MIRROR_TOKEN: ${{ secrets.MAIBOT_PLUGIN_PUSH_TOKEN }}
+          VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MIRROR_TOKEN:-}" ]; then
+            echo "::notice::MAIBOT_PLUGIN_PUSH_TOKEN is not set; skipped mirroring to suzvka/maibot_plugin_dclilt"
+            exit 0
+          fi
+          remote="https://x-access-token:${MIRROR_TOKEN}@github.com/suzvka/maibot_plugin_dclilt.git"
+          if git ls-remote "$remote" refs/heads/main | grep -q .; then
+            git clone -q --depth 1 --branch main "$remote" mirror
+          else
+            mkdir -p mirror
+            git -C mirror init -q -b main
+            git -C mirror remote add origin "$remote"
+          fi
+          # Replace the working tree with the new snapshot while keeping .git.
+          find mirror -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -a out/. mirror/
+          cd mirror
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          printf '/config.toml\n__pycache__/\ndata/\n' > .gitignore
+          git add -A
+          if git diff --cached --quiet; then
+            echo "mirror already up to date"
+          else
+            git commit -q -m "chore: publish MaiBot plugin v${VERSION} (${GITHUB_SHA::7})"
+          fi
+          # Append-only push: never force-push over the mirror history.
+          git push -q origin HEAD:main
+          echo "MIRROR_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Create GitHub Release for new version
+        env:
+          GH_TOKEN: ${{ secrets.MAIBOT_PLUGIN_PUSH_TOKEN }}
+          VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            exit 0
+          fi
+          repo="suzvka/maibot_plugin_dclilt"
+          tag="v${VERSION}"
+          if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+            echo "release $tag already exists"
+            exit 0
+          fi
+          if git ls-remote --exit-code --tags "https://x-access-token:${GH_TOKEN}@github.com/${repo}.git" "refs/tags/${tag}" >/dev/null 2>&1; then
+            git -C mirror fetch -q origin "refs/tags/${tag}:refs/tags/${tag}"
+            tag_sha=$(git -C mirror rev-list -n 1 "$tag")
+            if [ "$tag_sha" != "${MIRROR_SHA}" ]; then
+              echo "::error::tag $tag already points to $tag_sha, not ${MIRROR_SHA}; refusing to overwrite"
+              exit 1
+            fi
+            gh release create "$tag" --repo "$repo" --verify-tag \
+              --title "DClilt MaiBot $tag" --generate-notes
+          else
+            gh release create "$tag" --repo "$repo" --target "${MIRROR_SHA}" \
+              --title "DClilt MaiBot $tag" --generate-notes
+          fi

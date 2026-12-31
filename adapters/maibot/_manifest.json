@@ -1,0 +1,34 @@
+{
+  "manifest_version": 2,
+  "id": "suzvka.dclilt",
+  "version": "0.3.6",
+  "name": "DClilt 歌声合成与作曲",
+  "description": "曲库学习、画布作曲、歌声合成与乐谱编辑器；合成产出音频文件并交付路径，消息发送交由宿主或上层插件处理。",
+  "plugin_type": "media",
+  "author": {
+    "name": "suzvka",
+    "url": "https://github.com/suzvka"
+  },
+  "license": "MIT",
+  "urls": {
+    "repository": "https://github.com/suzvka/maibot_plugin_dclilt"
+  },
+  "host_application": {
+    "min_version": "1.4.0",
+    "max_version": "1.5.99"
+  },
+  "sdk": {
+    "min_version": "2.24.0",
+    "max_version": "2.24.99"
+  },
+  "dependencies": [],
+  "capabilities": [
+    "maisaka.proactive.trigger"
+  ],
+  "i18n": {
+    "default_locale": "zh-CN",
+    "supported_locales": [
+      "zh-CN"
+    ]
+  }
+}

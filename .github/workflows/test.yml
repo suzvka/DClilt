@@ -13,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -41,3 +43,21 @@ jobs:
 
       - name: Check plugin package
         run: python tools/astrbot-check.py
+
+      - name: Install MaiBot plugin SDK
+        run: python -m pip install "maibot-plugin-sdk>=2.24,<3"
+
+      - name: Build MaiBot plugin package
+        run: npm run build:maibot
+
+      - name: Check MaiBot plugin package
+        env:
+          MAIBOT_CHECK_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          base="${MAIBOT_CHECK_BASE:-}"
+          if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            python tools/maibot-check.py --base "$base"
+          else
+            python tools/maibot-check.py --base HEAD~1
+          fi
