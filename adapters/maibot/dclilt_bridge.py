@@ -34,6 +34,9 @@ MAX_SESSION_CHARS = 200
 
 TOOL_WAIT_SECONDS_SLACK = 10
 API_TIMEOUT_SECONDS = 120
+# Host WebUI gateway hard-caps calls at 10s and does not cancel Runner coroutines
+# on timeout, so queued writes must give up (and cancel in-flight work) earlier.
+WEB_ACTION_TIMEOUT_SECONDS = 6
 SETTLE_SLACK_SECONDS = 20
 FIRST_LINE_TIMEOUT_SECONDS = 30
 
@@ -990,6 +993,10 @@ class Bridge:
             return await self._api('media.clear')
         raise BridgeError(f'未知操作 {op!r}。', 'invalid')
 
+    async def _locked_web_action(self, op: str, fields: dict[str, Any]) -> Any:
+        async with self._write_lock:
+            return await self._rpc_dispatch(op, fields)
+
     async def web_rpc(self, kind: str, op: str, fields: dict[str, Any]) -> Any:
         """Handle one WebUI query/action call from ``plugin.py``."""
         if self._closed:
@@ -1028,8 +1035,13 @@ class Bridge:
             elif op == 'upload.abort':
                 result = self._upload_abort(fields)
             elif op in WEB_ACTION_OPS:
-                async with self._write_lock:
-                    result = await self._rpc_dispatch(op, fields)
+                try:
+                    result = await asyncio.wait_for(
+                        self._locked_web_action(op, fields),
+                        timeout=WEB_ACTION_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise BridgeError('曲库写入繁忙或超时，请稍后重试。', 'busy') from exc
             else:
                 raise BridgeError(f'未知操作 {op!r}。', 'invalid')
         else:

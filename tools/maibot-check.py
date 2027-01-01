@@ -143,33 +143,81 @@ def make_midi(note_count: int) -> bytes:
 # ------------------------------------------------------------- git gate
 
 
-def check_git_hygiene(base: Optional[str]) -> None:
+def check_git_hygiene(base: Optional[str], run_git: Callable[..., subprocess.CompletedProcess] = git) -> None:
+    # Both modes also inspect untracked files so new files cannot hide outside
+    # adapters/maibot or tools/*maibot*.
+    untracked = run_git('ls-files', '--others', '--exclude-standard').stdout
     if base:
-        if git('cat-file', '-e', f'{base}^{{commit}}', check=False).returncode != 0:
+        if run_git('cat-file', '-e', f'{base}^{{commit}}', check=False).returncode != 0:
             raise SystemExit(f'maibot-check: unknown git base {base!r}')
-        protected_diff = git('diff', '--quiet', base, '--', *PROTECTED_PATHS, check=False)
+        # Compare from the merge-base rather than base's tip so core changes that
+        # landed on main after branching are not misattributed to this branch.
+        merge_base = run_git('merge-base', base, 'HEAD', check=False)
+        ref = merge_base.stdout.strip()
+        if merge_base.returncode != 0 or not ref:
+            raise SystemExit(f'maibot-check: no merge-base between {base!r} and HEAD')
+        protected_diff = run_git('diff', '--quiet', ref, '--', *PROTECTED_PATHS, check=False)
         if protected_diff.returncode not in (0, 1):
             raise SystemExit(f'maibot-check: git diff failed: {protected_diff.stderr}')
         if protected_diff.returncode == 1:
-            names = git('diff', '--name-only', '--no-renames', base, '--', *PROTECTED_PATHS).stdout.splitlines()
-            raise AssertionError('Core Zero-Touch 红线被违反（受保护路径相对 base 有改动）: ' + ', '.join(sorted(names)))
-        changed_text = git('diff', '--name-only', '--no-renames', base).stdout
+            names = run_git('diff', '--name-only', '--no-renames', ref, '--', *PROTECTED_PATHS).stdout.splitlines()
+            raise AssertionError('Core Zero-Touch 红线被违反（受保护路径相对 merge-base 有改动）: ' + ', '.join(sorted(names)))
+        changed_text = run_git('diff', '--name-only', '--no-renames', ref).stdout + untracked
     else:
-        protected_diff = git('diff', '--quiet', 'HEAD', '--', *PROTECTED_PATHS, check=False)
+        protected_diff = run_git('diff', '--quiet', 'HEAD', '--', *PROTECTED_PATHS, check=False)
         if protected_diff.returncode not in (0, 1):
             raise SystemExit(f'maibot-check: git diff failed: {protected_diff.stderr}')
         if protected_diff.returncode == 1:
-            names = git('diff', '--name-only', '--no-renames', 'HEAD', '--', *PROTECTED_PATHS).stdout.splitlines()
+            names = run_git('diff', '--name-only', '--no-renames', 'HEAD', '--', *PROTECTED_PATHS).stdout.splitlines()
             raise AssertionError('Core Zero-Touch 红线被违反（受保护路径有工作区改动）: ' + ', '.join(sorted(names)))
-        # Working-tree mode also inspects untracked files so new files cannot
-        # hide outside adapters/maibot or tools/*maibot*.
-        changed_text = git('diff', '--name-only', '--no-renames', 'HEAD').stdout
-        changed_text += git('ls-files', '--others', '--exclude-standard').stdout
+        changed_text = run_git('diff', '--name-only', '--no-renames', 'HEAD').stdout + untracked
     changed = sorted({line.strip().replace('\\', '/') for line in changed_text.splitlines() if line.strip()})
     blocked = [path for path in changed if is_protected(path)]
     assert not blocked, f'Core Zero-Touch 红线被违反: {blocked}'
     outside = [path for path in changed if not allowed_change(path)]
     assert not outside, f'改动超出 MaiBot 适配允许范围: {outside}'
+
+
+def check_git_hygiene_unit() -> None:
+    """Unit-test base-mode diff semantics without touching the real worktree."""
+    def make_fake(tracked: str = '', untracked: str = '', protected_dirty: bool = False) -> Callable[..., subprocess.CompletedProcess]:
+        def fake_git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+            del check
+            if args[0] == 'cat-file':
+                return subprocess.CompletedProcess(args, 0, '', '')
+            if args[0] == 'merge-base':
+                return subprocess.CompletedProcess(args, 0, 'merge-base-sha\n', '')
+            if args[0] == 'ls-files':
+                return subprocess.CompletedProcess(args, 0, untracked, '')
+            if args[:2] == ('diff', '--quiet'):
+                assert args[2] == 'merge-base-sha', args
+                return subprocess.CompletedProcess(args, 1 if protected_dirty else 0, '', '')
+            assert args[0] == 'diff' and 'merge-base-sha' in args, args
+            return subprocess.CompletedProcess(args, 0, tracked, '')
+        return fake_git
+
+    # Only branch-allowed paths relative to merge-base -> passes.
+    clean = make_fake(tracked='adapters/maibot/plugin.py\ntools/maibot-check.py\n')
+    check_git_hygiene('main', run_git=clean)
+
+    # Untracked files must be caught in --base mode too (protected and disallowed).
+    for bad in ('core/evil.js', 'notes.tmp'):
+        fake = make_fake(untracked=bad + '\n')
+        try:
+            check_git_hygiene('main', run_git=fake)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(f'--base mode missed untracked file: {bad}')
+
+    # Tracked protected diff relative to merge-base fails.
+    dirty = make_fake(protected_dirty=True)
+    try:
+        check_git_hygiene('main', run_git=dirty)
+    except AssertionError as exc:
+        assert 'Core Zero-Touch' in str(exc), exc
+    else:
+        raise AssertionError('protected merge-base diff was not rejected')
 
 
 # ----------------------------------------------------- archive & manifest
@@ -487,6 +535,24 @@ async def check_bridge(bridge_module: Any, tmp: Path, version: str) -> None:
         await raises(BridgeError, '未知后台任务', bridge.web_rpc('action', 'job.start', {'op': 'songs', 'fields': {}}))
         await raises(BridgeError, '未知查询', bridge.web_rpc('query', 'nope', {}))
         await raises(BridgeError, '未知操作', bridge.web_rpc('action', 'nope', {}))
+
+        # WebUI quick writes give up before the host 10s gateway cap instead of
+        # queueing indefinitely and executing after the gateway timed out.
+        assert 0 < bridge_module.WEB_ACTION_TIMEOUT_SECONDS < 10
+        original_timeout = bridge_module.WEB_ACTION_TIMEOUT_SECONDS
+        bridge_module.WEB_ACTION_TIMEOUT_SECONDS = 0.2
+        await bridge._write_lock.acquire()
+        try:
+            t0 = time.monotonic()
+            busy = await raises(BridgeError, '繁忙', bridge.web_rpc(
+                'action', 'config.save', {'patch': {'clearDcsynthToken': True}}))
+            assert busy.code == 'busy' and time.monotonic() - t0 < 2, (busy.code, time.monotonic() - t0)
+            assert bridge._write_lock.locked(), 'timed-out waiter must not steal the held lock'
+        finally:
+            bridge._write_lock.release()
+            bridge_module.WEB_ACTION_TIMEOUT_SECONDS = original_timeout
+        recovered = await bridge.web_rpc('action', 'config.save', {'patch': {'clearDcsynthToken': True}})
+        assert recovered['dcsynthTokenConfigured'] is False, recovered
 
         exported = await bridge.web_rpc('query', 'export.midi', {'id': EXAMPLE_ID})
         assert exported['name'].endswith('.mid')
@@ -978,6 +1044,7 @@ async def main() -> None:
     )
     args = parser.parse_args()
 
+    check_git_hygiene_unit()
     if not args.skip_hygiene:
         check_git_hygiene(args.base)
 
