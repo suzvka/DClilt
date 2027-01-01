@@ -245,6 +245,7 @@ class Bridge:
         self.active: set[asyncio.subprocess.Process] = set()
         self._chunks: dict[str, tuple[str, float]] = {}
         self._uploads: dict[str, dict[str, Any]] = {}
+        self._analyze_files: dict[str, Path] = {}
         self._payloads: dict[str, dict[str, Any]] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
         self._job_tasks: set[asyncio.Task[Any]] = set()
@@ -306,6 +307,12 @@ class Bridge:
                 except OSError:
                     pass
         self._uploads.clear()
+        for pending in list(self._analyze_files.values()):
+            try:
+                pending.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._analyze_files.clear()
         self._payloads.clear()
         self._chunks.clear()
         self._jobs.clear()
@@ -689,6 +696,17 @@ class Bridge:
         }
         return {'id': uid}
 
+    def _resolve_upload_file(self, path: Path) -> Path:
+        """Resolve a temp file and require a direct real file inside the uploads dir."""
+        upload_root = (self.home / 'uploads').resolve()
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError as exc:
+            raise BridgeError('上传的曲谱临时文件不存在。', 'not-found') from exc
+        if resolved.parent != upload_root or not resolved.is_file():
+            raise BridgeError('曲谱文件必须来自专用上传目录。', 'invalid')
+        return resolved
+
     def _prune_uploads(self) -> None:
         now = time.monotonic()
         for uid in [key for key, item in self._uploads.items() if item.get('expires', 0) <= now]:
@@ -749,7 +767,22 @@ class Bridge:
             except OSError:
                 pass
             raise BridgeError('曲谱文件为空。', 'invalid')
-        return self._start_job('analyze', {'file': str(path), 'name': name})
+        try:
+            resolved = self._resolve_upload_file(path)
+        except BridgeError:
+            path.unlink(missing_ok=True)
+            raise
+        token = uuid.uuid4().hex
+        self._analyze_files[token] = resolved
+        try:
+            return self._start_job('analyze', {'uploadToken': token, 'name': name})
+        except Exception:
+            self._analyze_files.pop(token, None)
+            try:
+                resolved.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def _upload_abort(self, fields: dict[str, Any]) -> dict[str, Any]:
         uid = fields.get('id')
@@ -860,21 +893,34 @@ class Bridge:
             raise BridgeError('后台任务参数应为 JSON 对象。', 'invalid')
         return self._start_job(job_op, job_fields)
 
+    async def _run_analyze_job(self, fields: dict[str, Any]) -> Any:
+        """Analyze only an upload.finish-registered file; clean up only that verified path."""
+        token = fields.get('uploadToken')
+        path = self._analyze_files.pop(token, None) if isinstance(token, str) else None
+        if path is None:
+            raise BridgeError('曲谱分析任务缺少已登记的上传文件。', 'invalid')
+        try:
+            real_path = self._resolve_upload_file(path)
+            name = str(fields.get('name') or path.name)
+            return await self._api('analyze', file=str(real_path), name=name)
+        finally:
+            try:
+                resolved = path.resolve()
+                if resolved.parent == (self.home / 'uploads').resolve():
+                    resolved.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     async def _run_job_op(self, op: str, fields: dict[str, Any]) -> Any:
         if op in ('segment.render', 'segment.predict'):
             return await self._api(op, body=fields.get('body') or {})
-        cleanup = fields.get('file') if op == 'analyze' else None
-        try:
-            if op in JOB_LOCKED_OPS:
-                async with self._write_lock:
-                    return await self._rpc_dispatch(op, fields)
-            return await self._rpc_dispatch(op, fields)
-        finally:
-            if isinstance(cleanup, str) and cleanup:
-                try:
-                    Path(cleanup).unlink(missing_ok=True)
-                except OSError:
-                    pass
+        if op == 'analyze':
+            async with self._write_lock:
+                return await self._run_analyze_job(fields)
+        if op in JOB_LOCKED_OPS:
+            async with self._write_lock:
+                return await self._rpc_dispatch(op, fields)
+        return await self._rpc_dispatch(op, fields)
 
     async def _run_job(self, ticket: str, op: str, fields: dict[str, Any]) -> None:
         job = self._jobs.get(ticket)
@@ -952,12 +998,6 @@ class Bridge:
             return await self._api('delete', id=fields.get('id'))
         if op == 'preview':
             return await self._api('preview', body=fields.get('body') or {})
-        if op == 'analyze':
-            file_path = fields.get('file')
-            if not isinstance(file_path, str) or file_path == '':
-                raise BridgeError('缺少曲谱文件。', 'invalid')
-            name = str(fields.get('name') or 'upload')
-            return await self._api('analyze', file=file_path, name=name)
         if op == 'canvases':
             return await self._api('canvases')
         if op == 'canvas.get':

@@ -50,6 +50,7 @@ ALLOWED_NEW_FILES = {
 }
 ALLOWED_MODIFIED_FILES = {
     'package.json', '.gitignore', '.github/workflows/test.yml',
+    '.github/workflows/publish-astrbot-plugin.yml',
     'README.md', 'INSTALL.md', 'AGENTS.md', 'CHANGELOG.md',
 }
 PARAMETER_KEYS = {
@@ -657,6 +658,54 @@ async def check_bridge(bridge_module: Any, tmp: Path, version: str) -> None:
             del bridge._api
         assert not list((home / 'uploads').iterdir()), 'cancelled analyze leaked temp file'
 
+        # Security regression: analyze must never read or delete arbitrary caller paths.
+        victim_outer = tmp / 'outside-victim.keep'
+        victim_outer.write_bytes(b'KEEP-OUTER')
+        victim_home = home / 'victim.keep'
+        victim_home.write_bytes(b'KEEP-HOME')
+        for kind in ('action', 'query'):
+            await raises(BridgeError, 'analyze', bridge.web_rpc(kind, 'analyze', {'file': str(victim_outer)}))
+        await raises(BridgeError, '未知后台任务', bridge.web_rpc('action', 'job.start', {
+            'op': 'analyze', 'fields': {'file': str(victim_outer), 'name': 'evil.mid'}}))
+        for forged in (
+            {'file': str(victim_outer), 'name': 'evil.mid'},
+            {'file': str(victim_home), 'uploadToken': 'forged-token', 'name': 'evil.mid'},
+        ):
+            await raises(BridgeError, '已登记的上传文件', bridge._run_job_op('analyze', forged))
+        try:
+            bridge._resolve_upload_file(home / 'uploads' / '..' / 'victim.keep')
+            raise AssertionError('traversal path outside uploads dir must be rejected')
+        except BridgeError as exc:
+            assert '专用上传目录' in str(exc), exc
+        link_path = home / 'uploads' / 'link.mid'
+        try:
+            link_path.symlink_to(victim_outer)
+        except OSError:
+            link_path = None
+        if link_path is not None:
+            try:
+                try:
+                    bridge._resolve_upload_file(link_path)
+                    raise AssertionError('symlink escaping uploads dir must be rejected')
+                except BridgeError as exc:
+                    assert '专用上传目录' in str(exc), exc
+            finally:
+                link_path.unlink(missing_ok=True)
+        assert victim_outer.read_bytes() == b'KEEP-OUTER' and victim_home.read_bytes() == b'KEEP-HOME'
+
+        # Failed parsing still removes only the bridge-owned temp upload file.
+        bad_upload = await bridge.web_rpc('action', 'upload.begin', {'name': 'bad.mid'})
+        await bridge.web_rpc('action', 'upload.chunk', {
+            'id': bad_upload['id'], 'data': base64.b64encode(b'\x00\x01\x02not-a-midi-file').decode('ascii')})
+        bad_finish = await bridge.web_rpc('action', 'upload.finish', {'id': bad_upload['id']})
+        bad_state = await poll_job(bridge, bad_finish['ticket'])
+        assert bad_state['state'] == 'failed', bad_state
+        assert not list((home / 'uploads').iterdir()), 'failed analyze leaked temp upload'
+        assert not bridge._analyze_files, 'analyze token registry must be drained'
+        assert victim_outer.is_file() and victim_home.is_file()
+        victim_home.unlink()
+        victim_outer.unlink()
+
         # Chunked request bodies: large JSON is staged in the bridge and resolved by op.
         big_patch = {'score': {'tracks': [{'id': 't1', 'notes': [
             {'id': f'n{i}', 'lyric': '汉' * 20} for i in range(1200)]}]}}
@@ -737,7 +786,7 @@ async def check_bridge(bridge_module: Any, tmp: Path, version: str) -> None:
             del bridge._api
     finally:
         await bridge.close()
-    for leftover in bridge._chunks, bridge._jobs, bridge._uploads, bridge._payloads:
+    for leftover in bridge._chunks, bridge._jobs, bridge._uploads, bridge._analyze_files, bridge._payloads:
         assert not leftover, 'bridge.close() must clear caches'
 
 

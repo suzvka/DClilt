@@ -13,13 +13,45 @@
 # notice, like the AstrBot mirror workflow.
 name: Publish MaiBot plugin mirror
 
+# Push runs only trigger on MaiBot-related paths (never on AstrBot-only commits).
+# Manual runs can uncheck `sync_mirror` to run tests and build without pushing.
 on:
   push:
     branches: [main]
+    paths:
+      - 'adapters/maibot/**'
+      - 'adapters/astrbot/node_runtime.py'
+      - 'adapters/astrbot/metadata.yaml'
+      - 'core/**'
+      - 'bin/**'
+      - 'web/**'
+      - 'skills/**'
+      - 'examples/**'
+      - 'package.json'
+      - 'INSTALL.md'
+      - 'CHANGELOG.md'
+      - 'LICENSE'
+      - 'tools/astrbot_plugin.py'
+      - 'tools/package-maibot.py'
+      - 'tools/build-maibot-web.mjs'
+      - 'tools/sync-version.mjs'
   workflow_dispatch:
+    inputs:
+      sync_mirror:
+        description: '同步 MaiBot 镜像仓 suzvka/maibot_plugin_dclilt（含对应 Release）'
+        type: boolean
+        default: true
+      version:
+        description: '可选：仅覆盖本次 MaiBot 包与 Release 的版本号（如 0.3.8），留空用默认版本'
+        type: string
+        default: ''
 
 permissions:
   contents: read
+
+concurrency:
+  group: publish-maibot-mirror
+  cancel-in-progress: false
 
 jobs:
   test:
@@ -47,11 +79,13 @@ jobs:
 
       - name: Build MaiBot plugin package
         id: package
+        env:
+          MAIBOT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           node tools/sync-version.mjs
-          version=$(node -p "require('./package.json').version")
-          python tools/package-maibot.py
+          version="${MAIBOT_VERSION:-$(node -p "require('./package.json').version")}"
+          python tools/package-maibot.py --version "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Verify MaiBot package layout
@@ -69,6 +103,7 @@ jobs:
           test ! -e out/config.toml || { echo "::error::config.toml must not ship"; exit 1; }
 
       - name: Publish to MaiBot plugin mirror
+        if: ${{ github.event_name == 'push' || inputs.sync_mirror }}
         env:
           MIRROR_TOKEN: ${{ secrets.MAIBOT_PLUGIN_PUSH_TOKEN }}
           VERSION: ${{ steps.package.outputs.version }}
@@ -104,6 +139,7 @@ jobs:
           echo "MIRROR_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Create GitHub Release for new version
+        if: ${{ github.event_name == 'push' || inputs.sync_mirror }}
         env:
           GH_TOKEN: ${{ secrets.MAIBOT_PLUGIN_PUSH_TOKEN }}
           VERSION: ${{ steps.package.outputs.version }}

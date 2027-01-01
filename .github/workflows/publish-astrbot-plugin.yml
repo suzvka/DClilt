@@ -12,12 +12,44 @@
 #     plugin market publish page (https://cloud.astrbot.app/publish) parses,
 #     when the ASTRBOT_PLUGIN_PUSH_TOKEN secret is set (a token with write
 #     access to that repository).
+#
+# Push runs only trigger on AstrBot-related paths (never on adapters/maibot-only
+# commits). Manual runs pick `sync_branch` / `sync_mirror` explicitly; leaving
+# both unchecked runs tests and the package build without pushing anything.
 name: Publish AstrBot plugin branch
 
 on:
   push:
     branches: [main]
+    paths:
+      - 'adapters/astrbot/**'
+      - 'core/**'
+      - 'bin/**'
+      - 'web/**'
+      - 'skills/**'
+      - 'examples/**'
+      - 'index.js'
+      - 'client.js'
+      - 'dsh-schema.js'
+      - 'package.json'
+      - 'INSTALL.md'
+      - 'CHANGELOG.md'
+      - 'LICENSE'
+      - 'tools/astrbot_plugin.py'
+      - 'tools/package-astrbot.py'
+      - 'tools/install-astrbot.py'
+      - 'tools/build-web.mjs'
+      - 'tools/sync-version.mjs'
   workflow_dispatch:
+    inputs:
+      sync_branch:
+        description: '同步本仓 astrbot-plugin 分支'
+        type: boolean
+        default: true
+      sync_mirror:
+        description: '同步 AstrBot 镜像仓 suzvka/astrbot_plugin_dclilt'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -53,14 +85,14 @@ jobs:
         run: python tools/package-astrbot.py
 
       - name: Publish astrbot-plugin branch
+        if: ${{ github.event_name == 'push' || inputs.sync_branch }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PLUGIN_REPO_TOKEN: ${{ secrets.ASTRBOT_PLUGIN_PUSH_TOKEN }}
         run: |
           set -euo pipefail
-          rm -rf out && mkdir out
-          python -c "import zipfile; zipfile.ZipFile('astrbot_plugin_dclilt.zip').extractall('out')"
-          cd out
+          rm -rf out-branch && mkdir out-branch
+          python -c "import zipfile; zipfile.ZipFile('astrbot_plugin_dclilt.zip').extractall('out-branch')"
+          cd out-branch
           git init -q -b astrbot-plugin
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -68,9 +100,24 @@ jobs:
           git commit -q -m "chore: publish astrbot plugin ${GITHUB_SHA::7}"
           git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
             HEAD:refs/heads/astrbot-plugin
-          if [ -n "${PLUGIN_REPO_TOKEN:-}" ]; then
-            git push -f "https://x-access-token:${PLUGIN_REPO_TOKEN}@github.com/suzvka/astrbot_plugin_dclilt.git" \
-              HEAD:refs/heads/main
-          else
+
+      - name: Publish AstrBot plugin mirror
+        if: ${{ github.event_name == 'push' || inputs.sync_mirror }}
+        env:
+          PLUGIN_REPO_TOKEN: ${{ secrets.ASTRBOT_PLUGIN_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PLUGIN_REPO_TOKEN:-}" ]; then
             echo "::notice::ASTRBOT_PLUGIN_PUSH_TOKEN is not set; skipped mirroring to suzvka/astrbot_plugin_dclilt"
+            exit 0
           fi
+          rm -rf out-mirror && mkdir out-mirror
+          python -c "import zipfile; zipfile.ZipFile('astrbot_plugin_dclilt.zip').extractall('out-mirror')"
+          cd out-mirror
+          git init -q -b main
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -q -m "chore: publish astrbot plugin ${GITHUB_SHA::7}"
+          git push -f "https://x-access-token:${PLUGIN_REPO_TOKEN}@github.com/suzvka/astrbot_plugin_dclilt.git" \
+            HEAD:refs/heads/main

@@ -28,8 +28,8 @@ MAX_HTML_BYTES = 2 * 1024 * 1024
 SEMVER = re.compile(r'^\d+\.\d+\.\d+$')
 
 
-def release_version() -> str:
-    version = astrbot_plugin.release_version()
+def release_version(override: str = '') -> str:
+    version = override or astrbot_plugin.release_version()
     if not SEMVER.fullmatch(version):
         raise SystemExit(f'MaiBot manifest requires a three-part version, got {version!r}')
     return version
@@ -54,8 +54,8 @@ def manifest_bytes(version: str) -> bytes:
     return (json.dumps(manifest, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
 
 
-def entries(node: str = 'node') -> list:
-    version = release_version()
+def entries(node: str = 'node', version_override: str = '') -> list:
+    version = release_version(version_override)
     builder = []
     add = lambda name, data: builder.append(astrbot_plugin.entry(name, data))
 
@@ -101,12 +101,12 @@ def entries(node: str = 'node') -> list:
     return builder
 
 
-def build_zip(out_dir: Path = OUT_DIR, node: str = 'node') -> tuple[Path, int]:
-    version = release_version()
+def build_zip(out_dir: Path = OUT_DIR, node: str = 'node', version_override: str = '') -> tuple[Path, int]:
+    version = release_version(version_override)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f'dclilt-maibot-{version}.zip'
-    built = entries(node)
+    built = entries(node, version_override=version)
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as package:
         for info, data in built:
             package.writestr(info, data)
@@ -114,7 +114,11 @@ def build_zip(out_dir: Path = OUT_DIR, node: str = 'node') -> tuple[Path, int]:
 
 
 def main() -> None:
-    out, count = build_zip()
+    import argparse
+    parser = argparse.ArgumentParser(description='Build the DClilt MaiBot plugin zip.')
+    parser.add_argument('--version', default='', help='override the release version for MaiBot-only releases')
+    args = parser.parse_args()
+    out, count = build_zip(version_override=args.version)
     print(f'{out.relative_to(ROOT)}: {count} files, {out.stat().st_size} bytes')
 
 
