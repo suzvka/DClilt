@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "suzvka.dclilt",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "name": "DClilt 歌声合成与作曲",
   "description": "曲库学习、画布作曲、歌声合成与乐谱编辑器；合成产出音频文件并交付路径，消息发送交由宿主或上层插件处理。",
   "plugin_type": "media",

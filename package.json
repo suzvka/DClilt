@@ -1,6 +1,6 @@
 {
   "name": "dsh-dclilt",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "SVS singing for chat agents: learn a MIDI score into a local song library, then let an agent inspect, edit and sing it. DeepSeek Harness is one adapter; the core is host-neutral.",
   "keywords": [
     "svs",
@@ -101,7 +101,7 @@
   },
   "engines": {
     "node": ">=22.19",
-    "dsh": ">=0.2.0-rc.2 <0.4.0-0"
+    "dsh": ">=0.2.0-rc.2 <0.5.0-0"
   },
   "devDependencies": {
     "esbuild": "^0.25.12",

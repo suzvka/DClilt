@@ -14,6 +14,8 @@ DClilt 是给聊天 agent 用的歌声合成（SVS）插件：把 MIDI 曲谱学
 
 用户没说是哪个宿主时，先检查环境；仍无法判断就问一句。
 
+只处理当前宿主的安装与更新：仅放宽某一宿主兼容性声明的版本变更不影响其他宿主的运行时，不要因此建议或引导其他宿主的用户升级、重装。
+
 ## 0. 硬前置
 
 ```sh
@@ -144,7 +146,7 @@ python DClilt/tools/install-astrbot.py
 
 ## 3. DeepSeek Harness (DSH)
 
-前置：环境里有 `dsh` 命令，Node.js ≥ 22.19；支持 DSH 0.2.0+（含 0.3.0，见 `package.json` 的 `engines.dsh`）。
+前置：环境里有 `dsh` 命令，Node.js ≥ 22.19；`engines.dsh` 为 `>=0.2.0-rc.2 <0.5.0-0`（覆盖 DSH 0.2.x、0.3.x、0.4.x）。已在 0.2/0.3 正常使用的用户无需为适配 0.4 升级插件。
 
 ```sh
 dsh plugin --profile web add dsh-dclilt
