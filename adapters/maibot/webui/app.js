@@ -15,7 +15,6 @@ import '../../../web/svs-panel.js'
 
 const MAX_INFLIGHT = 2
 const MAX_PAYLOAD_JSON_BYTES = 44000
-const CHUNKED_RESULT_LIMIT = 200000
 const UPLOAD_CHUNK_BYTES = 24000
 const JOB_POLL_MS = 600
 
@@ -50,16 +49,6 @@ function schedule(task) {
   })
 }
 
-function encodeBase64Utf8(text) {
-  const bytes = new TextEncoder().encode(text)
-  let binary = ''
-  const step = 0x8000
-  for (let index = 0; index < bytes.length; index += step) {
-    binary += String.fromCharCode(...bytes.subarray(index, index + step))
-  }
-  return btoa(binary)
-}
-
 function bytesToBase64(bytes) {
   let binary = ''
   const step = 0x8000
@@ -83,17 +72,16 @@ function abortError(signal) {
   return error
 }
 
-async function rpc(op, fields = {}, kind = 'action') {
+async function transmit(op, payload, kind) {
   const bridge = window.maibot
   if (bridge === undefined) throw new Error('MaiBot 没有注入插件页面的 maibot 桥接')
-  const json = JSON.stringify(fields ?? {})
-  const byteLength = new TextEncoder().encode(json).length
-  if (byteLength > MAX_PAYLOAD_JSON_BYTES) {
-    throw new Error(`请求数据过大（${byteLength} 字节，上限 ${MAX_PAYLOAD_JSON_BYTES}）：${op}`)
-  }
-  const args = { op, payload: encodeBase64Utf8(json) }
+  const args = { op, payload }
   const call = () => (kind === 'query' ? bridge.query('q', args) : bridge.action('a', args))
   const result = await schedule(call)
+  if (result !== null && typeof result === 'object' && result.__dcliltError) {
+    const detail = result.__dcliltError
+    throw new Error(typeof detail?.message === 'string' && detail.message !== '' ? detail.message : '请求失败')
+  }
   if (result !== null && typeof result === 'object' && typeof result.__chunked === 'string') {
     const parts = []
     let cursor = 0
@@ -110,22 +98,24 @@ async function rpc(op, fields = {}, kind = 'action') {
   return result
 }
 
-async function uploadScore(file, name) {
-  if (!file || typeof file.arrayBuffer !== 'function') throw new Error('缺少曲谱文件')
-  const fileName = String(name || file.name || 'upload.mid')
-  const bytes = new Uint8Array(await file.arrayBuffer())
-  const started = await rpc('upload.begin', { name: fileName }, 'action')
+async function rpc(op, fields = {}, kind = 'action') {
+  const bytes = new TextEncoder().encode(JSON.stringify(fields ?? {}))
+  if (bytes.length <= MAX_PAYLOAD_JSON_BYTES) return transmit(op, bytesToBase64(bytes), kind)
+  // Large bodies exceed the host's per-call argument cap; stage them in the
+  // bridge in chunks and send a short reference with the real op.
+  const started = await rpc('payload.begin', {}, 'action')
   const id = started?.id
-  if (typeof id !== 'string' || id === '') throw new Error('上传初始化失败')
+  if (typeof id !== 'string' || id === '') throw new Error('大请求初始化失败')
   try {
     for (let offset = 0; offset < bytes.length; offset += UPLOAD_CHUNK_BYTES) {
       const part = bytes.subarray(offset, Math.min(bytes.length, offset + UPLOAD_CHUNK_BYTES))
-      await rpc('upload.chunk', { id, data: bytesToBase64(part) }, 'action')
+      await rpc('payload.chunk', { id, data: bytesToBase64(part) }, 'action')
     }
-    return await rpc('upload.finish', { id }, 'action')
+    const ref = bytesToBase64(new TextEncoder().encode(JSON.stringify({ __payloadRef: id })))
+    return await transmit(op, ref, kind)
   } catch (error) {
     try {
-      await rpc('upload.abort', { id }, 'action')
+      await rpc('payload.cancel', { id }, 'action')
     } catch {
       // best-effort cleanup
     }
@@ -133,11 +123,7 @@ async function uploadScore(file, name) {
   }
 }
 
-async function runJob(op, body, signal) {
-  if (signal?.aborted) throw abortError(signal)
-  const started = await rpc(op, { body }, 'action')
-  const ticket = started?.ticket
-  if (typeof ticket !== 'string' || ticket === '') throw new Error('后台任务未返回任务凭证')
+async function pollTicket(ticket, signal) {
   let stopped = false
   const onAbort = () => {
     stopped = true
@@ -159,13 +145,47 @@ async function runJob(op, body, signal) {
   }
 }
 
+async function callSlow(op, fields = {}, signal) {
+  if (signal?.aborted) throw abortError(signal)
+  const started = await rpc('job.start', { op, fields }, 'action')
+  const ticket = started?.ticket
+  if (typeof ticket !== 'string' || ticket === '') throw new Error('后台任务未返回任务凭证')
+  return pollTicket(ticket, signal)
+}
+
+async function uploadScore(file, name) {
+  if (!file || typeof file.arrayBuffer !== 'function') throw new Error('缺少曲谱文件')
+  const fileName = String(name || file.name || 'upload.mid')
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  const started = await rpc('upload.begin', { name: fileName }, 'action')
+  const id = started?.id
+  if (typeof id !== 'string' || id === '') throw new Error('上传初始化失败')
+  try {
+    for (let offset = 0; offset < bytes.length; offset += UPLOAD_CHUNK_BYTES) {
+      const part = bytes.subarray(offset, Math.min(bytes.length, offset + UPLOAD_CHUNK_BYTES))
+      await rpc('upload.chunk', { id, data: bytesToBase64(part) }, 'action')
+    }
+    const startedAnalysis = await rpc('upload.finish', { id }, 'action')
+    const ticket = startedAnalysis?.ticket
+    if (typeof ticket !== 'string' || ticket === '') throw new Error('曲谱分析任务未返回任务凭证')
+    return await pollTicket(ticket)
+  } catch (error) {
+    try {
+      await rpc('upload.abort', { id }, 'action')
+    } catch {
+      // best-effort cleanup
+    }
+    throw error
+  }
+}
+
 const transport = {
   capabilities: () => rpc('capabilities', {}, 'query'),
   listSongs: () => rpc('songs', {}, 'query'),
   getSong: (id) => rpc('song', { id }, 'query'),
   analyze: (file, name) => uploadScore(file, name),
-  preview: (body) => rpc('preview', { body }, 'action'),
-  createSong: (body) => rpc('create', { body }, 'action'),
+  preview: (body) => callSlow('preview', { body }),
+  createSong: (body) => callSlow('create', { body }),
   updateSong: (id, patch) => rpc('edit', { id, patch }, 'action'),
   deleteSong: (id) => rpc('delete', { id }, 'action'),
   exportSong: async (id) => {
@@ -177,22 +197,22 @@ const transport = {
   saveCanvas: (key, patch) => rpc('canvas.save', { key, patch }, 'action'),
   saveSongScore: (id, patch) => rpc('score.save', { id, patch }, 'action'),
   renderSegment: async (body, options = {}) => {
-    const value = await runJob('segment.render', body, options?.signal)
+    const value = await callSlow('segment.render', { body }, options?.signal)
     return { bytes: base64Bytes(value?.base64), offsetSec: Number(value?.offsetSec) || 0 }
   },
   predictDurations: async (body, options = {}) => {
-    const value = await runJob('segment.predict', body, options?.signal)
+    const value = await callSlow('segment.predict', { body }, options?.signal)
     return Array.isArray(value?.durations) ? value.durations : null
   },
   getConfig: () => rpc('config.get', {}, 'query'),
   saveConfig: (patch) => rpc('config.save', { patch }, 'action'),
-  listVoicebanks: (providerId) => rpc('voicebanks', providerId ? { providerId } : {}, 'query'),
-  getLexicon: (language) => rpc('lexicon', language ? { language } : {}, 'query'),
-  providerUsage: (providerId) => rpc('usage', providerId ? { providerId } : {}, 'query'),
+  listVoicebanks: (providerId) => callSlow('voicebanks', providerId ? { providerId } : {}),
+  getLexicon: (language) => callSlow('lexicon', language ? { language } : {}),
+  providerUsage: (providerId) => callSlow('usage', providerId ? { providerId } : {}),
   mediaUsage: () => rpc('media.usage', {}, 'query'),
   clearMediaCache: () => rpc('media.clear', {}, 'action'),
   runtimeStatus: () => rpc('runtime.status', {}, 'query'),
-  ensureRuntime: () => rpc('runtime.ensure', {}, 'action'),
+  ensureRuntime: () => callSlow('runtime.ensure', {}),
 }
 
 const panel = document.getElementById('panel')

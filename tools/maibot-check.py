@@ -5,7 +5,7 @@ The check rebuilds ``.out/maibot/dclilt-maibot-<version>.zip`` via
 ``tools/package-maibot.py`` and exercises the unpacked plugin with the real
 ``maibot-plugin-sdk`` (>= 2.24) and the bundled Node core.
 
-Run: python tools/maibot-check.py [--base <git ref>]
+Run: python tools/maibot-check.py [--base <git ref>] [--skip-hygiene]
 """
 
 import argparse
@@ -99,6 +99,15 @@ async def wait_until(predicate: Callable[[], bool], timeout: float = 30.0, inter
             return
         await asyncio.sleep(interval)
     raise AssertionError('timed out waiting for condition')
+
+
+async def poll_job(bridge: Any, ticket: str, timeout: float = 10.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while True:
+        state = await bridge.web_rpc('query', 'job.poll', {'ticket': ticket})
+        if state.get('state') != 'running' or time.monotonic() >= deadline:
+            return state
+        await asyncio.sleep(0.05)
 
 
 def metadata_version() -> str:
@@ -327,7 +336,9 @@ def check_static_red_lines(folder: Path) -> None:
 def check_sdk_contract(folder: Path, manifest: dict, catalog: list, sdk: tuple) -> tuple[Any, Any, dict]:
     maibot_sdk, MaiBotPlugin, PluginContext, PluginPaths, collect_components, config_api = sdk
     extract_plugin_config_version, validate_plugin_config = config_api
-    assert tuple(int(part) for part in maibot_sdk.__version__.split('.')[:2]) >= (2, 24), maibot_sdk.__version__
+    sdk_parts = tuple(int(part) for part in maibot_sdk.__version__.split('.')[:3])
+    sdk_parts = (sdk_parts + (0, 0, 0))[:3]
+    assert (2, 24, 0) <= sdk_parts <= (2, 24, 99), maibot_sdk.__version__
 
     module, bridge_module = load_plugin(folder)
     assert callable(getattr(module, 'create_plugin', None)), 'plugin.py must define create_plugin()'
@@ -464,10 +475,16 @@ async def check_bridge(bridge_module: Any, tmp: Path, version: str) -> None:
         assert cleared_token['dcsynthTokenConfigured'] is False, cleared_token
         rt_status = await bridge.web_rpc('query', 'runtime.status', {})
         assert rt_status['ok'] is True and Path(rt_status['node']).is_file(), rt_status
-        rt_ensured = await bridge.web_rpc('action', 'runtime.ensure', {})
+        started_ensure = await bridge.web_rpc('action', 'job.start', {'op': 'runtime.ensure', 'fields': {}})
+        ensured_state = await poll_job(bridge, started_ensure['ticket'])
+        assert ensured_state['state'] == 'done', ensured_state
+        rt_ensured = ensured_state['value']
         assert rt_ensured['ok'] is True and Path(rt_ensured['node']).is_file(), rt_ensured
         await raises(BridgeError, '未知查询', bridge.web_rpc('query', 'upload.begin', {}))
         await raises(BridgeError, '未知操作', bridge.web_rpc('action', 'song', {'id': EXAMPLE_ID}))
+        await raises(BridgeError, '未知查询', bridge.web_rpc('query', 'lexicon', {}))
+        await raises(BridgeError, '未知操作', bridge.web_rpc('action', 'preview', {'body': {}}))
+        await raises(BridgeError, '未知后台任务', bridge.web_rpc('action', 'job.start', {'op': 'songs', 'fields': {}}))
         await raises(BridgeError, '未知查询', bridge.web_rpc('query', 'nope', {}))
         await raises(BridgeError, '未知操作', bridge.web_rpc('action', 'nope', {}))
 
@@ -521,7 +538,11 @@ async def check_bridge(bridge_module: Any, tmp: Path, version: str) -> None:
             reply = await bridge.web_rpc('action', 'upload.chunk', {'id': upload_id, 'data': encoded})
             received = reply['received']
         assert received == len(data) and list((home / 'uploads').iterdir()), 'upload temp file missing'
-        analyzed = await bridge.web_rpc('action', 'upload.finish', {'id': upload_id, 'name': 'fixture.mid'})
+        finish_reply = await bridge.web_rpc('action', 'upload.finish', {'id': upload_id, 'name': 'fixture.mid'})
+        assert set(finish_reply) == {'ticket'}, finish_reply
+        analyzed_state = await poll_job(bridge, finish_reply['ticket'])
+        assert analyzed_state['state'] == 'done', analyzed_state
+        analyzed = analyzed_state['value']
         assert analyzed['bytes'] == len(data) and analyzed['sha256'] == hashlib.sha256(data).hexdigest(), analyzed
         assert analyzed['candidates'], 'analyze must return at least one candidate'
         assert not list((home / 'uploads').iterdir()), 'upload temp file leak'
@@ -534,6 +555,77 @@ async def check_bridge(bridge_module: Any, tmp: Path, version: str) -> None:
         await raises(BridgeError, '上传分片过大', bridge.web_rpc(
             'action', 'upload.chunk', {'id': oversized['id'], 'data': 'A' * 40_001}))
         await bridge.web_rpc('action', 'upload.abort', {'id': oversized['id']})
+        empty = await bridge.web_rpc('action', 'upload.begin', {'name': 'empty.mid'})
+        await raises(BridgeError, '曲谱文件为空', bridge.web_rpc('action', 'upload.finish', {'id': empty['id']}))
+        assert not list((home / 'uploads').iterdir()), 'empty upload leak'
+        stale = await bridge.web_rpc('action', 'upload.begin', {'name': 'stale.mid'})
+        await bridge.web_rpc('action', 'upload.chunk', {
+            'id': stale['id'], 'data': base64.b64encode(b'MThd').decode('ascii')})
+        bridge._uploads[stale['id']]['expires'] = 0
+        await bridge.web_rpc('action', 'upload.begin', {'name': 'prune.mid'})
+        assert stale['id'] not in bridge._uploads, 'stale upload must be pruned on begin'
+        while len(bridge._uploads) < bridge_module.MAX_UPLOAD_SESSIONS:
+            await bridge.web_rpc('action', 'upload.begin', {'name': 'fill.mid'})
+        await raises(BridgeError, '上传会话过多', bridge.web_rpc('action', 'upload.begin', {'name': 'overflow.mid'}))
+        for upload_key in list(bridge._uploads):
+            await bridge.web_rpc('action', 'upload.abort', {'id': upload_key})
+        assert not list((home / 'uploads').iterdir()), 'pruned upload leak'
+
+        # A cancelled analyze job must still clean up its temp upload file.
+        async def slow_analyze(op: str, **fields_arg: Any) -> Any:
+            assert op == 'analyze' and fields_arg.get('name') == 'cancel.mid', (op, fields_arg)
+            await asyncio.sleep(30)
+            raise AssertionError('cancelled analyze should not finish')
+
+        pending_upload = await bridge.web_rpc('action', 'upload.begin', {'name': 'cancel.mid'})
+        await bridge.web_rpc('action', 'upload.chunk', {
+            'id': pending_upload['id'], 'data': base64.b64encode(b'MThd').decode('ascii')})
+        bridge._api = slow_analyze
+        try:
+            analyse_reply = await bridge.web_rpc('action', 'upload.finish', {'id': pending_upload['id']})
+            analyse_ticket = analyse_reply['ticket']
+            await asyncio.sleep(0.05)
+            await bridge.web_rpc('action', 'job.cancel', {'ticket': analyse_ticket})
+            await wait_until(lambda: bridge._jobs[analyse_ticket]['task'].done(), timeout=2)
+        finally:
+            del bridge._api
+        assert not list((home / 'uploads').iterdir()), 'cancelled analyze leaked temp file'
+
+        # Chunked request bodies: large JSON is staged in the bridge and resolved by op.
+        big_patch = {'score': {'tracks': [{'id': 't1', 'notes': [
+            {'id': f'n{i}', 'lyric': '汉' * 20} for i in range(1200)]}]}}
+        big_fields = {'id': EXAMPLE_ID, 'patch': big_patch}
+        big_json = json.dumps(big_fields, ensure_ascii=False).encode('utf-8')
+        assert len(big_json) > 44_000
+
+        async def fake_save(op: str, **fields_arg: Any) -> Any:
+            assert op == 'score.save' and fields_arg == big_fields, (op, sorted(fields_arg))
+            return {'saved': True}
+
+        bridge._api = fake_save
+        try:
+            blob_started = await bridge.web_rpc('action', 'payload.begin', {})
+            blob_id = blob_started['id']
+            received_blob = 0
+            for offset in range(0, len(big_json), UPLOAD_CHUNK_BYTES):
+                piece = big_json[offset:offset + UPLOAD_CHUNK_BYTES]
+                piece_reply = await bridge.web_rpc('action', 'payload.chunk', {
+                    'id': blob_id, 'data': base64.b64encode(piece).decode('ascii')})
+                received_blob = piece_reply['received']
+            assert received_blob == len(big_json)
+            saved = await bridge.web_rpc('action', 'score.save', {'__payloadRef': blob_id})
+            assert saved == {'saved': True}, saved
+            assert blob_id not in bridge._payloads, 'payload blob must be consumed once'
+        finally:
+            del bridge._api
+        await raises(BridgeError, '大请求数据不存在', bridge.web_rpc(
+            'action', 'score.save', {'__payloadRef': 'missing'}))
+        blobs = [await bridge.web_rpc('action', 'payload.begin', {})
+                 for _ in range(bridge_module.MAX_PAYLOAD_SESSIONS)]
+        await raises(BridgeError, '大请求会话过多', bridge.web_rpc('action', 'payload.begin', {}))
+        for item in blobs:
+            assert await bridge.web_rpc('action', 'payload.cancel', {'id': item['id']}) == {}
+        assert not bridge._payloads
 
         # Long render jobs use tickets: immediate return, poll, cancel kills task.
         async def fake_job(op: str, **fields: Any) -> Any:
@@ -543,12 +635,16 @@ async def check_bridge(bridge_module: Any, tmp: Path, version: str) -> None:
             if op == 'segment.predict':
                 await asyncio.sleep(30)
                 return {'durations': [1.0, 2.0]}
+            if op == 'preview':
+                assert fields == {'body': {'sha256': 'a' * 64, 'candidateId': 'c1'}}, fields
+                return {'preview': True}
             raise AssertionError(op)
 
         bridge._api = fake_job
         try:
             t0 = time.monotonic()
-            ticket_reply = await bridge.web_rpc('action', 'segment.render', {'body': {'notes': []}})
+            ticket_reply = await bridge.web_rpc('action', 'job.start', {
+                'op': 'segment.render', 'fields': {'body': {'notes': []}}})
             assert set(ticket_reply) == {'ticket'} and time.monotonic() - t0 < 0.3, ticket_reply
             ticket = ticket_reply['ticket']
             state: dict[str, Any] = {}
@@ -558,7 +654,12 @@ async def check_bridge(bridge_module: Any, tmp: Path, version: str) -> None:
                     break
                 await asyncio.sleep(0.05)
             assert state['state'] == 'done' and state['value']['offsetSec'] == 1.5, state
-            cancel_reply = await bridge.web_rpc('action', 'segment.predict', {'body': {}})
+            started_preview = await bridge.web_rpc('action', 'job.start', {
+                'op': 'preview', 'fields': {'body': {'sha256': 'a' * 64, 'candidateId': 'c1'}}})
+            preview_state = await poll_job(bridge, started_preview['ticket'])
+            assert preview_state['state'] == 'done' and preview_state['value'] == {'preview': True}, preview_state
+            cancel_reply = await bridge.web_rpc('action', 'job.start', {
+                'op': 'segment.predict', 'fields': {'body': {}}})
             cancel_ticket = cancel_reply['ticket']
             await asyncio.sleep(0.05)
             assert await bridge.web_rpc('action', 'job.cancel', {'ticket': cancel_ticket}) == {}
@@ -570,7 +671,7 @@ async def check_bridge(bridge_module: Any, tmp: Path, version: str) -> None:
             del bridge._api
     finally:
         await bridge.close()
-    for leftover in bridge._chunks, bridge._jobs, bridge._uploads:
+    for leftover in bridge._chunks, bridge._jobs, bridge._uploads, bridge._payloads:
         assert not leftover, 'bridge.close() must clear caches'
 
 
@@ -653,15 +754,35 @@ async def check_plugin(folder: Path, tmp: Path, plugin_module: Any, default_conf
         assert EXAMPLE_ID in {song['id'] for song in songs['songs']}, songs
         config = await plugin.webui_query(op='config.get', payload='')
         assert 'dcsynthToken' not in config, config
-        await raises(RuntimeError, '未知查询', plugin.webui_query(op='upload.begin', payload=''))
-        await raises(RuntimeError, '未知操作', plugin.webui_action(op='song', payload=b64_fields({'id': EXAMPLE_ID})))
-        await raises(ValueError, '缺少 op', plugin.webui_query(op='', payload=''))
-        await raises(ValueError, 'Base64', plugin.webui_query(op='songs', payload='%%%not-base64'))
-        await raises(ValueError, 'JSON 对象', plugin.webui_query(
-            op='songs', payload=base64.b64encode(b'[1, 2]').decode('ascii')))
+
+        async def web_error(kind: str, op: str, payload: str) -> dict[str, Any]:
+            call = plugin.webui_query if kind == 'query' else plugin.webui_action
+            envelope = await call(op=op, payload=payload)
+            assert isinstance(envelope, dict) and set(envelope) == {'__dcliltError'}, envelope
+            detail = envelope['__dcliltError']
+            assert isinstance(detail.get('code'), str) and detail.get('code'), detail
+            assert isinstance(detail.get('message'), str) and detail.get('message'), detail
+            return detail
+
+        for kind, op, payload, needle in (
+            ('query', 'upload.begin', '', '未知查询'),
+            ('action', 'song', b64_fields({'id': EXAMPLE_ID}), '未知操作'),
+            ('query', '', '', '缺少 op'),
+            ('query', 'songs', '%%%not-base64', 'Base64'),
+            ('query', 'songs', base64.b64encode(b'[1, 2]').decode('ascii'), 'JSON 对象'),
+            ('action', 'job.start', b64_fields({'op': 'songs', 'fields': {}}), '未知后台任务'),
+            ('query', 'lexicon', '', '未知查询'),
+        ):
+            detail = await web_error(kind, op, payload)
+            assert needle in detail['message'], (kind, op, detail)
+            assert detail['code'] == 'invalid', detail
         began = await plugin.webui_action(op='upload.begin', payload=b64_fields({'name': 'x.mid'}))
         await plugin.webui_action(op='upload.abort', payload=b64_fields({'id': began['id']}))
         assert not list((plugin_home / 'uploads').iterdir()), 'abort via API leaked upload file'
+        empty_upload = await plugin.webui_action(op='upload.begin', payload=b64_fields({'name': 'empty.mid'}))
+        empty_reply = await plugin.webui_action(op='upload.finish', payload=b64_fields({'id': empty_upload['id']}))
+        assert empty_reply['__dcliltError']['code'] == 'invalid', empty_reply
+        assert '曲谱文件为空' in empty_reply['__dcliltError']['message'], empty_reply
 
         # Enable the offline mock synth through the WebUI API, then submit svs_sing.
         mock_config = await plugin.webui_action(op='config.save', payload=b64_fields({
@@ -729,6 +850,14 @@ async def check_plugin(folder: Path, tmp: Path, plugin_module: Any, default_conf
         plugin.set_plugin_config(writes)
         await plugin.on_config_update('self', plugin.get_plugin_config_data(), '1.0.0')
         assert plugin._bridge.wait_ms == 30_000 and plugin._bridge.node_path == ''
+        assert plugin._bridge._node_info is not None, 'on_load must probe a Node binary'
+        node_before = plugin._bridge._node_info['node']
+        plugin.set_plugin_config({**writes, 'bridge': {**writes['bridge'], 'node_path': node_before}})
+        await plugin.on_config_update('self', plugin.get_plugin_config_data(), '1.0.0')
+        assert plugin._bridge.node_path == node_before and plugin._bridge._node_info is None
+        plugin.set_plugin_config(writes)
+        await plugin.on_config_update('self', plugin.get_plugin_config_data(), '1.0.0')
+        assert plugin._bridge.node_path == '' and plugin._bridge._node_info is None
 
         # With writes allowed, canvas sessions stay isolated per stream_id (overlong ids is hashed).
         loaded = await plugin.tool_svs_canvas(stream_id='stream:A', action='load', songId=EXAMPLE_ID)
@@ -809,7 +938,8 @@ async def check_plugin(folder: Path, tmp: Path, plugin_module: Any, default_conf
         plugin._bridge._api = fake_jobs
         try:
             t0 = time.monotonic()
-            started = await plugin.webui_action(op='segment.render', payload=b64_fields({'body': {}}))
+            started = await plugin.webui_action(op='job.start', payload=b64_fields({
+                'op': 'segment.render', 'fields': {'body': {}}}))
             assert set(started) == {'ticket'} and time.monotonic() - t0 < 0.3, started
             state: dict[str, Any] = {}
             for _ in range(100):
@@ -818,7 +948,8 @@ async def check_plugin(folder: Path, tmp: Path, plugin_module: Any, default_conf
                     break
                 await asyncio.sleep(0.05)
             assert state['state'] == 'done' and state['value']['offsetSec'] == 0.5, state
-            started_cancel = await plugin.webui_action(op='segment.predict', payload=b64_fields({'body': {}}))
+            started_cancel = await plugin.webui_action(op='job.start', payload=b64_fields({
+                'op': 'segment.predict', 'fields': {'body': {}}}))
             await asyncio.sleep(0.05)
             await plugin.webui_action(op='job.cancel', payload=b64_fields({'ticket': started_cancel['ticket']}))
             cancelled = await plugin.webui_query(op='job.poll', payload=b64_fields({'ticket': started_cancel['ticket']}))
@@ -831,6 +962,8 @@ async def check_plugin(folder: Path, tmp: Path, plugin_module: Any, default_conf
     assert plugin._closed is True and plugin._bridge is None and not plugin._tasks
     closed_call = await plugin.tool_svs(stream_id='s', command='song list')
     assert closed_call['success'] is False and '关闭' in closed_call['content'], closed_call
+    closed_api = await plugin.webui_query(op='capabilities', payload='')
+    assert closed_api['__dcliltError']['code'] == 'closed' and '关闭' in closed_api['__dcliltError']['message'], closed_api
 
 
 # ------------------------------------------------------------------- main
@@ -839,9 +972,14 @@ async def check_plugin(folder: Path, tmp: Path, plugin_module: Any, default_conf
 async def main() -> None:
     parser = argparse.ArgumentParser(description='Check the DClilt MaiBot plugin package and bridge.')
     parser.add_argument('--base', help='git ref (commit, branch, SHA) for the red-line diff gate')
+    parser.add_argument(
+        '--skip-hygiene', action='store_true',
+        help='skip the branch diff gate (shared publish CI runs on main where core edits are normal)',
+    )
     args = parser.parse_args()
 
-    check_git_hygiene(args.base)
+    if not args.skip_hygiene:
+        check_git_hygiene(args.base)
 
     sdk = load_sdk()
     archive_path, version = build_zip()

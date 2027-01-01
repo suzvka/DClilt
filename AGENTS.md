@@ -34,4 +34,4 @@ MaiBot 适配只能新增 `adapters/maibot/**` 与 `tools/*maibot*`（`build-mai
 ## MaiBot 构建与自测
 
 - `npm run build:maibot`（`tools/package-maibot.py`）：生成 `.out/maibot/dclilt-maibot-<version>.zip`（含内联单文件 `webui/library.html` 与 `vendor/` 核心）。
-- `npm run check:maibot`（`tools/maibot-check.py [--base <git ref>]`）：需要 `maibot-plugin-sdk>=2.24,<3`；本地可用 `MAIBOT_SDK_PATH` 或 `PYTHONPATH` 指向 SDK 源码。验证红线 diff、manifest/WebUI schema、SDK 组件契约、真实子进程桥、WebUI RPC/分块/上传/长任务与后台 `svs_sing` 唤醒链路。
+- `npm run check:maibot`（`tools/maibot-check.py [--base <git ref>] [--skip-hygiene]`）：需要 `maibot-plugin-sdk>=2.24,<2.25`；本地可用 `MAIBOT_SDK_PATH` 或 `PYTHONPATH` 指向 SDK 源码。验证红线 diff（评审特性分支时传 `--base`；共享发布 CI 传 `--skip-hygiene`，不阻断 main 的正常发版）、manifest/WebUI schema、SDK 组件契约、真实子进程桥、WebUI RPC/分块/上传/大请求分块/长任务与后台 `svs_sing` 唤醒链路。

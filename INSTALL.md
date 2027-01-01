@@ -137,7 +137,7 @@ python DClilt/tools/install-astrbot.py
    - `bridge.allow_writes`：`false`
 4. **交付边界（重要）**：插件只负责把音频合成出来并交付文件位置。`svs_sing` 在后台合成（core 原生 `--async`），工具立即返回 `pending` 与 `jobId`；完成后通过 `maisaka.proactive.trigger` 唤醒该聊天流的主 agent，并在唤醒内容里给出 `<data_dir>/media/<jobId>.wav` 的本地绝对路径，也可用 `svs` 工具执行 `audio <jobId> --json` 找回。**插件本身不会向聊天发送语音或文件**，也不替上层决定用语音条、文件还是链接；若要在 QQ 里发语音/文件，需要由 MaiBot 宿主或额外的发送类插件/回复扩展消费该文件路径，或在回复中给出链接。
 5. **配置合成服务（引导用户本人操作，不要在聊天里索取 Token）**：MaiBot WebUI 侧栏打开「DClilt 曲库 → 合成服务设置」，粘贴 DCsynth API Token（获取方式见 §0）并点选声库；配置写入 `<data_dir>/config.json`（不在 `config.toml`）。
-6. **曲库编辑器**：同一页面可导入曲谱（分块上传后交核心分析）、分句编辑、打开乐谱编辑器、试听（后台任务轮询）与导出 MIDI。MaiBot 沙箱 iframe 可能拦截浏览器下载，导出时同时把 `.mid` 保存到 `<data_dir>/exports/`。
+6. **曲库编辑器**：同一页面可导入曲谱（分块上传后交核心分析）、分句编辑、打开乐谱编辑器、试听（后台任务轮询）与导出 MIDI。MaiBot 沙箱 iframe 可能拦截浏览器下载，导出时同时把 `.mid` 保存到 `<data_dir>/exports/`（服务器端兜底路径）；`.osr` 备份下载在沙箱内不可用。耗时操作（合成试听、词典/声库查询、曲谱分析、运行环境补装）均在后台任务中执行并轮询结果。
 7. **聊天侧导入曲谱**：群文件若被适配器转成带链接文本，直接把其中的 `http(s)` 直链（或本地路径）传给 `svs` 的 `import analyze`；不要传 OneBot `file_id`。
 
 ---

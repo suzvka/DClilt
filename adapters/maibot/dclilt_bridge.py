@@ -13,6 +13,7 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import subprocess
 import time
 import uuid
@@ -39,6 +40,7 @@ FIRST_LINE_TIMEOUT_SECONDS = 30
 UPLOAD_MAX_BYTES = 32 * 1024 * 1024
 UPLOAD_MAX_CHUNKS = 2000
 UPLOAD_MAX_CHUNK_B64_CHARS = 40_000
+MAX_UPLOAD_SESSIONS = 8
 
 RESULT_CHUNK_THRESHOLD_BYTES = 400_000
 RESULT_CHUNK_CHARS = 120_000
@@ -46,22 +48,36 @@ CHUNK_TTL_SECONDS = 180
 
 JOB_TTL_SECONDS = 300
 
-# Ops that only read the library or ask external services; they skip the write
-# lock so a slow quota probe or segment render cannot hold up library edits.
-UNLOCKED_RPC_OPS = frozenset({
-    'capabilities', 'songs', 'song', 'export.midi', 'config.get', 'voicebanks', 'lexicon', 'usage',
-    'media.usage', 'canvases', 'canvas.get', 'runtime.status', 'runtime.ensure',
-})
+# Large request bodies (score saves, previews, ...) are chunked into the bridge
+# first so each WebUI call stays under the host gateway's 64 KiB argument cap.
+PAYLOAD_MAX_BYTES = 8 * 1024 * 1024
+PAYLOAD_MAX_CHUNKS = 512
+PAYLOAD_MAX_CHUNK_B64_CHARS = 40_000
+PAYLOAD_TTL_SECONDS = 300
+MAX_PAYLOAD_SESSIONS = 4
 
+_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
+
+# Fast library reads go straight through. Slow operations (external services,
+# synthesis, file analysis, portable Node download) are submitted as ticket
+# jobs via ``job.start`` because MaiBot's WebUI gateway hard-caps every
+# query/action call at 10 seconds.
 WEB_QUERY_OPS = frozenset({
-    'capabilities', 'songs', 'song', 'export.midi', 'config.get', 'voicebanks', 'lexicon', 'usage',
-    'media.usage', 'canvases', 'canvas.get', 'runtime.status',
+    'capabilities', 'songs', 'song', 'export.midi', 'config.get', 'canvases', 'canvas.get', 'media.usage',
+    'runtime.status',
 })
 
 WEB_ACTION_OPS = frozenset({
-    'preview', 'create', 'edit', 'delete', 'score.save', 'canvas.save', 'config.save', 'media.clear',
-    'runtime.ensure',
+    'edit', 'delete', 'score.save', 'canvas.save', 'config.save', 'media.clear',
 })
+
+ASYNC_RPC_OPS = frozenset({
+    'preview', 'create', 'lexicon', 'voicebanks', 'usage', 'runtime.ensure',
+    'segment.render', 'segment.predict',
+})
+
+# Jobs that mutate the library or its import cache serialize with other writes.
+JOB_LOCKED_OPS = frozenset({'create', 'analyze'})
 
 # Mirrors the read-only command shape accepted by bin/svs.mjs `--read-only`.
 _READ_COMMAND_PAIRS = frozenset({
@@ -226,11 +242,19 @@ class Bridge:
         self.active: set[asyncio.subprocess.Process] = set()
         self._chunks: dict[str, tuple[str, float]] = {}
         self._uploads: dict[str, dict[str, Any]] = {}
+        self._payloads: dict[str, dict[str, Any]] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
         self._job_tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
 
     # ------------------------------------------------------------ lifecycle
+
+    def set_node_path(self, value: str) -> None:
+        """Update the configured Node path and drop the stale probe cache."""
+        normalized = str(value or '').strip()
+        if normalized != self.node_path:
+            self.node_path = normalized
+            self._node_info = None
 
     async def start(self) -> None:
         """Create directories, probe Node quickly and seed examples once."""
@@ -247,7 +271,7 @@ class Bridge:
         try:
             subprocess.run(
                 [str(node_path), str(SEED), '--data-dir', str(self.home)],
-                capture_output=True, timeout=60, check=False,
+                capture_output=True, timeout=60, check=False, creationflags=_NO_WINDOW,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             self._logger.warning('SVS: example seeding skipped (%s)', type(exc).__name__)
@@ -279,6 +303,7 @@ class Bridge:
                 except OSError:
                     pass
         self._uploads.clear()
+        self._payloads.clear()
         self._chunks.clear()
         self._jobs.clear()
 
@@ -376,6 +401,7 @@ class Bridge:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                creationflags=_NO_WINDOW,
             )
         except FileNotFoundError as exc:
             raise BridgeError('找不到 Node.js，请检查插件配置 bridge.node_path。', 'node-missing') from exc
@@ -477,6 +503,7 @@ class Bridge:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                creationflags=_NO_WINDOW,
             )
         except FileNotFoundError as exc:
             raise BridgeError('找不到 Node.js，请检查插件配置 bridge.node_path。', 'node-missing') from exc
@@ -497,13 +524,15 @@ class Bridge:
             self.active.discard(proc)
             raise
         if not raw:
-            err = b''
             code: Optional[int] = None
             try:
                 code = await asyncio.wait_for(proc.wait(), timeout=5)
-                err = await proc.stderr.read() if proc.stderr is not None else b''
-            finally:
+            except asyncio.TimeoutError as exc:
+                await self._kill(proc)
                 self.active.discard(proc)
+                raise BridgeError('svs_sing 未返回结果', 'tool') from exc
+            err = await proc.stderr.read() if proc.stderr is not None else b''
+            self.active.discard(proc)
             detail = self._clean_stderr(err, code)
             raise BridgeError(detail or 'svs_sing 未返回结果', 'tool')
         try:
@@ -633,6 +662,9 @@ class Bridge:
     # ---- uploads
 
     def _upload_begin(self, fields: dict[str, Any]) -> dict[str, Any]:
+        self._prune_uploads()
+        if len(self._uploads) >= MAX_UPLOAD_SESSIONS:
+            raise BridgeError('上传会话过多，请先完成或取消现有上传。', 'invalid')
         name = Path(str(fields.get('name') or 'upload.mid')).name
         if name == '' or name in ('.', '..'):
             name = 'upload.mid'
@@ -695,7 +727,7 @@ class Bridge:
         upload['expires'] = time.monotonic() + 300
         return {'received': upload['size']}
 
-    async def _upload_finish(self, fields: dict[str, Any]) -> Any:
+    def _upload_finish(self, fields: dict[str, Any]) -> dict[str, Any]:
         self._prune_uploads()
         uid = fields.get('id')
         if not isinstance(uid, str) or uid not in self._uploads:
@@ -708,16 +740,13 @@ class Bridge:
             upload['handle'].close()
         except OSError:
             pass
-        try:
-            if upload['size'] <= 0:
-                raise BridgeError('曲谱文件为空。', 'invalid')
-            async with self._write_lock:
-                return await self._api('analyze', file=str(path), name=name)
-        finally:
+        if upload['size'] <= 0:
             try:
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
+            raise BridgeError('曲谱文件为空。', 'invalid')
+        return self._start_job('analyze', {'file': str(path), 'name': name})
 
     def _upload_abort(self, fields: dict[str, Any]) -> dict[str, Any]:
         uid = fields.get('id')
@@ -733,6 +762,69 @@ class Bridge:
                 pass
         return {}
 
+    # ---- large request blobs
+
+    def _prune_payloads(self) -> None:
+        now = time.monotonic()
+        for uid in [key for key, item in self._payloads.items() if item.get('expires', 0) <= now]:
+            self._payloads.pop(uid, None)
+
+    def _payload_begin(self, fields: dict[str, Any]) -> dict[str, Any]:
+        del fields
+        self._prune_payloads()
+        if len(self._payloads) >= MAX_PAYLOAD_SESSIONS:
+            raise BridgeError('大请求会话过多，请稍后重试。', 'invalid')
+        uid = uuid.uuid4().hex
+        self._payloads[uid] = {'chunks': [], 'size': 0, 'expires': time.monotonic() + PAYLOAD_TTL_SECONDS}
+        return {'id': uid}
+
+    def _payload_chunk(self, fields: dict[str, Any]) -> dict[str, Any]:
+        self._prune_payloads()
+        uid = fields.get('id')
+        entry = self._payloads.get(uid) if isinstance(uid, str) else None
+        if entry is None:
+            raise BridgeError('大请求会话不存在或已过期。', 'not-found')
+        data = fields.get('data')
+        if not isinstance(data, str) or data == '':
+            raise BridgeError('缺少大请求分片数据。', 'invalid')
+        if len(data) > PAYLOAD_MAX_CHUNK_B64_CHARS:
+            raise BridgeError('大请求分片过大。', 'invalid')
+        if len(entry['chunks']) >= PAYLOAD_MAX_CHUNKS:
+            raise BridgeError('大请求分片数量超限。', 'invalid')
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except ValueError as exc:
+            raise BridgeError('大请求分片不是有效的 Base64。', 'invalid') from exc
+        if entry['size'] + len(raw) > PAYLOAD_MAX_BYTES:
+            raise BridgeError('大请求超过 8 MiB 上限。', 'invalid')
+        entry['chunks'].append(raw)
+        entry['size'] += len(raw)
+        entry['expires'] = time.monotonic() + PAYLOAD_TTL_SECONDS
+        return {'received': entry['size']}
+
+    def _payload_cancel(self, fields: dict[str, Any]) -> dict[str, Any]:
+        uid = fields.get('id')
+        if isinstance(uid, str):
+            self._payloads.pop(uid, None)
+        return {}
+
+    def _take_payload(self, fields: dict[str, Any]) -> dict[str, Any]:
+        """Resolve a ``{"__payloadRef": id}`` reference into the uploaded JSON object."""
+        if set(fields) != {'__payloadRef'}:
+            return fields
+        self._prune_payloads()
+        uid = fields.get('__payloadRef')
+        entry = self._payloads.pop(uid, None) if isinstance(uid, str) else None
+        if entry is None:
+            raise BridgeError('大请求数据不存在或已过期，请重试。', 'not-found')
+        try:
+            decoded = json.loads(b''.join(entry['chunks']).decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BridgeError('大请求数据不是有效的 JSON。', 'invalid') from exc
+        if not isinstance(decoded, dict):
+            raise BridgeError('大请求数据应为 JSON 对象。', 'invalid')
+        return decoded
+
     # ---- long jobs
 
     def _prune_jobs(self) -> None:
@@ -740,7 +832,7 @@ class Bridge:
         for ticket in [key for key, job in self._jobs.items() if job.get('expires', 0) <= now and job.get('state') != 'running']:
             self._jobs.pop(ticket, None)
 
-    def _start_job(self, op: str, body: Any) -> dict[str, Any]:
+    def _start_job(self, op: str, fields: dict[str, Any]) -> dict[str, Any]:
         self._prune_jobs()
         ticket = uuid.uuid4().hex
         job: dict[str, Any] = {
@@ -748,18 +840,45 @@ class Bridge:
             'expires': time.monotonic() + JOB_TTL_SECONDS, 'task': None,
         }
         self._jobs[ticket] = job
-        task = asyncio.create_task(self._run_job(ticket, op, body))
+        task = asyncio.create_task(self._run_job(ticket, op, fields))
         job['task'] = task
         self._job_tasks.add(task)
         task.add_done_callback(self._job_tasks.discard)
         return {'ticket': ticket}
 
-    async def _run_job(self, ticket: str, op: str, body: Any) -> None:
+    def _start_async_job(self, fields: dict[str, Any]) -> dict[str, Any]:
+        job_op = fields.get('op')
+        if not isinstance(job_op, str) or job_op not in ASYNC_RPC_OPS:
+            raise BridgeError(f'未知后台任务 {job_op!r}。', 'invalid')
+        job_fields = fields.get('fields')
+        if job_fields is None:
+            job_fields = {}
+        if not isinstance(job_fields, dict):
+            raise BridgeError('后台任务参数应为 JSON 对象。', 'invalid')
+        return self._start_job(job_op, job_fields)
+
+    async def _run_job_op(self, op: str, fields: dict[str, Any]) -> Any:
+        if op in ('segment.render', 'segment.predict'):
+            return await self._api(op, body=fields.get('body') or {})
+        cleanup = fields.get('file') if op == 'analyze' else None
+        try:
+            if op in JOB_LOCKED_OPS:
+                async with self._write_lock:
+                    return await self._rpc_dispatch(op, fields)
+            return await self._rpc_dispatch(op, fields)
+        finally:
+            if isinstance(cleanup, str) and cleanup:
+                try:
+                    Path(cleanup).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    async def _run_job(self, ticket: str, op: str, fields: dict[str, Any]) -> None:
         job = self._jobs.get(ticket)
         if job is None:
             return
         try:
-            value = await self._api(op, body=body if isinstance(body, dict) else {})
+            value = await self._run_job_op(op, fields)
         except asyncio.CancelledError:
             job['state'] = 'cancelled'
             job['expires'] = time.monotonic() + 60
@@ -830,6 +949,12 @@ class Bridge:
             return await self._api('delete', id=fields.get('id'))
         if op == 'preview':
             return await self._api('preview', body=fields.get('body') or {})
+        if op == 'analyze':
+            file_path = fields.get('file')
+            if not isinstance(file_path, str) or file_path == '':
+                raise BridgeError('缺少曲谱文件。', 'invalid')
+            name = str(fields.get('name') or 'upload')
+            return await self._api('analyze', file=file_path, name=name)
         if op == 'canvases':
             return await self._api('canvases')
         if op == 'canvas.get':
@@ -873,6 +998,7 @@ class Bridge:
             raise BridgeError('缺少 op。', 'invalid')
         if not isinstance(fields, dict):
             raise BridgeError('payload 应为 JSON 对象。', 'invalid')
+        fields = self._take_payload(fields)
         if kind == 'query':
             if op == 'job.poll':
                 result: Any = self._job_poll(fields)
@@ -883,24 +1009,27 @@ class Bridge:
             else:
                 raise BridgeError(f'未知查询 {op!r}。', 'invalid')
         elif kind == 'action':
-            if op == 'upload.begin':
+            if op == 'job.start':
+                result = self._start_async_job(fields)
+            elif op == 'job.cancel':
+                result = self._job_cancel(fields)
+            elif op == 'payload.begin':
+                result = self._payload_begin(fields)
+            elif op == 'payload.chunk':
+                result = self._payload_chunk(fields)
+            elif op == 'payload.cancel':
+                result = self._payload_cancel(fields)
+            elif op == 'upload.begin':
                 result = self._upload_begin(fields)
             elif op == 'upload.chunk':
                 result = self._upload_chunk(fields)
             elif op == 'upload.finish':
-                result = await self._upload_finish(fields)
+                result = self._upload_finish(fields)
             elif op == 'upload.abort':
                 result = self._upload_abort(fields)
-            elif op == 'job.cancel':
-                result = self._job_cancel(fields)
-            elif op in ('segment.render', 'segment.predict'):
-                result = self._start_job(op, fields.get('body') or {})
             elif op in WEB_ACTION_OPS:
-                if op in UNLOCKED_RPC_OPS:
+                async with self._write_lock:
                     result = await self._rpc_dispatch(op, fields)
-                else:
-                    async with self._write_lock:
-                        result = await self._rpc_dispatch(op, fields)
             else:
                 raise BridgeError(f'未知操作 {op!r}。', 'invalid')
         else:

@@ -35,7 +35,7 @@ DCsynth Token、声库（singer）、服务商地址、曲库与媒体缓存**�
 - 页面复用 DClilt 现有的 `<svs-panel>` 与 `<svs-score-editor>` 单文件打包产物；在 MaiBot 沙箱 iframe 下：
   - 曲库查询、分句编辑、乐谱编辑、试听（后台任务 + 轮询）、Token/声库设置均可用；
   - 导入曲谱会把文件按块上传到 `<data_dir>/uploads/` 临时文件后交给核心分析（不受 WebUI 仅支持图片上传的限制）；
-  - 「导出 MIDI」在缺少 `allow-downloads` 的沙箱里可能被浏览器拦截，适配层已同步把 `.mid` 保存到 `<data_dir>/exports/` 兜底。
+  - 「导出 MIDI」在缺少 `allow-downloads` 的沙箱里可能被浏览器拦截，适配层已同步把 `.mid` 保存到 `<data_dir>/exports/` 兜底（服务器端路径，浏览器无法直接取回）；乐谱编辑器的 `.osr` 备份下载在沙箱内不可用。
 
 ## 导入曲谱（聊天侧）
 

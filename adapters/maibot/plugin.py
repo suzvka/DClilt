@@ -138,7 +138,7 @@ class DCliltPlugin(MaiBotPlugin):
             return
         section = config_data.get('bridge') if isinstance(config_data, dict) else None
         if self._bridge is not None and isinstance(section, dict):
-            self._bridge.node_path = str(section.get('node_path') or '').strip()
+            self._bridge.set_node_path(str(section.get('node_path') or ''))
             self._bridge.wait_ms = clamp_wait(section.get('wait_ms'))
 
     async def on_unload(self) -> None:
@@ -277,14 +277,24 @@ class DCliltPlugin(MaiBotPlugin):
         return op.strip(), fields
 
     async def _web_call(self, kind: str, op: Any, payload: Any) -> Any:
-        if self._closed:
-            raise RuntimeError('插件已关闭。')
-        bridge = self._require_bridge()
-        decoded_op, fields = self._decode_web_payload(op, payload)
+        # MaiBot's WebUI gateway replaces any raised exception with a generic
+        # 502 message, so handled failures travel back as a structured envelope
+        # that webui/app.js turns into a readable Error.
         try:
+            decoded_op, fields = self._decode_web_payload(op, payload)
+            if self._closed:
+                raise BridgeError('插件已关闭。', 'closed')
+            bridge = self._require_bridge()
             return await bridge.web_rpc(kind, decoded_op, fields)
         except BridgeError as exc:
-            raise RuntimeError(str(exc)) from exc
+            return {'__dcliltError': {'code': exc.code, 'message': str(exc)}}
+        except ValueError as exc:
+            return {'__dcliltError': {'code': 'invalid', 'message': str(exc)}}
+        except RuntimeError as exc:
+            return {'__dcliltError': {'code': 'bridge', 'message': str(exc)}}
+        except Exception as exc:
+            self._get_logger().exception('DClilt WebUI %s failed', kind)
+            return {'__dcliltError': {'code': 'internal', 'message': f'{type(exc).__name__}: {exc}'}}
 
     @API('webui_query', description='DClilt 曲库只读查询', version='1')
     async def webui_query(self, op: str = '', payload: str = '') -> Any:
