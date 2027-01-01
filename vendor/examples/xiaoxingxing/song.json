@@ -1,0 +1,31 @@
+{
+  "id": "sq_2394ea7933",
+  "title": "小星星",
+  "intro": "内置示例：公有领域民歌旋律，作者手写曲谱。",
+  "language": "zh",
+  "meter": [
+    4,
+    4
+  ],
+  "breaks": [
+    7,
+    14,
+    21,
+    28,
+    35
+  ],
+  "annotations": [],
+  "segmentation": {
+    "mode": "manual"
+  },
+  "manual": {
+    "lines": true
+  },
+  "createdAt": "2026-12-27T00:00:00.000Z",
+  "updatedAt": "2026-12-27T00:00:00.000Z",
+  "variants": [],
+  "scorePath": "scores/sq_2394ea7933.osr",
+  "formatVersion": 8,
+  "noteCount": 42,
+  "durationSec": 24
+}
